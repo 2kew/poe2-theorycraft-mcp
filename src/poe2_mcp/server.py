@@ -8,7 +8,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from poe2_mcp import combat_sim, datamine, db, feel_audit, guides, interactions, ledger, mechanic_sandbox, optimizer, profiles, web_guide
+from poe2_mcp import combat_sim, datamine, db, feel_audit, guides, interactions, ledger, mechanic_sandbox, optimizer, profiles, saved_builds, web_guide
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH
 from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_client import get_pob_client
@@ -22,7 +22,10 @@ Always ground every gem, unique, passive node, ascendancy, Spirit cost, DPS, and
 4. Build and verify characters live in Path of Building 2 (`create_build`, `equip_item`, `set_skill_setup`, `modify_passives`, `set_config`, `get_build_stats`).
 5. Check `optimize_supports`, `optimize_passives`, `rank_uniques_for_slot`, and `simulate_combat_loop` to verify sustain, ICDs, Spirit >= 0, resists, and max hit taken.
 6. Check `query_mechanics_ledger` before assuming hidden server interactions; audit any PoB2 blind spots with `audit_unparsed_mods`, model unimplemented mechanics explicitly via `simulate_mechanic_hypothesis` / `set_custom_mods` / `apply_ledger_overrides` (clearly separating `[PoB2 Floor]` vs `[Hypothesis]` vs `[In-Game Confirmed]`), and persist confirmed or busted findings via `record_mechanic_finding`.
-7. Score every build stage with `audit_build_feel` (Maxroll-style 6-axis scorecard + playability gates) and publish standardized interactive guides + portable `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`)."""
+7. Score every build stage with `audit_build_feel` (Maxroll-style 6-axis scorecard + playability gates) and publish standardized interactive guides + portable `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`).
+8. For the user's own PoE2 characters, keep live background PoB2 refresh separate from local saved snapshots:
+   - Refresh live characters on request using `refresh_pob_character` (with `pob_status` and `list_pob_characters` as needed). Only prompt the user to sign in (or call `pob_login`) when a tool returns `sign_in_required`.
+   - Never assume a saved build (`list_saved_builds`, `simulate_saved_build`) is live character data; saved builds are local XML snapshots with a UTC modified timestamp (`source="saved_snapshot"`, `is_live=false`), and `simulate_saved_build` re-reads the file from disk into a fresh `build_id` on every call."""
 
 mcp = MCPServer("poe2-theorycraft", instructions=INSTRUCTIONS)
 
@@ -32,21 +35,7 @@ def _conn() -> sqlite3.Connection:
 
 
 def _compact_stats(stats: dict[str, Any], include_node_ids: bool = False) -> dict[str, Any]:
-    char = dict(stats.get("character", {}))
-    if not include_node_ids:
-        char = {k: v for k, v in char.items() if k != "allocated_node_ids"}
-    out = {
-        "character": char,
-        "offense": stats.get("offense", {}),
-        "defense": stats.get("defense", {}),
-        "attributes": stats.get("attributes", {}),
-        "skills": stats.get("skills", []),
-        "equipment": stats.get("equipment", {}),
-        "warnings": stats.get("warnings", []),
-    }
-    if stats.get("inferred_base_flags"):
-        out["inferred_base_flags"] = stats["inferred_base_flags"]
-    return out
+    return saved_builds.compact_stats(stats, include_node_ids=include_node_ids)
 
 
 @atexit.register
@@ -246,6 +235,46 @@ def import_build(
     """Import an existing PoB2 share code, pobb.in URL, or XML string into a live session."""
     res = get_pob_client().call("import_build", code_or_xml=code_or_xml, name=name, build_id=build_id)
     return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+
+
+@mcp.tool()
+def list_saved_builds() -> dict[str, Any]:
+    """List locally saved Path of Building (PoE2) build XML snapshots (not live character data) with UTC modified timestamps."""
+    return saved_builds.list_saved_builds()
+
+
+@mcp.tool()
+def simulate_saved_build(name: str) -> dict[str, Any]:
+    """Re-read a locally saved PoB2 build XML snapshot from disk and simulate it into a fresh worker build_id usable for optimization."""
+    return saved_builds.simulate_saved_build(
+        name,
+        client_factory=get_pob_client,
+        close_client=False,
+    )
+
+
+@mcp.tool()
+def pob_status() -> dict[str, Any]:
+    """Probe the isolated background Path of Building (PoE2) live-refresh status (never prompts for sign-in unless sign_in_required)."""
+    return saved_builds.run_pob_refresh_action("probe", name="")
+
+
+@mcp.tool()
+def pob_login() -> dict[str, Any]:
+    """Launch/trigger PoB2's built-in sign-in flow in the isolated background PoB instance when sign_in_required."""
+    return saved_builds.run_pob_refresh_action("login", name="")
+
+
+@mcp.tool()
+def list_pob_characters() -> dict[str, Any]:
+    """List PoE2 characters available through the isolated background Path of Building (PoE2) session."""
+    return saved_builds.run_pob_refresh_action("list", name="")
+
+
+@mcp.tool()
+def refresh_pob_character(name: str) -> dict[str, Any]:
+    """Refresh a live PoE2 character on request via isolated background Path of Building (PoE2) and return compact stats."""
+    return saved_builds.run_pob_refresh_action("refresh", name=name)
 
 
 @mcp.tool()

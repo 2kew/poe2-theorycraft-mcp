@@ -9,8 +9,9 @@ description = "Agent-native Path of Exile 2 (Patch 1.0.0) theorycrafting, intera
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.20",
+    "mcp>=2.3,<3",
     "pydantic>=2.0",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -24,6 +25,9 @@ poe2-tc = "poe2_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+poe2_mcp = ["*.lua"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

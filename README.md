@@ -32,6 +32,29 @@ git -C vendor/pob2 checkout --detach FETCH_HEAD
 
 Keep the editable installation in the checkout. Use a dedicated vendor folder. `scripts/sync_pob2.py` fetches the upstream dev branch and **hard-resets the vendor checkout** before rebuilding the index. Use `scripts/build_index.py` alone to rebuild from the existing version.
 
+## Refresh a character on demand
+
+The Windows integration uses an **experimental PoB2 add-on**. It runs PoB2's own Character Import controls in an isolated portable copy. Your normal PoB window can stay open. The add-on depends on the upstream UI implementation, so use the tested revision above.
+
+1. Run `poe2-tc pob probe` to check the portable copy. The first run prepares its files.
+2. Run `poe2-tc pob login` when sign-in is required. Review the permissions in the browser and approve only if you want to connect this PoB session. Never paste a password, redirect URL, session cookie or token into chat.
+3. Run `poe2-tc pob list` and choose an exact character name.
+4. Run `poe2-tc pob refresh "CharacterName"` after changing gear or passives. Each request imports a fresh build. There is no scheduled polling.
+
+The commands above assume an activated virtual environment. Alternatively use `.\.venv\Scripts\poe2-tc.exe` in place of `poe2-tc`.
+
+In an MCP client, ask the assistant to refresh your chosen character, check warnings, and compare upgrades using the returned build ID. Use `pob_status`, `pob_login`, `list_pob_characters` and `refresh_pob_character`. The CLI is a one-shot process. Use MCP to run several experiments on the same in-memory build.
+
+**What stays local.** The separate PoB profile under `%LOCALAPPDATA%\PoE2Theorycraft\PoBPortable` manages its own login. PoB can request profile, league, character and trade permissions as part of its built-in flow. The add-on only requests lists and character imports. PoB may copy its authorization link to your clipboard. Keep that link and the portable directory private. You can [review and revoke authorizations](https://www.pathofexile.com/my-account/applications) in your Path of Exile account. Review the app name before revoking access because this can also affect regular PoB.
+
+**What the client sees.** Listing characters returns names and summary information. A simulation can return skills, equipment, character stats and warnings to the MCP client and its configured model. Importing a character does not reproduce every toggle, quest reward, reservation or enemy setting. Check warnings and weapon sets before comparing results.
+
+If PoB reports negative Spirit after a refresh, compare its quest reward settings with your in-game progress. The import can leave Spirit rewards unchecked. Test changes on a clone to preserve the imported build.
+
+### Use a saved build instead
+
+PoB2's **Import/Export → Character Import** lets you load **Passive Tree and Jewels** and **Items and Skills**. Save the build in your usual PoB2 window. Run `poe2-tc saves` and `poe2-tc simulate-save "BuildName"` or use `list_saved_builds` and `simulate_saved_build`. These commands reread the local XML on every request. The modification time tells you which snapshot was used. Set `POE2_BUILDS_DIR` for a custom Builds folder.
+
 ## Try the guide and tests
 
 ```powershell

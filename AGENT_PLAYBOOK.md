@@ -10,6 +10,14 @@ Use this workflow whenever a player asks for an OP build, a crazy interaction, o
 
 ## 2. Theorycrafting Workflow
 
+### Refreshing a player's character
+
+When asked to refresh a live character, use `refresh_pob_character` with the chosen name. Use `list_pob_characters` if the name is unclear. If sign-in is required, prompt the user to authorize via `pob_login` and let PoB handle the browser interaction. Never ask for keys, cookies or callback URLs. Retry the original request after sign-in. Only start a login at the user's request.
+
+Keep the returned build ID as the baseline and clone it for changes. Verify the active weapon set, primary skill, reservations and unparsed modifiers. Report the source and time. If a refresh fails, identify the error. A local save from `simulate_saved_build` is a separate, potentially older snapshot. Never silently substitute it for fresh character data.
+
+If a live import reports negative Spirit, check PoB's quest reward settings before recommending a gear or aura change. PoB can import the Spirit rewards for King In The Mists, Ignagduk and Lythara as unchecked. Test confirmed rewards on a clone. Label unconfirmed rewards as assumptions and keep the raw result available for comparison.
+
 ### A. Fresh Build ("I want an OP Deadeye / Assassin / etc.")
 1. Call `get_patch_info` and `get_class_overview(class_name)`.
 2. Call `suggest_pivots(class_name, level, budget)` and `find_synergies` / `find_mechanic_loops` / `find_scaling_stacks` to uncover broken multi-axis scaling or closed trigger/charge loops.

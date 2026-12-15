@@ -7,13 +7,13 @@ import json
 import sys
 from pathlib import Path
 
-from poe2_mcp import datamine, db, interactions, mechanic_sandbox, web_guide
+from poe2_mcp import datamine, db, interactions, mechanic_sandbox, saved_builds, web_guide
 from poe2_mcp.config import WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import PoB2Client
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="poe2-tc", description="PoE2 Theorycraft CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -48,6 +48,14 @@ def main() -> None:
 
     sub.add_parser("smoke", help="Run quick live PoB2 LuaJIT smoke check")
     sub.add_parser("guides", help="List saved interactive build guides")
+    sub.add_parser("saves", help="List locally saved Path of Building (PoE2) build XML snapshots")
+
+    p_sim_save = sub.add_parser("simulate-save", help="Re-read and simulate a locally saved PoB2 build XML snapshot")
+    p_sim_save.add_argument("name", help="Saved build name relative to the PoB2 Builds folder")
+
+    p_pob = sub.add_parser("pob", help="Isolated background Path of Building (PoE2) live character refresh")
+    p_pob.add_argument("action", choices=["probe", "login", "list", "refresh"])
+    p_pob.add_argument("name", nargs="?", default="", help="Character name (required for 'refresh')")
 
     p_imp = sub.add_parser("import-guide", help="Import a POE2GUIDE1: share code or .guide.json file")
     p_imp.add_argument("source")
@@ -75,7 +83,7 @@ def main() -> None:
     p_dms.add_argument("--only-new", action="store_true", help="Show only entries missing from data/poe2.db")
     p_dms.add_argument("--limit", type=int, default=25)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.cmd == "serve":
         from poe2_mcp.server import main as serve_main
@@ -98,6 +106,28 @@ def main() -> None:
 
     if args.cmd == "guides":
         print(json.dumps(web_guide.list_guides(), indent=2))
+        return
+
+    if args.cmd == "saves":
+        print(json.dumps(saved_builds.list_saved_builds(), indent=2))
+        return
+
+    if args.cmd == "simulate-save":
+        res = saved_builds.simulate_saved_build(
+            args.name,
+            client_factory=PoB2Client,
+            close_client=True,
+        )
+        print(json.dumps(res, indent=2))
+        if res.get("ok") is False:
+            sys.exit(1)
+        return
+
+    if args.cmd == "pob":
+        res = saved_builds.run_pob_refresh_action(args.action, name=args.name or "")
+        print(json.dumps(res, indent=2))
+        if res.get("ok") is False:
+            sys.exit(1)
         return
 
     if args.cmd == "import-guide":

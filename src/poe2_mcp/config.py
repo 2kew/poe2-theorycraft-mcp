@@ -28,7 +28,22 @@ LEDGER_PATH: Path = Path(
 ).resolve()
 GUIDES_DIR: Path = Path(os.environ.get("POE2_GUIDES_DIR", str(WORKSPACE_ROOT / "guides"))).resolve()
 AGENT_PLAYBOOK_PATH: Path = WORKSPACE_ROOT / "AGENT_PLAYBOOK.md"
-USER_POB2_BUILDS_DIR: Path = Path.home() / "Documents" / "Path of Building (PoE2)" / "Builds"
+DEFAULT_USER_POB2_BUILDS_DIR: Path = (
+    Path.home() / "Documents" / "Path of Building (PoE2)" / "Builds"
+)
+USER_POB2_BUILDS_DIR: Path = (
+    Path(os.environ["POE2_BUILDS_DIR"].strip()).expanduser().resolve()
+    if os.environ.get("POE2_BUILDS_DIR", "").strip()
+    else DEFAULT_USER_POB2_BUILDS_DIR
+)
+
+
+def resolve_user_pob2_builds_dir() -> Path:
+    """Resolve the PoB2 saved builds directory (POE2_BUILDS_DIR env override or USER_POB2_BUILDS_DIR)."""
+    env_dir = os.environ.get("POE2_BUILDS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return USER_POB2_BUILDS_DIR.expanduser().resolve()
 
 
 def ensure_directories() -> None:
