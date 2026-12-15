@@ -65,6 +65,7 @@ class ProgressionStageSpec(BaseModel):
     allocation_order: list[int] = Field(default_factory=list)
     ascendancy_order: list[str] = Field(default_factory=list)
     gear_priorities: list[GearSlotPriority] = Field(default_factory=list)
+    easy_upgrades: list[str] = Field(default_factory=list)
     swap_checklist: list[ChecklistItem] = Field(default_factory=list)
 
 

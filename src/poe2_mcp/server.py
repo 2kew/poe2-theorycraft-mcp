@@ -23,7 +23,7 @@ Always ground every gem, unique, passive node, ascendancy, anoint recipe, Spirit
 5. Build and verify characters live in Path of Building 2 (`create_build`, `equip_item`, `set_skill_setup`, `modify_passives`, `set_config`, `get_build_stats`).
 6. Check `optimize_supports`, `optimize_passives`, `rank_uniques_for_slot`, and `simulate_combat_loop` to verify sustain, ICDs, Spirit >= 0, resists, and max hit taken.
 7. Check `query_mechanics_ledger` before assuming hidden server interactions; audit any PoB2 blind spots with `audit_unparsed_mods`, model unimplemented mechanics explicitly via `simulate_mechanic_hypothesis` / `set_custom_mods` / `apply_ledger_overrides` (clearly separating `[PoB2 Floor]` vs `[Hypothesis]` vs `[In-Game Confirmed]`), and persist confirmed or busted findings via `record_mechanic_finding`.
-8. Score every build stage with `audit_build_feel` (Maxroll-style 6-axis scorecard + playability gates) and publish standardized interactive guides + portable `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`).
+8. Score every build stage with `audit_build_feel` and publish scannable, player-first interactive guides + `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`). Keep guide copy ~80% shorter than technical reports: focus strictly on what to equip, what stats to look for, exact skill & support priority order, and easy upgrades (short scannable bullets, no multi-sentence math walls).
 9. For the user's own PoE2 characters, keep live background PoB2 refresh separate from local saved snapshots:
    - Refresh live characters on request using `refresh_pob_character` (with `pob_status` and `list_pob_characters` as needed). Only prompt the user to sign in (or call `pob_login`) when a tool returns `sign_in_required`.
    - Never assume a saved build (`list_saved_builds`, `simulate_saved_build`) is live character data; saved builds are local XML snapshots with a UTC modified timestamp (`source="saved_snapshot"`, `is_live=false`), and `simulate_saved_build` re-reads the file from disk into a fresh `build_id` on every call."""
@@ -915,7 +915,7 @@ def theorycraft_op_build(
         "3. Equip realistic gear (`equip_item`), configure skills (`set_skill_setup`), run `optimize_supports`, `optimize_passives`, and `rank_uniques_for_slot`.\n"
         "4. Verify Spirit >= 0, resists capped, strong Max Hit & EHP, and validate any trigger/charge engine via `simulate_combat_loop`.\n"
         "5. Check `query_mechanics_ledger` and flag any server-side ICD/overlap assumptions to test in-game.\n"
-        "6. Export verified PoB2 codes (`export_build`) and write a complete guide with swap breakpoints via `save_build_guide`."
+        "6. Publish an ultra-scannable player-first guide (`publish_build_guide`): short 1-line subtitle, ordered skill & support priority links, crisp gear slot targets (what to equip + 3–4 stats to look for + rune), concrete `easy_upgrades` bullets, and short 1-line leveling steps (no essays or math walls)."
     )
 
 
@@ -952,7 +952,8 @@ def write_progression_guide(build_id: str) -> str:
     """Turn an existing simulated build_id into a full leveling-to-endgame Markdown guide with PoB2 codes."""
     return (
         f"Inspect live build '{build_id}' via `get_build_stats`, verify upgrades with `optimize_passives` & `optimize_supports`, "
-        "export the verified PoB2 share code via `export_build`, and write a clean, actionable campaign-to-endgame + swap guide via `save_build_guide`."
+        "and publish a concise, player-first interactive guide via `publish_build_guide`: focus on what to equip, "
+        "stats to look for, exact skill/support priority order, and `easy_upgrades` — keep text ~80% shorter with short bullets and zero math essays."
     )
 
 

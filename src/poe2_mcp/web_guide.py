@@ -485,10 +485,14 @@ _EXTRA_CSS = """
   text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
 }
 .subtitle {
-  margin: 0 0 12px 0;
+  margin: 0 0 10px 0;
   color: #b7b0a0;
-  font-size: 13.5px;
+  font-size: 13px;
   max-width: 740px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .badges {
   display: flex;
@@ -1188,6 +1192,162 @@ ul.clean li { margin-bottom: 5px; }
   padding: 2px 8px;
   font-size: 11px;
 }
+.gem-order-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(212, 168, 79, 0.22);
+  border: 1px solid rgba(212, 168, 79, 0.72);
+  color: var(--primary-bright, #f2cf7e);
+  flex: 0 0 16px;
+}
+.skill-note-fold { margin-top: 6px; font-size: 11.5px; color: #a8a193; }
+.skill-note-fold summary { cursor: pointer; color: #9c9586; font-size: 11px; list-style: none; display: inline-block; }
+.skill-note-fold summary::-webkit-details-marker { display: none; }
+.skill-note-fold[open] summary { color: var(--primary-bright, #f2cf7e); margin-bottom: 3px; }
+/* Easy Upgrades + Gear Slot Cards */
+.easy-upg-box {
+  background: linear-gradient(90deg, rgba(212, 168, 79, 0.12) 0%, rgba(18, 21, 31, 0.92) 100%);
+  border: 1px solid rgba(212, 168, 79, 0.42);
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+}
+.easy-upg-title {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--primary-bright, #f2cf7e);
+  margin-bottom: 6px;
+}
+.easy-upg-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.easy-upg-pill {
+  background: rgba(12, 14, 22, 0.85);
+  border: 1px solid #3c3425;
+  color: #efe5cf;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.gear-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 9px;
+}
+.gear-card {
+  background: linear-gradient(180deg, #151824 0%, #0e111a 100%);
+  border: 1px solid #2d2922;
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gear-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.gear-slot-lbl {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--primary-bright, #f2cf7e);
+}
+.gear-base-lbl {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f0eadc;
+  text-align: right;
+}
+.gear-stats-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.gear-rune-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #b4aa96;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+/* Collapsible Deep-Dive Cards */
+details.fold-card {
+  background: linear-gradient(180deg, rgba(20, 23, 34, 0.92) 0%, rgba(12, 14, 21, 0.96) 100%);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 18px;
+  margin-bottom: 12px;
+}
+details.fold-card[open] { padding-bottom: 16px; }
+details.fold-card > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--primary-bright, #f2cf7e);
+}
+details.fold-card > summary::-webkit-details-marker { display: none; }
+.fold-summary-meta {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #a69f90;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.fold-inner { margin-top: 14px; }
+.lvl-toggle-btn {
+  margin-left: auto;
+  background: transparent;
+  border: 1px solid #353027;
+  color: #a8a090;
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.lvl-toggle-btn:hover { border-color: var(--primary); color: var(--primary-bright); }
+.lvl-step.collapsed .lvl-details { display: none; }
+.lvl-picks-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  margin-top: 6px;
+}
+.lvl-details {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
 .hidden { display: none !important; }
 """
 
@@ -1242,38 +1402,56 @@ __EXTRA_CSS__
     <div id="stageBody"></div>
   </div>
 
-  <div class="card">
-    <div class="section-title">Build Feel &amp; Playability Scorecard</div>
-    <div class="score-grid">
-      <div class="radar-wrap">__RADAR_SVG__</div>
-      <div class="bars-wrap">__BARS_HTML__</div>
-    </div>
-    <div style="margin-top:8px;font-size:12px;color:var(--muted-foreground);">__VERDICT_ESC__</div>
-    <div class="gates">__GATES_HTML__</div>
-  </div>
-
-  <div class="card">
-    <div class="section-title">Why It Works &amp; Tradeoffs</div>
-    <p style="margin:0 0 10px 0;font-size:13px;">__OVERVIEW_ESC__</p>
-    <div class="two-col">
-      <div class="subpanel" style="margin-bottom:0;">
-        <h4>Mechanic Proof</h4>
-        <ul class="clean">__MECH_LI__</ul>
+  <details class="fold-card">
+    <summary>
+      <span>Build Feel Scorecard &amp; Gates</span>
+      <span class="fold-summary-meta">
+        <span class="badge accent">__GRADE_ESC__ (__OVERALL_SCORE__/10)</span>
+        <span>Click to expand radar &amp; playability gates &#9662;</span>
+      </span>
+    </summary>
+    <div class="fold-inner">
+      <div class="score-grid">
+        <div class="radar-wrap">__RADAR_SVG__</div>
+        <div class="bars-wrap">__BARS_HTML__</div>
       </div>
-      <div class="subpanel" style="margin-bottom:0;">
-        <h4>Pros &amp; Cons</h4>
-        <ul class="clean">
-          __PROS_LI__
-          __CONS_LI__
-        </ul>
+      <div style="margin-top:8px;font-size:12px;color:var(--muted-foreground);">__VERDICT_ESC__</div>
+      <div class="gates">__GATES_HTML__</div>
+    </div>
+  </details>
+
+  <details class="fold-card">
+    <summary>
+      <span>Deep Dive: Mechanics, Pros &amp; Cons</span>
+      <span class="fold-summary-meta">Optional math &amp; tradeoffs &#9662;</span>
+    </summary>
+    <div class="fold-inner">
+      <p style="margin:0 0 10px 0;font-size:12.5px;color:#c9c2b2;">__OVERVIEW_ESC__</p>
+      <div class="two-col">
+        <div class="subpanel" style="margin-bottom:0;">
+          <h4>Mechanic Proof</h4>
+          <ul class="clean">__MECH_LI__</ul>
+        </div>
+        <div class="subpanel" style="margin-bottom:0;">
+          <h4>Pros &amp; Cons</h4>
+          <ul class="clean">
+            __PROS_LI__
+            __CONS_LI__
+          </ul>
+        </div>
       </div>
     </div>
-  </div>
+  </details>
 
-  <div class="card">
-    <div class="section-title">2-Minute In-Game Verification Tracker</div>
-    <div id="verifyList"></div>
-  </div>
+  <details class="fold-card">
+    <summary>
+      <span>2-Minute In-Game Verification Tracker</span>
+      <span class="fold-summary-meta">Optional mechanic checks &#9662;</span>
+    </summary>
+    <div class="fold-inner">
+      <div id="verifyList"></div>
+    </div>
+  </details>
 </div>
 
 <script>
@@ -1285,6 +1463,8 @@ __EXTRA_CSS__
   let activeSection = "all";
   let roleFilter = "all";
   let selectedGemKey = null;
+  let expandedSteps = {};    // stepId -> bool
+  let expandAllSteps = false;
 
   // Interactive Passive Tree state (with PoE2 sprite sheets + click-to-allocate planner)
   let treeViewMode = "main"; // "main" | "asc:<Name>"
@@ -1424,14 +1604,14 @@ __EXTRA_CSS__
     const curStage = DATA.stages[activeIdx];
     const hasSteps = !!(curStage && curStage.leveling_steps && curStage.leveling_steps.length);
     if (!hasSteps && activeSection === "leveling") activeSection = "all";
-    const secs = [["all", "All Sections"]];
-    if (hasSteps) secs.push(["leveling", "Step-by-Step Leveling"]);
+    const secs = [["all", "Quick Guide"]];
     secs.push(
       ["tree", "Passive Tree"],
-      ["skills", "Skills & Gems"],
-      ["gear", "Gear & Runes"],
-      ["checklist", "Checklist & Milestones"]
+      ["skills", "Skills & Order"],
+      ["gear", "Equip & Upgrades"]
     );
+    if (hasSteps) secs.push(["leveling", "Step-by-Step Leveling"]);
+    secs.push(["checklist", "Checklist"]);
     secEl.innerHTML = secs.map(([k, lbl]) =>
       '<button type="button" class="sec-pill ' + (activeSection === k ? "active" : "") + '" data-sec="' + k + '">' + esc(lbl) + '</button>'
     ).join("");
@@ -2034,9 +2214,10 @@ __EXTRA_CSS__
     if (!inspEl) return;
     const n = nodeMap.get(nid);
     if (!n) {
-      inspEl.innerHTML = '<span style="color:var(--muted-foreground);">Click any unallocated node to path &amp; allocate it live, right-click to refund, click +5 Attribute nodes to switch Str/Dex/Int, or scroll to zoom.</span>';
+      inspEl.style.display = "none";
       return;
     }
+    inspEl.style.display = "block";
     const state = getActiveTreeState();
     const { title, stats } = getNodeTextDetails(n, state.attrMap);
     const badge = state.activeSet.has(n.id)
@@ -2415,44 +2596,48 @@ __EXTRA_CSS__
         const k = "poe2guide:" + DATA.slug + ":" + st.stage_id + ":step:" + lv.id;
         const done = lsGet(k);
         const isNext = !done && idx === firstOpenIdx;
+        const isOpen = expandAllSteps || (expandedSteps[lv.id] !== undefined ? expandedSteps[lv.id] : isNext);
         const picksHtml = (lv.uncut_picks || []).map(pick => {
           const gKey = extractPickGem(pick);
           if (!defaultDetailGem && gKey) defaultDetailGem = gKey;
           const gm = GEM_META[gKey] || { color: "hyb" };
           const clr = "c-" + (gm.color || "hyb");
           const isSel = selectedGemKey && gKey && selectedGemKey === gKey;
-          return '<button type="button" class="gem-socket sm-pick ' + clr + (isSel ? " selected" : "") + '" data-gem="' + esc(gKey) + '">' +
+          const shortPick = String(pick || "").replace(/\\s*\\([^)]{26,}\\)/g, "").trim();
+          return '<button type="button" class="gem-socket sm-pick ' + clr + (isSel ? " selected" : "") + '" data-gem="' + esc(gKey) + '" title="' + esc(pick) + '">' +
             renderGemArtHtml(gKey, gm) +
-            '<span>' + esc(pick) + '</span>' +
+            '<span>' + esc(shortPick || pick) + '</span>' +
           '</button>';
         }).join("");
         const socketsHtml = (lv.socket_changes || []).map(sc => '<span class="lvl-chip">' + esc(sc) + '</span>').join("");
-        return '<div class="lvl-step' + (done ? ' done' : (isNext ? ' next-up' : '')) + '">' +
-          '<label class="lvl-head">' +
+        const hasDetails = !!(socketsHtml || lv.passive_tip || lv.gear_or_vendor_tip || lv.combat_tip);
+        return '<div class="lvl-step' + (done ? ' done' : (isNext ? ' next-up' : '')) + (isOpen ? '' : ' collapsed') + '" data-step-id="' + esc(lv.id) + '">' +
+          '<div class="lvl-head">' +
             '<input type="checkbox" data-k="' + esc(k) + '" ' + (done ? 'checked' : '') + '>' +
             '<span class="lvl-badge">' + esc(lv.level) + '</span>' +
-            '<strong>' + esc(lv.headline) + '</strong>' +
+            '<strong style="cursor:pointer;" data-toggle-step="' + esc(lv.id) + '">' + esc(lv.headline) + '</strong>' +
             (lv.zone_or_quest ? '<span class="lvl-zone">(' + esc(lv.zone_or_quest) + ')</span>' : '') +
-            (isNext ? '<span class="lvl-next-pill">Next Up</span>' : '') +
-          '</label>' +
-          '<div class="lvl-body">' +
-            (picksHtml ? '<div class="lvl-picks"><span class="lvl-lbl">Uncut Gems</span>' + picksHtml + '</div>' : '') +
-            (socketsHtml ? '<div class="lvl-row"><span class="lvl-lbl">Socket &amp; Link</span><span>' + socketsHtml + '</span></div>' : '') +
-            (lv.passive_tip ? '<div class="lvl-row"><span class="lvl-lbl">Passives Next</span><span>' + esc(lv.passive_tip) + '</span></div>' : '') +
-            (lv.gear_or_vendor_tip ? '<div class="lvl-row"><span class="lvl-lbl">Vendor / Gear</span><span>' + esc(lv.gear_or_vendor_tip) + '</span></div>' : '') +
-            (lv.combat_tip ? '<div class="lvl-row"><span class="lvl-lbl">Rotation Now</span><span>' + esc(lv.combat_tip) + '</span></div>' : '') +
+            (isNext ? '<span class="lvl-next-pill">Next</span>' : '') +
+            (hasDetails ? '<button type="button" class="lvl-toggle-btn" data-toggle-step="' + esc(lv.id) + '">' + (isOpen ? 'Hide' : 'Details') + '</button>' : '') +
           '</div>' +
+          (picksHtml ? '<div class="lvl-picks-inline">' + picksHtml + '</div>' : '') +
+          (hasDetails ? (
+            '<div class="lvl-details">' +
+              (socketsHtml ? '<div class="lvl-row"><span class="lvl-lbl">Link</span><span>' + socketsHtml + '</span></div>' : '') +
+              (lv.gear_or_vendor_tip ? '<div class="lvl-row"><span class="lvl-lbl">Equip / Buy</span><span>' + esc(lv.gear_or_vendor_tip) + '</span></div>' : '') +
+              (lv.passive_tip ? '<div class="lvl-row"><span class="lvl-lbl">Passives</span><span>' + esc(lv.passive_tip) + '</span></div>' : '') +
+              (lv.combat_tip ? '<div class="lvl-row"><span class="lvl-lbl">Play</span><span>' + esc(lv.combat_tip) + '</span></div>' : '') +
+            '</div>'
+          ) : '') +
         '</div>';
       }).join("");
       levelingSectionHtml =
         '<div class="subpanel">' +
-          '<h4>Step-by-Step Leveling Walkthrough (Exact Gem &amp; Quest Order)</h4>' +
-          '<div class="lvl-progress">' +
-            '<span><strong>Progress:</strong> <span style="color:var(--primary);">' + stepsDone + ' / ' + rawSteps.length + ' Steps Completed</span></span>' +
-            '<span style="color:var(--muted-foreground);">Follow in order from your first Beach drop &rarr; hover/click any gem chip for PoE2 stats</span>' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
+            '<h4 style="margin:0;">Step-by-Step Leveling (' + stepsDone + '/' + rawSteps.length + ')</h4>' +
+            '<button type="button" class="btn sm" id="btnToggleAllSteps">' + (expandAllSteps ? 'Collapse Steps' : 'Expand All Steps') + '</button>' +
           '</div>' +
           stepCardsHtml +
-          '<div id="lvlGemDetailBox" class="gem-detail-box"></div>' +
         '</div>';
     }
 
@@ -2530,32 +2715,40 @@ __EXTRA_CSS__
         const clr = "c-" + (gm.color || "hyb");
         const isFirst = gi === 0;
         const isSel = selectedGemKey === g;
+        const orderPip = !isFirst ? '<span class="gem-order-num" title="Support Priority #' + gi + '">' + gi + '</span>' : '';
         const tierBadge = !isFirst
           ? (gm.lineage ? '<span class="gem-tier-tag lineage">Lineage</span>' : (gm.tier > 0 ? '<span class="gem-tier-tag">T' + gm.tier + '</span>' : ''))
           : '';
-        return (gi > 0 ? '<span class="link-bar" title="Linked Support"></span>' : '') +
+        return (gi > 0 ? '<span class="link-bar" title="Support Priority #' + gi + '"></span>' : '') +
           '<button type="button" class="gem-socket ' + clr + (isFirst ? " active-gem" : "") + (isSel ? " selected" : "") + '" data-gem="' + esc(g) + '">' +
+            orderPip +
             renderGemArtHtml(g, gm) +
             '<span>' + esc(g) + '</span>' +
             tierBadge +
           '</button>';
       }).join("");
       const spCost = Number(sk.spirit_cost || 0);
+      const rawNote = (sk.notes || "").trim();
+      const noteHtml = !rawNote ? "" : (
+        rawNote.length <= 75
+          ? '<div class="skill-note">' + esc(rawNote) + '</div>'
+          : '<details class="skill-note-fold"><summary>Usage tip &#9662;</summary><div>' + esc(rawNote) + '</div></details>'
+      );
       return '<div class="skill-row role-' + esc(sk.role || "Main") + '">' +
         '<div class="skill-row-head">' +
           '<div><span class="role-tag">' + esc(sk.role || "Main") + '</span> <strong style="margin-left:5px;">' + esc(sk.label) + '</strong></div>' +
-          (spCost > 0 ? '<span class="badge accent">' + spCost + ' Spirit</span>' : '<span class="badge">0 Spirit</span>') +
+          (spCost > 0 ? '<span class="badge accent">' + spCost + ' Spirit</span>' : '') +
         '</div>' +
         '<div class="skill-chain">' + chainHtml + '</div>' +
-        (sk.notes ? '<div class="skill-note">' + esc(sk.notes) + '</div>' : '') +
+        noteHtml +
       '</div>';
     }).join("");
 
     const skillsSectionHtml = showSkills ? (
       '<div class="subpanel">' +
-        '<h4>Skills, Links &amp; Spirit Setup</h4>' +
+        '<h4>Skill Links &amp; Support Priority Order</h4>' +
         '<div class="spirit-bar">' +
-          '<div style="font-size:12px;"><strong>Planned Skill Spirit:</strong> <span style="color:var(--primary);">' + totalSkillSpirit + ' Spirit</span> <span style="color:var(--muted-foreground);">(' + Math.round(spTot) + ' PoB2 cap / ' + Math.round(spUnres) + ' unreserved)</span></div>' +
+          '<div style="font-size:12px;"><strong>Spirit:</strong> <span style="color:var(--primary-bright);">' + totalSkillSpirit + ' / ' + Math.round(spTot) + '</span> <span style="color:var(--muted-foreground);">(' + Math.round(spUnres) + ' free) &bull; Supports numbered 1 &rarr; 4 in add order</span></div>' +
           '<div class="tree-group">' + roleFilterHtml + '</div>' +
         '</div>' +
         skillsRowsHtml +
@@ -2563,19 +2756,45 @@ __EXTRA_CSS__
       '</div>'
     ) : "";
 
-    // Build Full-Width Gear & Rune Table
-    const gearRows = (st.gear_priorities || []).map(g => {
+    // Build Scannable Gear Cards ("What to Equip + What to Look For + Easy Upgrades")
+    const gearList = st.gear_priorities || [];
+    let easyUpgrades = Array.isArray(st.easy_upgrades) && st.easy_upgrades.length ? st.easy_upgrades.slice() : [];
+    if (!easyUpgrades.length) {
+      gearList.forEach(g => {
+        if (g.unique_option) easyUpgrades.push(g.slot + ": " + g.unique_option);
+        else if (g.rune_or_soul_core && g.rune_or_soul_core !== "-" && easyUpgrades.length < 4) {
+          easyUpgrades.push(g.slot + " Rune: " + g.rune_or_soul_core);
+        }
+      });
+      (st.swap_checklist || []).filter(c => c.required).slice(0, 3).forEach(c => {
+        if (easyUpgrades.length < 6) easyUpgrades.push(c.label);
+      });
+    }
+    const easyUpgHtml = easyUpgrades.length ? (
+      '<div class="easy-upg-box">' +
+        '<div class="easy-upg-title">Easy Upgrades &amp; Quick Wins</div>' +
+        '<div class="easy-upg-list">' + easyUpgrades.map(u => '<span class="easy-upg-pill">' + esc(u) + '</span>').join("") + '</div>' +
+      '</div>'
+    ) : "";
+
+    const gearCardsHtml = gearList.map(g => {
       const baseTxt = g.target_base && g.unique_option
-        ? (g.target_base + " (Alt: " + g.unique_option + ")")
-        : (g.target_base || g.unique_option || "Rare");
+        ? (g.target_base + ' <span style="color:var(--primary-bright);font-weight:600;">(' + g.unique_option + ')</span>')
+        : esc(g.target_base || g.unique_option || "Rare");
       const statsHtml = (g.priority_stats || []).map(s => '<span class="stat-pill">' + esc(s) + '</span>').join("");
-      return '<tr><td><strong>' + esc(g.slot) + '</strong></td><td>' + esc(baseTxt) + '</td><td>' + (statsHtml || "-") + '</td><td><span class="gem-chip">' + esc(g.rune_or_soul_core || "-") + '</span></td></tr>';
+      const runeTxt = (g.rune_or_soul_core || "").trim();
+      return '<div class="gear-card">' +
+        '<div class="gear-card-head"><span class="gear-slot-lbl">' + esc(g.slot) + '</span><span class="gear-base-lbl">' + baseTxt + '</span></div>' +
+        (statsHtml ? '<div class="gear-stats-row"><span style="font-size:10px;color:#8e887a;text-transform:uppercase;margin-right:2px;">Look for:</span>' + statsHtml + '</div>' : '') +
+        (runeTxt && runeTxt !== "-" ? '<div class="gear-rune-row"><span>Socket:</span> <span class="gem-chip main" style="margin:0;">' + esc(runeTxt) + '</span></div>' : '') +
+      '</div>';
     }).join("");
 
     const gearSectionHtml = showGear ? (
       '<div class="subpanel">' +
-        '<h4>Gear, Bases &amp; Rune Priorities</h4>' +
-        '<table class="gear-tbl"><thead><tr><th style="width:15%;">Slot</th><th style="width:28%;">Base / Unique Target</th><th style="width:39%;">Priority Stats</th><th style="width:18%;">Rune / Core</th></tr></thead><tbody>' + gearRows + '</tbody></table>' +
+        '<h4>What to Equip, Look For &amp; Easy Upgrades</h4>' +
+        easyUpgHtml +
+        '<div class="gear-grid">' + gearCardsHtml + '</div>' +
       '</div>'
     ) : "";
 
@@ -2594,36 +2813,55 @@ __EXTRA_CSS__
     const readyCls = (reqTotal > 0 && reqDone === reqTotal) ? "ready" : "pending";
     const readyTxt = reqTotal > 0 ? ("Swap Readiness: " + reqDone + " / " + reqTotal + " Required") : "Stage Checklist";
 
-    const checklistSectionHtml = showCheck ? (
+    const checklistSectionHtml = (activeSection === "checklist") ? (
       '<div class="two-col">' +
-        '<div class="subpanel" style="margin-bottom:0;"><h4>Leveling &amp; Swap Checklist</h4>' +
+        '<div class="subpanel" style="margin-bottom:0;"><h4>Swap Checklist</h4>' +
           (chks.length ? '<div class="chk-ready ' + readyCls + '">' + readyTxt + '</div>' + chkHtml : '<div style="font-size:12px;color:var(--muted-foreground);">No prerequisites listed.</div>') +
         '</div>' +
-        '<div class="subpanel" style="margin-bottom:0;"><h4>Passive &amp; Ascendancy Notes</h4>' +
+        '<div class="subpanel" style="margin-bottom:0;"><h4>Ascendancy &amp; Milestones</h4>' +
           (ascHtml ? '<div style="margin-bottom:8px;">' + ascHtml + '</div>' : '') +
           '<ul class="clean">' + passivesHtml + '</ul>' +
         '</div>' +
       '</div>'
-    ) : "";
+    ) : (showCheck && (chks.length || ascHtml || passivesHtml) ? (
+      '<details class="fold-card" style="margin-top:8px;">' +
+        '<summary><span>Swap Checklist &amp; Ascendancy Order</span><span class="fold-summary-meta">' + esc(readyTxt) + ' &#9662;</span></summary>' +
+        '<div class="fold-inner two-col">' +
+          '<div>' + (chks.length ? chkHtml : '') + '</div>' +
+          '<div>' + (ascHtml ? '<div style="margin-bottom:8px;">' + ascHtml + '</div>' : '') + '<ul class="clean">' + passivesHtml + '</ul></div>' +
+        '</div>' +
+      '</details>'
+    ) : "");
 
     bodyEl.innerHTML =
-      '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;">' +
-        '<div style="font-size:13px;">' + esc(st.summary) + '</div>' +
-        '<span class="badge accent">Stage Feel: ' + esc(fa.grade || "A") + ' (' + (fa.overall_score != null ? Number(fa.overall_score).toFixed(1) : "-") + '/10)</span>' +
-      '</div>' +
       '<div class="stats-grid">' +
         dpsBoxesHtml +
         '<div class="stat-box"><div class="stat-k">Crit / Speed</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Life + ES Pool</div><div class="stat-v">' + fmtNum(pool) + ' (' + fmtNum(dfn.life) + ' / ' + fmtNum(dfn.energy_shield) + ')</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Phys/Ele Max Hit</div><div class="stat-v">' + fmtNum(mh) + (chaosMh ? ' <span style="font-size:11px;color:var(--muted-foreground);">(Ch ' + fmtNum(chaosMh) + ')</span>' : '') + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Spirit (Free / Tot)</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Res (F / C / L / Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Life + ES</div><div class="stat-v">' + fmtNum(pool) + ' (' + fmtNum(dfn.life) + '/' + fmtNum(dfn.energy_shield) + ')</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Max Hit</div><div class="stat-v">' + fmtNum(mh) + (chaosMh ? ' <span style="font-size:11px;color:var(--muted-foreground);">(Ch ' + fmtNum(chaosMh) + ')</span>' : '') + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Res (F/C/L/Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
       '</div>' +
       treeSectionHtml +
       skillsSectionHtml +
-      levelingSectionHtml +
       gearSectionHtml +
+      levelingSectionHtml +
       checklistSectionHtml;
+
+    bodyEl.querySelectorAll('[data-toggle-step]').forEach(el => {
+      el.addEventListener("click", () => {
+        const sid = el.getAttribute("data-toggle-step");
+        const card = bodyEl.querySelector('.lvl-step[data-step-id="' + sid + '"]');
+        const currentlyOpen = card && !card.classList.contains("collapsed");
+        expandedSteps[sid] = !currentlyOpen;
+        renderStage(false);
+      });
+    });
+    document.getElementById("btnToggleAllSteps")?.addEventListener("click", () => {
+      expandAllSteps = !expandAllSteps;
+      expandedSteps = {};
+      renderStage(false);
+    });
 
     bodyEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
       cb.addEventListener("change", () => {
