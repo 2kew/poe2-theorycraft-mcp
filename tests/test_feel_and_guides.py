@@ -218,6 +218,44 @@ def test_extract_pob_attr_overrides_synthetic_code() -> None:
     assert tree_layout.extract_pob_attr_overrides("") == {}
 
 
+def test_endgame_guide_hero_mechanic_and_no_leveling_clutter(tmp_path: Path) -> None:
+    st = _sample_stats()
+    fa = feel_audit.audit_build_feel(st, stage_type="endgame", active_buttons=2)
+    spec = BuildGuideSpec(
+        slug="test-endgame-infiltrator",
+        title="Spectral Impale Viper Strike Infiltrator",
+        subtitle="Dual Weapon-Set Dagger Mapper & Boss One-Shot",
+        core_mechanic="Clear packs with Set 1 bleed chains, stack Spectral Impales with Ethereal Knives, then auto-swap to Set 2 Viper Strike to detonate bosses.",
+        base_class="Shadow",
+        ascendancy="Infiltrator",
+        budget="mid_budget",
+        overview="Endgame dagger infiltrator.",
+        scorecard=fa,
+        stages=[
+            ProgressionStageSpec(
+                stage_id="endgame",
+                label="Endgame T15+",
+                level_range="Lv 88–94",
+                stage_type="endgame",
+                pob_code="eNrtAAAAAA==",
+                live_stats=st,
+                feel_audit=fa,
+                skills=[SkillGroupSpec(label="Boss Finisher", gems=["Viper Strike", "Heavy Swing"], role="Main")],
+                gear_priorities=[GearSlotPriority(slot="Mainhand", target_base="Hexed Blade", priority_stats=["150%+ Phys"])],
+                easy_upgrades=["Anoint Leeching Toxins (Greed + Suffering + Suffering)"],
+            )
+        ],
+    )
+    pub = web_guide.publish_guide(spec, client=None, guides_dir=tmp_path)
+    html_text = Path(pub["html_path"]).read_text(encoding="utf-8")
+    md_text = Path(pub["md_path"]).read_text(encoding="utf-8")
+    assert "hero-mechanic" in html_text
+    assert "Clear packs with Set 1 bleed chains" in html_text
+    assert "Passive Tree, Skill Links & Gear" in html_text
+    assert "Easy Upgrades & Quick Wins" in md_text
+    assert "Step-by-Step Leveling Walkthrough" not in md_text
+
+
 def test_tree_layout_geometry_and_pob_overrides() -> None:
     layout = tree_layout.load_tree_layout()
     nodes = layout["nodes"]

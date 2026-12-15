@@ -82,6 +82,7 @@ class BuildGuideSpec(BaseModel):
     slug: str
     title: str
     subtitle: str = ""
+    core_mechanic: str = ""
     patch: str = "1.0.0"
     base_class: str
     ascendancy: str

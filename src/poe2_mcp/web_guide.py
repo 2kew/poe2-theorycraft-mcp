@@ -494,6 +494,27 @@ _EXTRA_CSS = """
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.hero-mechanic {
+  margin: 0 0 12px 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  border-left: 3px solid var(--primary);
+  background: rgba(10, 12, 18, 0.72);
+  color: #e4ddce;
+  font-size: 12.5px;
+  line-height: 1.48;
+  max-width: 760px;
+}
+.hero-mechanic-lbl {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--primary-bright, #f2cf7e);
+  margin-right: 7px;
+}
 .badges {
   display: flex;
   flex-wrap: wrap;
@@ -1370,6 +1391,7 @@ __EXTRA_CSS__
       <div>
         <h1 class="title">__TITLE_ESC__</h1>
         <p class="subtitle">__SUBTITLE_ESC__</p>
+        __HERO_MECHANIC_HTML__
         <div class="badges">
           <span class="badge accent">Patch __PATCH_ESC__</span>
           <span class="badge">__CLASS_ESC__ &rarr; __ASC_ESC__</span>
@@ -1384,7 +1406,7 @@ __EXTRA_CSS__
       </div>
     </div>
     <div class="toolbar">
-      <button class="btn primary" id="btnCopyPob" type="button">Copy Stage PoB2 Code</button>
+      <button class="btn primary" id="btnCopyPob" type="button">Copy PoB2 Code</button>
       <button class="btn" id="btnShareAgent" type="button">Share to Agent (Copy POE2GUIDE1)</button>
       <button class="btn" id="btnResetProgress" type="button">Reset Checklists</button>
       <span class="toast" id="toastMsg"></span>
@@ -1396,7 +1418,7 @@ __EXTRA_CSS__
   </div>
 
   <div class="card">
-    <div class="section-title">Passive Skill Tree, Gem Links &amp; Progression</div>
+    <div class="section-title" id="mainSectionTitle">__MAIN_SECTION_TITLE__</div>
     <div class="tabs" id="stageTabs"></div>
     <div class="sec-pills" id="sectionPills"></div>
     <div id="stageBody"></div>
@@ -1459,7 +1481,12 @@ __EXTRA_CSS__
   const DATA = __DATA_JSON__;
   const TREE = DATA.tree || { orbitRadii: [], main: { nodes: [], edges: [] }, ascendancies: {}, stages: [] };
   const GEM_META = DATA.gemMeta || {};
-  let activeIdx = (DATA.stages.length && DATA.stages[0].leveling_steps && DATA.stages[0].leveling_steps.length) ? 0 : Math.max(0, DATA.stages.length - 1);
+  function isLevelingStage(st) {
+    if (!st) return false;
+    const t = String(st.stage_type || "").toLowerCase();
+    return /campaign|level|act/.test(t);
+  }
+  let activeIdx = 0;
   let activeSection = "all";
   let roleFilter = "all";
   let selectedGemKey = null;
@@ -1579,9 +1606,22 @@ __EXTRA_CSS__
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
   function renderTabs() {
+    const copyBtn = document.getElementById("btnCopyPob");
+    const cur = DATA.stages[activeIdx];
+    if (copyBtn) {
+      copyBtn.textContent = (DATA.stages.length > 1 && cur && cur.label)
+        ? ("Copy " + cur.label + " PoB2 Code")
+        : "Copy PoB2 Code";
+    }
+    if (DATA.stages.length <= 1) {
+      tabsEl.innerHTML = "";
+      tabsEl.style.display = "none";
+      return;
+    }
+    tabsEl.style.display = "flex";
     tabsEl.innerHTML = DATA.stages.map((st, idx) =>
       '<button type="button" class="tab ' + (idx === activeIdx ? "active" : "") + '" data-idx="' + idx + '">' +
-      esc(st.label) + ' (' + esc(st.level_range) + ')</button>'
+      esc(st.label) + (st.level_range ? ' (' + esc(st.level_range) + ')' : '') + '</button>'
     ).join("");
     tabsEl.querySelectorAll(".tab").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -1603,6 +1643,7 @@ __EXTRA_CSS__
   function renderSectionPills() {
     const curStage = DATA.stages[activeIdx];
     const hasSteps = !!(curStage && curStage.leveling_steps && curStage.leveling_steps.length);
+    const stepPillLabel = isLevelingStage(curStage) ? "Step-by-Step Leveling" : "Upgrade Roadmap";
     if (!hasSteps && activeSection === "leveling") activeSection = "all";
     const secs = [["all", "Quick Guide"]];
     secs.push(
@@ -1610,7 +1651,7 @@ __EXTRA_CSS__
       ["skills", "Skills & Order"],
       ["gear", "Equip & Upgrades"]
     );
-    if (hasSteps) secs.push(["leveling", "Step-by-Step Leveling"]);
+    if (hasSteps) secs.push(["leveling", stepPillLabel]);
     secs.push(["checklist", "Checklist"]);
     secEl.innerHTML = secs.map(([k, lbl]) =>
       '<button type="button" class="sec-pill ' + (activeSection === k ? "active" : "") + '" data-sec="' + k + '">' + esc(lbl) + '</button>'
@@ -2631,10 +2672,11 @@ __EXTRA_CSS__
           ) : '') +
         '</div>';
       }).join("");
+      const stepsHeading = isLevelingStage(st) ? "Step-by-Step Leveling" : "Upgrade Roadmap";
       levelingSectionHtml =
         '<div class="subpanel">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
-            '<h4 style="margin:0;">Step-by-Step Leveling (' + stepsDone + '/' + rawSteps.length + ')</h4>' +
+            '<h4 style="margin:0;">' + stepsHeading + ' (' + stepsDone + '/' + rawSteps.length + ')</h4>' +
             '<button type="button" class="btn sm" id="btnToggleAllSteps">' + (expandAllSteps ? 'Collapse Steps' : 'Expand All Steps') + '</button>' +
           '</div>' +
           stepCardsHtml +
@@ -2662,6 +2704,7 @@ __EXTRA_CSS__
         (nb.asc ? "Asc: " : "") + esc(nb.name) + (nb.isNew ? " +" : "") + '</button>';
     }).join("");
 
+    const showTreeSlider = isLevelingStage(st) || (st.allocation_order && st.allocation_order.length > 0);
     const treeSectionHtml = showTree ? (
       '<div class="subpanel tree-panel">' +
         '<h4>Interactive Passive Skill Tree (In-Game Patch 1.0)</h4>' +
@@ -2676,7 +2719,7 @@ __EXTRA_CSS__
             '<button type="button" class="btn sm" id="btnTreeFullscreen">Fullscreen</button>' +
           '</div>' +
         '</div>' +
-        '<div class="tree-slider-bar">' +
+        '<div class="tree-slider-bar"' + (showTreeSlider ? '' : ' style="display:none;"') + '>' +
           '<button type="button" class="btn sm" id="btnStepPrev">&#9664;</button>' +
           '<input id="treeStepSlider" class="tree-slider" type="range" min="0" max="' + statePreview.maxStep + '" value="' + statePreview.curStep + '">' +
           '<button type="button" class="btn sm" id="btnStepNext">&#9654;</button>' +
@@ -2810,12 +2853,15 @@ __EXTRA_CSS__
       if (c.required) { reqTotal++; if (done) reqDone++; }
       return '<label class="chk-item"><input type="checkbox" data-k="' + esc(k) + '" ' + (done ? "checked" : "") + '><span>' + (c.required ? "<strong>[REQ]</strong> " : "") + esc(c.label) + '</span></label>';
     }).join("");
+    const isLvl = isLevelingStage(st);
     const readyCls = (reqTotal > 0 && reqDone === reqTotal) ? "ready" : "pending";
-    const readyTxt = reqTotal > 0 ? ("Swap Readiness: " + reqDone + " / " + reqTotal + " Required") : "Stage Checklist";
+    const readyPrefix = isLvl ? "Swap Readiness: " : "Setup Readiness: ";
+    const readyTxt = reqTotal > 0 ? (readyPrefix + reqDone + " / " + reqTotal + " Required") : (isLvl ? "Stage Checklist" : "Build Checklist");
+    const chkTitle = isLvl ? "Swap Checklist &amp; Ascendancy Order" : "Build Checklist &amp; Ascendancy";
 
     const checklistSectionHtml = (activeSection === "checklist") ? (
       '<div class="two-col">' +
-        '<div class="subpanel" style="margin-bottom:0;"><h4>Swap Checklist</h4>' +
+        '<div class="subpanel" style="margin-bottom:0;"><h4>' + (isLvl ? 'Swap Checklist' : 'Build Checklist') + '</h4>' +
           (chks.length ? '<div class="chk-ready ' + readyCls + '">' + readyTxt + '</div>' + chkHtml : '<div style="font-size:12px;color:var(--muted-foreground);">No prerequisites listed.</div>') +
         '</div>' +
         '<div class="subpanel" style="margin-bottom:0;"><h4>Ascendancy &amp; Milestones</h4>' +
@@ -2825,7 +2871,7 @@ __EXTRA_CSS__
       '</div>'
     ) : (showCheck && (chks.length || ascHtml || passivesHtml) ? (
       '<details class="fold-card" style="margin-top:8px;">' +
-        '<summary><span>Swap Checklist &amp; Ascendancy Order</span><span class="fold-summary-meta">' + esc(readyTxt) + ' &#9662;</span></summary>' +
+        '<summary><span>' + chkTitle + '</span><span class="fold-summary-meta">' + esc(readyTxt) + ' &#9662;</span></summary>' +
         '<div class="fold-inner two-col">' +
           '<div>' + (chks.length ? chkHtml : '') + '</div>' +
           '<div>' + (ascHtml ? '<div style="margin-bottom:8px;">' + ascHtml + '</div>' : '') + '<ul class="clean">' + passivesHtml + '</ul></div>' +
@@ -2990,6 +3036,22 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     mech_li = "".join(f"<li>{html.escape(m)}</li>" for m in spec.mechanic_proof)
     pros_li = "".join(f"<li>{html.escape(p)}</li>" for p in spec.pros)
     cons_li = "".join(f"<li>{html.escape(c)}</li>" for c in spec.cons)
+    hero_mech_text = (getattr(spec, "core_mechanic", "") or spec.overview or "").strip()
+    hero_mech_html = (
+        f'<div class="hero-mechanic"><span class="hero-mechanic-lbl">Core Mechanic</span>{html.escape(hero_mech_text)}</div>'
+        if hero_mech_text
+        else ""
+    )
+    has_leveling_stage = any(
+        re.search(r"campaign|level|act", str(getattr(st, "stage_type", "") or ""), re.I)
+        for st in spec.stages
+    )
+    if len(spec.stages) <= 1:
+        main_section_title = "Passive Tree, Skill Links & Gear"
+    elif has_leveling_stage:
+        main_section_title = "Passive Skill Tree, Gem Links & Progression"
+    else:
+        main_section_title = "Endgame Setup, Passive Tree & Gear"
 
     replacements = {
         "__THEME_CSS__": "" if embed_mode else _THEME_CSS,
@@ -2997,6 +3059,8 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "__EXTRA_CSS__": _EXTRA_CSS,
         "__TITLE_ESC__": html.escape(spec.title),
         "__SUBTITLE_ESC__": html.escape(spec.subtitle or spec.overview[:160]),
+        "__HERO_MECHANIC_HTML__": hero_mech_html,
+        "__MAIN_SECTION_TITLE__": main_section_title,
         "__PATCH_ESC__": html.escape(spec.patch),
         "__CLASS_ESC__": html.escape(spec.base_class),
         "__ASC_ESC__": html.escape(spec.ascendancy),
@@ -3069,8 +3133,13 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
             if amb_s:
                 scen_parts.append(f"{amb_s.get('stat_set_label', 'Ambushing')} Burst `{amb_s.get('combined_dps', 0):,.1f}` DPS")
             lines.append(f"- **Scenario Breakdown:** " + " | ".join(scen_parts))
+        if getattr(st, "easy_upgrades", None):
+            lines.append("- **Easy Upgrades & Quick Wins:**")
+            for u in st.easy_upgrades:
+                lines.append(f"  - {u}")
         if getattr(st, "leveling_steps", None):
-            lines.append("- **Step-by-Step Leveling Walkthrough:**")
+            is_lvl_st = bool(re.search(r"campaign|level|act", str(getattr(st, "stage_type", "") or ""), re.I))
+            lines.append("- **Step-by-Step Leveling Walkthrough:**" if is_lvl_st else "- **Upgrade Roadmap:**")
             for idx, lv in enumerate(st.leveling_steps, 1):
                 z = f" ({lv.zone_or_quest})" if lv.zone_or_quest else ""
                 lines.append(f"  - [ ] **{idx}. {lv.level}{z} — {lv.headline}**")
