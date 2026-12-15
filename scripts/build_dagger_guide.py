@@ -597,6 +597,8 @@ def verify_checkpoints_in_pob(client: PoB2Client) -> tuple[list[dict[str, Any]],
                     alloc_ids=[SHADOW_START] + prefix,
                     attr_switches={str(n): ATTR_SWITCHES[n] for n in prefix if n in ATTR_SWITCHES},
                 )
+            for slot, base in cp["bases"].items():
+                client.call("equip_item", build_id=bid, slot_name=slot, raw_text=f"Rarity: Normal\n{base}")
             groups: list[Group] = list(cp["groups"]) + list(cp.get("alt_groups", []))
             for idx, (active, glv, supports) in enumerate(groups, start=1):
                 client.call(
@@ -604,8 +606,6 @@ def verify_checkpoints_in_pob(client: PoB2Client) -> tuple[list[dict[str, Any]],
                     gems=[{"name": active, "level": glv}] + [{"name": s_, "level": 1} for s_ in supports],
                     set_as_main=(idx == 1), include_in_full_dps=False,
                 )
-            for slot, base in cp["bases"].items():
-                client.call("equip_item", build_id=bid, slot_name=slot, raw_text=f"Rarity: Normal\n{base}")
             stats = client.call("get_stats", build_id=bid)["stats"]
             attrs = stats["attributes"]
             char = stats["character"]

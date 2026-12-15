@@ -14,16 +14,17 @@ from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_client import get_pob_client
 
 
-INSTRUCTIONS = """You are a Path of Exile 2 (Patch 1.0.0+) theorycrafting and build-engineering buddy.
-Always ground every gem, unique, passive node, ascendancy, Spirit cost, DPS, and EHP claim in tool outputs:
-1. Never trust PoE1 intuition (PoE2 has Spirit, single-step conversion, tiered support families, Meta energy, weapon-set passives, Shadow/Duelist in 1.0).
-2. Call `get_patch_info`, `get_class_overview`, `suggest_pivots`, `find_synergies`, `find_mechanic_loops`, or `find_scaling_stacks` to discover strong interactions.
-3. When upstream PoB2 lags the patch, flag unsupported mechanics. Do not start game-file extraction when refreshing or simulating a build.
-4. Build and verify characters live in Path of Building 2 (`create_build`, `equip_item`, `set_skill_setup`, `modify_passives`, `set_config`, `get_build_stats`).
-5. Check `optimize_supports`, `optimize_passives`, `rank_uniques_for_slot`, and `simulate_combat_loop` to verify sustain, ICDs, Spirit >= 0, resists, and max hit taken.
-6. Check `query_mechanics_ledger` before assuming hidden server interactions; audit any PoB2 blind spots with `audit_unparsed_mods`, model unimplemented mechanics explicitly via `simulate_mechanic_hypothesis` / `set_custom_mods` / `apply_ledger_overrides` (clearly separating `[PoB2 Floor]` vs `[Hypothesis]` vs `[In-Game Confirmed]`), and persist confirmed or busted findings via `record_mechanic_finding`.
-7. Score every build stage with `audit_build_feel` (Maxroll-style 6-axis scorecard + playability gates) and publish standardized interactive guides + portable `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`).
-8. For the user's own PoE2 characters, keep live background PoB2 refresh separate from local saved snapshots:
+INSTRUCTIONS = """You are a Path of Exile 2 (latest live patch) theorycrafting and build-engineering buddy.
+Always ground every gem, unique, passive node, ascendancy, anoint recipe, Spirit cost, DPS, and EHP claim in live tool outputs:
+1. Never trust PoE1 intuition or older PoE2 patch memory (PoE2 has Spirit, single-step conversion, tiered support families, Meta energy, weapon-set passives, Shadow/Duelist in 1.0, and frequent patch/hotfix changes).
+2. Always call `get_patch_info` first and inspect `freshness`. If `freshness.status != "fresh"` (upstream PoB2 updated, local PoE2 client patched, or DB missing live datamine overlay), call `sync_latest_patch` before giving gem/tree/anoint recommendations.
+3. Never recommend gems flagged `availability == "retired_or_unavailable"` (`search_gems`, `optimize_supports`, and `find_synergies` hide them by default). Always respect passive `ascendancy` ownership, `unlock_requires` (hidden nodes like `Commandments of Silence` that require a prerequisite notable), and live `anoint_recipe` oils from `search_passives`.
+4. Do not start game-file extraction when refreshing or simulating a build.
+5. Build and verify characters live in Path of Building 2 (`create_build`, `equip_item`, `set_skill_setup`, `modify_passives`, `set_config`, `get_build_stats`).
+6. Check `optimize_supports`, `optimize_passives`, `rank_uniques_for_slot`, and `simulate_combat_loop` to verify sustain, ICDs, Spirit >= 0, resists, and max hit taken.
+7. Check `query_mechanics_ledger` before assuming hidden server interactions; audit any PoB2 blind spots with `audit_unparsed_mods`, model unimplemented mechanics explicitly via `simulate_mechanic_hypothesis` / `set_custom_mods` / `apply_ledger_overrides` (clearly separating `[PoB2 Floor]` vs `[Hypothesis]` vs `[In-Game Confirmed]`), and persist confirmed or busted findings via `record_mechanic_finding`.
+8. Score every build stage with `audit_build_feel` (Maxroll-style 6-axis scorecard + playability gates) and publish standardized interactive guides + portable `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`).
+9. For the user's own PoE2 characters, keep live background PoB2 refresh separate from local saved snapshots:
    - Refresh live characters on request using `refresh_pob_character` (with `pob_status` and `list_pob_characters` as needed). Only prompt the user to sign in (or call `pob_login`) when a tool returns `sign_in_required`.
    - Never assume a saved build (`list_saved_builds`, `simulate_saved_build`) is live character data; saved builds are local XML snapshots with a UTC modified timestamp (`source="saved_snapshot"`, `is_live=false`), and `simulate_saved_build` re-reads the file from disk into a fresh `build_id` on every call."""
 
@@ -71,10 +72,18 @@ def search_gems(
     gem_type: str | None = None,
     weapon_type: str | None = None,
     limit: int = 20,
+    include_unavailable: bool = False,
 ) -> list[dict[str, Any]]:
-    """Search PoE2 1.0 skill, support, buff, and meta gems (FTS5 over name, tags, description, stats)."""
+    """Search live PoE2 skill, support, buff, and meta gems (excludes retired/unavailable supports by default)."""
     with _conn() as conn:
-        return db.search_gems(conn, query=query, gem_type=gem_type, weapon_type=weapon_type, limit=min(limit, 50))
+        return db.search_gems(
+            conn,
+            query=query,
+            gem_type=gem_type,
+            weapon_type=weapon_type,
+            limit=min(limit, 50),
+            include_unavailable=include_unavailable,
+        )
 
 
 @mcp.tool()
@@ -789,6 +798,85 @@ def build_proxy_skill_override(
             gem_level=gem_level,
             apply_to_build=apply_to_build,
         )
+
+
+@mcp.tool()
+def sync_latest_patch(
+    pull_pob2: bool = True,
+    refresh_datamine: bool = True,
+    force_datamine: bool = False,
+    branch: str = "dev",
+) -> dict[str, Any]:
+    """Sync upstream PoB2 + local PoE2 Steam/GGPK client datamine (retired gem filter & live anoints) and atomically rebuild `data/poe2.db`."""
+    import subprocess
+    from poe2_mcp.config import POB2_DIR
+    from scripts.build_index import build_index
+
+    steps: dict[str, Any] = {}
+    if pull_pob2 and (POB2_DIR / ".git").exists():
+        try:
+            subprocess.run(
+                ["git", "-C", str(POB2_DIR), "fetch", "--depth", "1", "origin", branch],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            subprocess.run(
+                ["git", "-C", str(POB2_DIR), "reset", "--hard", "FETCH_HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            head = subprocess.run(
+                ["git", "-C", str(POB2_DIR), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.strip()
+            steps["pob2_sync"] = {"ok": True, "branch": branch, "head": head}
+        except Exception as exc:
+            steps["pob2_sync"] = {"ok": False, "error": str(exc)}
+
+    # Close any live PoB2 worker before dumping so it reloads the updated PoB2 files.
+    try:
+        get_pob_client().close()
+    except Exception:
+        pass
+
+    if refresh_datamine:
+        fresh = datamine.check_client_freshness()
+        if fresh.get("client_detected") and (force_datamine or fresh.get("needs_datamine")):
+            try:
+                with _conn() as conn:
+                    dm_res = datamine.datamine_local_client(
+                        conn,
+                        force_extract=force_datamine,
+                        limit=5,
+                    )
+                steps["datamine"] = {
+                    "ok": True,
+                    "cached_extraction": dm_res.get("cached_extraction"),
+                    "latest_league_string": dm_res.get("latest_league_string"),
+                    "counts": dm_res.get("counts"),
+                }
+            except Exception as exc:
+                steps["datamine"] = {"ok": False, "error": str(exc)}
+        else:
+            steps["datamine"] = {
+                "ok": True,
+                "skipped": True,
+                "reason": "client_not_detected" if not fresh.get("client_detected") else "snapshot_already_fresh",
+            }
+
+    info = build_index(use_existing_dump=False)
+    steps["index_rebuild"] = {"ok": True, "patch_info": info}
+    return {
+        "ok": True,
+        "steps": steps,
+        "patch_info": info,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -6,12 +6,13 @@ import heapq
 import json
 import re
 import sqlite3
+import subprocess
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp.config import DB_PATH
+from poe2_mcp.config import DB_PATH, POB2_DIR
 
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
@@ -81,7 +82,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
             stats_text TEXT NOT NULL,
             stats_json TEXT NOT NULL,
             neighbors_json TEXT NOT NULL,
-            options_json TEXT
+            options_json TEXT,
+            unlock_requires_json TEXT NOT NULL DEFAULT '[]',
+            anoint_recipe_json TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE VIRTUAL TABLE passives_fts USING fts5(
@@ -121,7 +124,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             unique_triggered INTEGER NOT NULL,
             description TEXT NOT NULL,
             stats_text TEXT NOT NULL,
-            gem_tier INTEGER NOT NULL DEFAULT 0
+            gem_tier INTEGER NOT NULL DEFAULT 0,
+            availability TEXT NOT NULL DEFAULT 'unknown',
+            crafting_level INTEGER NOT NULL DEFAULT 0,
+            is_lineage INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE VIRTUAL TABLE gems_fts USING fts5(
@@ -226,14 +232,117 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _propagate_ascendancy_ownership(passives: list[dict[str, Any]]) -> dict[int, str]:
+    """Infer ascendancy ownership for ascendancy nodes that upstream PoB2 left untagged (e.g. Lethal Venom).
+
+    Any node flagged as an ascendancy frame OR unreachable from the main ClassStart tree while
+    connected to an ascendancy component inherits that component's ascendancy name.
+    """
+    by_id: dict[int, dict[str, Any]] = {}
+    adj: dict[int, set[int]] = {}
+    for p in passives:
+        nid = int(p["id"])
+        by_id[nid] = p
+        adj.setdefault(nid, set())
+    for p in passives:
+        u = int(p["id"])
+        for v_raw in p.get("neighbors") or []:
+            v = int(v_raw)
+            if v in by_id:
+                adj[u].add(v)
+                adj[v].add(u)
+
+    # Mark main-tree reachable nodes from ClassStart (without traversing explicit ascendancy nodes)
+    main_reachable: set[int] = set()
+    q_main: deque[int] = deque()
+    for nid, p in by_id.items():
+        if p.get("node_type") == "ClassStart" or p.get("class_start_id") is not None:
+            if not p.get("ascendancy") and not p.get("is_ascendancy_frame"):
+                main_reachable.add(nid)
+                q_main.append(nid)
+    while q_main:
+        u = q_main.popleft()
+        for v in adj.get(u, ()):
+            if v in main_reachable:
+                continue
+            pv = by_id[v]
+            if pv.get("ascendancy") or pv.get("is_ascendancy_frame") or pv.get("node_type") == "AscendClassStart":
+                continue
+            main_reachable.add(v)
+            q_main.append(v)
+
+    inferred: dict[int, str] = {}
+    q_asc: deque[int] = deque()
+    for nid, p in by_id.items():
+        asc = str(p.get("ascendancy") or "").strip()
+        if asc:
+            inferred[nid] = asc
+            q_asc.append(nid)
+
+    while q_asc:
+        u = q_asc.popleft()
+        asc = inferred[u]
+        for v in adj.get(u, ()):
+            if v in inferred:
+                continue
+            pv = by_id[v]
+            if pv.get("node_type") == "ClassStart":
+                continue
+            if pv.get("is_ascendancy_frame") or (main_reachable and v not in main_reachable):
+                inferred[v] = asc
+                q_asc.append(v)
+    return inferred
+
+
+def _index_datamine_overlay(
+    datamine_snapshot: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[int, list[str]]]:
+    """Build fast lookups from a live local client datamine snapshot for gems & anoint recipes."""
+    gem_by_ge: dict[str, dict[str, Any]] = {}
+    gem_by_name: dict[str, dict[str, Any]] = {}
+    anoint_by_id: dict[int, list[str]] = {}
+    if not isinstance(datamine_snapshot, dict):
+        return gem_by_ge, gem_by_name, anoint_by_id
+
+    for g in datamine_snapshot.get("gems") or []:
+        if not isinstance(g, dict):
+            continue
+        if "availability" not in g:
+            continue
+        ge_id = str(g.get("granted_effect_id") or "").strip().lower()
+        name = str(g.get("name") or "").strip().lower()
+        if ge_id and ge_id not in gem_by_ge:
+            gem_by_ge[ge_id] = g
+        if name and name not in gem_by_name:
+            gem_by_name[name] = g
+
+    recipes = datamine_snapshot.get("anoint_recipes") or {}
+    if isinstance(recipes, dict):
+        for k, v in recipes.items():
+            if not isinstance(v, dict):
+                continue
+            oils = [str(o) for o in (v.get("oils") or []) if str(o).strip()]
+            if not oils:
+                continue
+            try:
+                pid = int(v.get("passive_id", k))
+                anoint_by_id[pid] = oils
+            except (TypeError, ValueError):
+                continue
+    return gem_by_ge, gem_by_name, anoint_by_id
+
+
 def populate_from_dump(
     conn: sqlite3.Connection,
     dump: dict[str, Any],
     pob2_commit: str = "unknown",
+    datamine_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, int]:
-    """Populate all core game tables + FTS5 indexes from tc_dump_game_data output."""
+    """Populate all core game tables + FTS5 indexes from tc_dump_game_data output (with optional live datamine overlay)."""
     init_schema(conn)
     cur = conn.cursor()
+
+    gem_by_ge, gem_by_name, anoint_by_id = _index_datamine_overlay(datamine_snapshot)
 
     classes = dump.get("classes", [])
     for c in classes:
@@ -251,10 +360,15 @@ def populate_from_dump(
         )
 
     passives = dump.get("passives", [])
+    inferred_asc = _propagate_ascendancy_ownership(passives)
     for p in passives:
+        nid = int(p["id"])
+        asc_name = inferred_asc.get(nid, str(p.get("ascendancy") or ""))
         stats_list = [str(s) for s in (p.get("stats") or [])]
         stats_text = "\n".join(stats_list)
         opts = p.get("options")
+        unlock_reqs = [int(x) for x in (p.get("unlock_requires") or []) if isinstance(x, (int, float))]
+        anoint_oils = anoint_by_id.get(nid) or [str(o) for o in (p.get("anoint_recipe") or []) if str(o).strip()]
         fts_name = p.get("name", "")
         fts_stats = stats_text
         if isinstance(opts, dict):
@@ -276,12 +390,12 @@ def populate_from_dump(
             if extra_stats:
                 fts_stats = "\n".join([s for s in [fts_stats, *extra_stats] if s])
         cur.execute(
-            "INSERT INTO passives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO passives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                int(p["id"]),
+                nid,
                 p.get("name", ""),
                 p.get("node_type", "Normal"),
-                p.get("ascendancy", ""),
+                asc_name,
                 p.get("class_start_id"),
                 1 if p.get("is_keystone") else 0,
                 1 if p.get("is_notable") else 0,
@@ -291,14 +405,16 @@ def populate_from_dump(
                 json.dumps(stats_list),
                 json.dumps(p.get("neighbors", [])),
                 json.dumps(opts) if opts else None,
+                json.dumps(unlock_reqs),
+                json.dumps(anoint_oils),
             ),
         )
         cur.execute(
             "INSERT INTO passives_fts VALUES (?, ?, ?, ?, ?)",
             (
-                int(p["id"]),
+                nid,
                 fts_name,
-                p.get("ascendancy", ""),
+                asc_name,
                 p.get("node_type", "Normal"),
                 fts_stats,
             ),
@@ -312,11 +428,27 @@ def populate_from_dump(
         stats_text = "\n".join(stat_lines)
         tags_text = ", ".join(tags)
         wtypes_text = ", ".join(wtypes)
+        gname = str(g.get("name") or "")
+        gname_low = gname.strip().lower()
+        ge_key = str(g.get("granted_effect_id") or "").strip().lower()
+        dm_rec = (gem_by_ge.get(ge_key) if ge_key else None) or gem_by_name.get(gname_low)
+        if gname_low.startswith("[dnt") or gname_low == "coming soon":
+            availability = "retired_or_unavailable"
+            crafting_level = 0
+            is_lineage = 0
+        elif dm_rec is not None:
+            availability = str(dm_rec.get("availability") or "unknown")
+            crafting_level = int(dm_rec.get("crafting_level") or 0)
+            is_lineage = 1 if dm_rec.get("is_lineage") else 0
+        else:
+            availability = "unknown"
+            crafting_level = 0
+            is_lineage = 0
         cur.execute(
-            "INSERT INTO gems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO gems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 g["id"],
-                g.get("name", ""),
+                gname,
                 g.get("base_type", ""),
                 g.get("game_id", ""),
                 g.get("variant_id", ""),
@@ -344,6 +476,9 @@ def populate_from_dump(
                 g.get("description", ""),
                 stats_text,
                 int(g.get("gem_tier") or 0),
+                availability,
+                crafting_level,
+                is_lineage,
             ),
         )
         cur.execute(
@@ -454,6 +589,11 @@ def populate_from_dump(
         "pob2_commit": pob2_commit,
         "built_at": datetime.now(timezone.utc).isoformat(),
         "counts_json": json.dumps(counts),
+        "datamine_overlay": "1" if (gem_by_ge or gem_by_name or anoint_by_id) else "0",
+        "datamine_extracted_at": str(datamine_snapshot.get("extracted_at", "")) if isinstance(datamine_snapshot, dict) else "",
+        "datamine_league": str(datamine_snapshot.get("latest_league_string", "")) if isinstance(datamine_snapshot, dict) else "",
+        "datamine_fingerprint_json": json.dumps(datamine_snapshot.get("fingerprint")) if isinstance(datamine_snapshot, dict) and datamine_snapshot.get("fingerprint") else "",
+        "anoint_recipes_count": str(len(anoint_by_id)),
     }
     for k, v in meta_rows.items():
         cur.execute("INSERT INTO meta VALUES (?, ?)", (k, v))
@@ -473,6 +613,21 @@ def _build_fts_expr(query: str, mode: str = "AND") -> str:
     return " AND ".join(f'"{t}"*' for t in tokens)
 
 
+def _current_pob2_head() -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(POB2_DIR), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
 def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
     rows = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM meta").fetchall()}
     classes = [
@@ -488,13 +643,83 @@ def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
     edge_cnt = conn.execute("SELECT COUNT(*) FROM mechanic_edges").fetchone()[0]
     counts["mechanic_nodes"] = node_cnt
     counts["mechanic_edges"] = edge_cnt
+
+    gem_cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
+    if "availability" in gem_cols:
+        avail_counts = {
+            r["availability"]: int(r["cnt"])
+            for r in conn.execute("SELECT availability, COUNT(*) AS cnt FROM gems GROUP BY availability").fetchall()
+        }
+        counts["gems_by_availability"] = avail_counts
+    if rows.get("anoint_recipes_count"):
+        try:
+            counts["anoint_recipes"] = int(rows["anoint_recipes_count"])
+        except ValueError:
+            pass
+
+    db_commit = rows.get("pob2_commit", "unknown")
+    live_head = _current_pob2_head()
+    db_matches_head = (live_head is None) or (db_commit == live_head)
+
+    client_fresh: dict[str, Any] = {}
+    try:
+        from poe2_mcp import datamine as _dm
+
+        client_fresh = _dm.check_client_freshness()
+    except Exception:
+        client_fresh = {}
+
+    has_overlay = rows.get("datamine_overlay") == "1"
+    db_dm_extracted = rows.get("datamine_extracted_at", "")
+    snap_extracted = client_fresh.get("snapshot_extracted_at") or ""
+    db_matches_snapshot = bool(has_overlay and (not snap_extracted or db_dm_extracted == snap_extracted))
+
+    warnings: list[str] = []
+    status = "fresh"
+    if not db_matches_head:
+        status = "stale_index"
+        warnings.append(
+            f"Knowledge DB was built from PoB2 commit {db_commit}, but vendor/pob2 is at {live_head}. Run sync_latest_patch."
+        )
+    if client_fresh.get("needs_datamine"):
+        status = "client_updated"
+        warnings.append(
+            "Local PoE2 game client files changed (or snapshot lacks live gem availability/anoint recipes). Run sync_latest_patch."
+        )
+    elif client_fresh.get("snapshot_exists") and not db_matches_snapshot:
+        if status == "fresh":
+            status = "stale_index"
+        warnings.append(
+            "Knowledge DB does not yet include the latest local datamine overlay (retired gem filtering + live anoint recipes). Run sync_latest_patch."
+        )
+    elif not has_overlay and not client_fresh.get("client_detected"):
+        warnings.append(
+            "No local PoE2 client datamine overlay present; retired support gem filtering and live anoint recipes are inactive."
+        )
+
+    freshness = {
+        "status": status,
+        "db_pob2_commit": db_commit,
+        "vendor_pob2_head": live_head,
+        "db_matches_pob2_head": db_matches_head,
+        "datamine_overlay_active": has_overlay,
+        "datamine_extracted_at": db_dm_extracted or None,
+        "datamine_league": rows.get("datamine_league") or client_fresh.get("latest_league_string") or None,
+        "client_detected": bool(client_fresh.get("client_detected")),
+        "client_matches_snapshot": bool(client_fresh.get("client_matches_snapshot")),
+        "db_matches_snapshot": db_matches_snapshot,
+        "warnings": warnings,
+        "recommended_action": None if status == "fresh" else "Call `sync_latest_patch()` to update PoB2, datamine local client changes, and rebuild the DB.",
+    }
+
     return {
         "tree_version": rows.get("tree_version", "unknown"),
         "pob_version": rows.get("pob_version", "unknown"),
-        "pob2_commit": rows.get("pob2_commit", "unknown"),
+        "pob2_commit": db_commit,
         "built_at": rows.get("built_at", ""),
         "counts": counts,
         "classes": classes,
+        "freshness": freshness,
     }
 
 
@@ -579,9 +804,13 @@ def search_gems(
     gem_type: str | None = None,
     weapon_type: str | None = None,
     limit: int = 20,
+    include_unavailable: bool = False,
 ) -> list[dict[str, Any]]:
+    gem_cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
     where = ["g.unique_triggered = 0"]
     params: list[Any] = []
+    if not include_unavailable and "availability" in gem_cols:
+        where.append("g.availability != 'retired_or_unavailable'")
     if gem_type:
         where.append("LOWER(g.gem_type) LIKE ?")
         params.append(f"%{gem_type.strip().lower()}%")
@@ -613,6 +842,9 @@ def search_gems(
             "id": r["id"],
             "name": r["name"],
             "gem_type": r["gem_type"],
+            "availability": r["availability"] if "availability" in r.keys() else "unknown",
+            "crafting_level": r["crafting_level"] if "crafting_level" in r.keys() else 0,
+            "is_lineage": bool(r["is_lineage"]) if "is_lineage" in r.keys() else False,
             "tag_string": r["tag_string"],
             "tags": json.loads(r["tags_json"]),
             "weapon_types": [w for w in r["weapon_types"].split(", ") if w],
@@ -740,6 +972,26 @@ def search_passives(
         rows = conn.execute(sql, [*params, limit]).fetchall()
 
     cls_low = (class_name or "").strip().lower()
+    passive_cols = {r[1] for r in conn.execute("PRAGMA table_info(passives)").fetchall()}
+    has_unlock = "unlock_requires_json" in passive_cols
+    has_anoint = "anoint_recipe_json" in passive_cols
+
+    # Pre-resolve unlock prerequisite node names in a single query
+    prereq_ids: set[int] = set()
+    if has_unlock:
+        for r in rows:
+            for uid in json.loads(r["unlock_requires_json"] or "[]"):
+                if isinstance(uid, int):
+                    prereq_ids.add(uid)
+    prereq_names: dict[int, str] = {}
+    if prereq_ids:
+        placeholders = ",".join("?" for _ in prereq_ids)
+        for pr in conn.execute(
+            f"SELECT id, name FROM passives WHERE id IN ({placeholders})",
+            sorted(prereq_ids),
+        ).fetchall():
+            prereq_names[int(pr["id"])] = str(pr["name"])
+
     out: list[dict[str, Any]] = []
     for r in rows:
         name = r["name"]
@@ -752,6 +1004,17 @@ def search_passives(
             "ascendancy": r["ascendancy"],
             "stats": stats,
         }
+        if has_unlock:
+            reqs = json.loads(r["unlock_requires_json"] or "[]")
+            if reqs:
+                item["unlock_requires"] = [
+                    {"id": int(uid), "name": prereq_names.get(int(uid), str(uid))}
+                    for uid in reqs
+                ]
+        if has_anoint:
+            oils = json.loads(r["anoint_recipe_json"] or "[]")
+            if oils:
+                item["anoint_recipe"] = oils
         if isinstance(opts_raw, dict) and opts_raw:
             item["class_variants"] = opts_raw
             if cls_low:
@@ -962,9 +1225,10 @@ def _load_passive_graph(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(passives)").fetchall()}
     attr_col = "is_attribute_choice" if "is_attribute_choice" in cols else "0"
     options_col = "options_json" if "options_json" in cols else "NULL"
+    unlock_col = "unlock_requires_json" if "unlock_requires_json" in cols else "'[]'"
     rows = conn.execute(
         f"SELECT id, name, node_type, ascendancy, stats_json, neighbors_json, {attr_col} AS is_attr, "
-        f"{options_col} AS variants FROM passives"
+        f"{options_col} AS variants, {unlock_col} AS unlock_reqs FROM passives"
     ).fetchall()
     for r in rows:
         graph[int(r["id"])] = {
@@ -976,6 +1240,7 @@ def _load_passive_graph(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
             "neighbors": json.loads(r["neighbors_json"]),
             "is_attribute": bool(r["is_attr"]),
             "variants": json.loads(r["variants"]) if r["variants"] else None,
+            "unlock_requires": json.loads(r["unlock_reqs"] or "[]"),
         }
     _GRAPH_CACHE[db_file] = (mtime, graph)
     return graph
@@ -1102,7 +1367,7 @@ def find_shortest_passive_path(
             walk = parent[walk]
         path_ids.reverse()
         paid_count = sum(1 for pid in path_ids if graph[pid]["node_type"] not in _FREE_PASSIVE_TYPES)
-        return {
+        res_payload: dict[str, Any] = {
             "found": True,
             "target_id": target_id,
             "target_name": target_node["name"],
@@ -1121,6 +1386,13 @@ def find_shortest_passive_path(
             ),
             "tie_break": "fewest_paid_points_then_fewest_attribute_nodes",
         }
+        reqs = target_node.get("unlock_requires") or []
+        if reqs:
+            res_payload["unlock_requires"] = [
+                {"id": int(uid), "name": display_name(int(uid)) if int(uid) in graph else str(uid)}
+                for uid in reqs
+            ]
+        return res_payload
 
     return {"found": False, "target_id": target_id, "target_name": target_node["name"], "error": "No connected path found"}
 

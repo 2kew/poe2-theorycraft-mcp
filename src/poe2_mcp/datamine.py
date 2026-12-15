@@ -28,6 +28,9 @@ CORE_DATC64_PATHS: list[str] = [
     "data/balance/activeskillweaponrequirement.datc64",
     "data/balance/ascendancy.datc64",
     "data/balance/baseitemtypes.datc64",
+    "data/balance/blightcraftingitems.datc64",
+    "data/balance/blightcraftingrecipes.datc64",
+    "data/balance/blightcraftingresults.datc64",
     "data/balance/characters.datc64",
     "data/balance/clientstrings.datc64",
     "data/balance/clientstrings2.datc64",
@@ -53,6 +56,8 @@ CORE_DATC64_PATHS: list[str] = [
     "data/balance/supportgemfamily.datc64",
     "data/balance/supportgems.datc64",
     "data/balance/tags.datc64",
+    "data/balance/uncutgems.datc64",
+    "data/balance/uncutgemtiers.datc64",
     "data/balance/uniquestashlayout.datc64",
     "data/balance/weaponclasses.datc64",
     "data/balance/wieldableclasses.datc64",
@@ -248,7 +253,12 @@ def extract_client_tables(
     if not force_extract and manifest_path.is_file():
         try:
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if prev.get("fingerprint") == fp and (extracted_dir / "data" / "balance" / "skillgems.datc64").is_file():
+            if (
+                prev.get("fingerprint") == fp
+                and prev.get("datc64_requested") == len(CORE_DATC64_PATHS)
+                and (extracted_dir / "data" / "balance" / "skillgems.datc64").is_file()
+                and (extracted_dir / "data" / "balance" / "blightcraftingrecipes.datc64").is_file()
+            ):
                 return {
                     "extracted_dir": str(extracted_dir),
                     "cached": True,
@@ -877,6 +887,21 @@ def _build_snapshot(
                         sup_families.append(fn)
 
             weapon_reqs = _resolve_weapon_reqs(active_row, tables) if active_row else []
+            crafting_level = int(row.get("CraftingLevel") or 0)
+            crafting_types = [int(x) for x in (row.get("CraftingTypes") or []) if isinstance(x, int)]
+            is_lineage = bool(sup_row.get("IsLineage")) if sup_row else False
+            dname_low = display_name.lower()
+            is_dnt = dname_low.startswith("[dnt") or dname_low == "coming soon"
+            if is_dnt:
+                availability = "retired_or_unavailable"
+            elif crafting_level > 0 or crafting_types:
+                availability = "craftable"
+            elif is_lineage:
+                availability = "lineage"
+            elif is_support:
+                availability = "retired_or_unavailable"
+            else:
+                availability = "non_craftable"
 
             gems_out.append(
                 {
@@ -885,6 +910,10 @@ def _build_snapshot(
                     "is_support": is_support,
                     "gem_type": "Support" if is_support else ("Spell" if "Spell" in active_types else "Attack"),
                     "min_level_req": row.get("MinLevelReq") or 1,
+                    "crafting_level": crafting_level,
+                    "crafting_types": crafting_types,
+                    "is_lineage": is_lineage,
+                    "availability": availability,
                     "tags": gem_tags,
                     "active_skill_types": active_types[:20],
                     "allowed_support_types": allowed_types[:20],
@@ -1027,6 +1056,46 @@ def _build_snapshot(
                 }
             )
 
+    # 4b. Decode Live Patch Anoint Recipes from BlightCraftingRecipes -> Results -> PassiveSkills
+    anoint_recipes_out: dict[str, dict[str, Any]] = {}
+    t_bci = tables.get("blightcraftingitems")
+    t_bcr = tables.get("blightcraftingrecipes")
+    t_bcres = tables.get("blightcraftingresults")
+    if t_bci and t_bcr and t_bcres and t_passives:
+        oil_info: dict[int, tuple[str, int]] = {}
+        for i_row in t_bci.rows:
+            short = str(i_row.get("NameShort") or "").strip()
+            tier = int(i_row.get("Tier") or 0)
+            if short:
+                oil_info[i_row["_row"]] = (short, tier)
+        for r_row in t_bcr.rows:
+            res_idx = r_row.get("BlightCraftingResult")
+            res_row = t_bcres.get(res_idx) if isinstance(res_idx, int) else None
+            if not res_row:
+                continue
+            ps_idx = res_row.get("PassiveSkill")
+            ps_row = t_passives.get(ps_idx) if isinstance(ps_idx, int) else None
+            if not ps_row:
+                continue
+            graph_id = ps_row.get("PassiveSkillGraphId")
+            pname = str(ps_row.get("Name") or "").strip()
+            oil_refs = r_row.get("BlightCraftingItems") or []
+            oils: list[str] = []
+            max_tier = 0
+            for oidx in oil_refs:
+                if isinstance(oidx, int) and oidx in oil_info:
+                    oname, otier = oil_info[oidx]
+                    oils.append(oname)
+                    if otier > max_tier:
+                        max_tier = otier
+            if graph_id is not None and oils:
+                anoint_recipes_out[str(int(graph_id))] = {
+                    "passive_id": int(graph_id),
+                    "passive_name": pname,
+                    "oils": oils,
+                    "max_oil_tier": max_tier,
+                }
+
     table_health = {name: tbl.health() for name, tbl in sorted(tables.items())}
     league_name = ""
     t_ln = tables.get("leaguenames")
@@ -1040,7 +1109,7 @@ def _build_snapshot(
                 break
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "extracted_at": datetime.now(timezone.utc).isoformat(),
         "game_path": str(game_path),
         "fingerprint": fingerprint,
@@ -1051,6 +1120,7 @@ def _build_snapshot(
         "passives": passives_out,
         "bases": bases_out,
         "uniques": uniques_out,
+        "anoint_recipes": anoint_recipes_out,
         "stat_descriptions": {k: v[:2] for k, v in csd_map.items()},
     }
 
@@ -1148,6 +1218,61 @@ def _load_snapshot(datamine_dir: Path | None = None) -> dict[str, Any]:
             f"No datamined snapshot found at {snap_path}. Run `datamine_local_client` / `poe2-tc datamine` first."
         )
     return json.loads(snap_path.read_text(encoding="utf-8"))
+
+
+def load_latest_snapshot(datamine_dir: Path | None = None) -> dict[str, Any] | None:
+    """Best-effort loader for ``latest_snapshot.json``; returns ``None`` if absent or unreadable."""
+    try:
+        return _load_snapshot(datamine_dir=datamine_dir)
+    except Exception:
+        return None
+
+
+def check_client_freshness(
+    datamine_dir: Path | None = None,
+    game_path: str | None = None,
+) -> dict[str, Any]:
+    """Fast, strictly read-only (<5ms) check comparing installed PoE2 client vs cached datamine snapshot."""
+    base = Path(datamine_dir or DATAMINE_DIR).resolve()
+    snap_path = base / "latest_snapshot.json"
+    snap: dict[str, Any] | None = None
+    if snap_path.is_file():
+        try:
+            snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        except Exception:
+            snap = None
+
+    client_path: Path | None = None
+    live_fp: dict[str, Any] | None = None
+    try:
+        client_path = detect_poe2_install(game_path)
+        live_fp = _client_fingerprint(client_path)
+    except Exception:
+        client_path = None
+        live_fp = None
+
+    snap_fp = snap.get("fingerprint") if isinstance(snap, dict) else None
+    schema_ver = int(snap.get("schema_version") or 0) if isinstance(snap, dict) else 0
+    has_availability = bool(
+        isinstance(snap, dict)
+        and schema_ver >= 2
+        and isinstance(snap.get("anoint_recipes"), dict)
+    )
+    matches = bool(live_fp and snap_fp and live_fp == snap_fp)
+    needs_datamine = bool(
+        client_path is not None and (snap is None or not matches or not has_availability)
+    )
+    return {
+        "client_detected": client_path is not None,
+        "client_path": str(client_path) if client_path else None,
+        "snapshot_exists": snap is not None,
+        "snapshot_schema_version": schema_ver,
+        "snapshot_extracted_at": snap.get("extracted_at") if isinstance(snap, dict) else None,
+        "latest_league_string": snap.get("latest_league_string") if isinstance(snap, dict) else None,
+        "client_matches_snapshot": matches,
+        "has_availability_and_anoints": has_availability,
+        "needs_datamine": needs_datamine,
+    }
 
 
 def search_datamined_data(

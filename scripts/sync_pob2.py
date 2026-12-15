@@ -12,11 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from poe2_mcp.config import POB2_DIR  # noqa: E402
+from poe2_mcp import datamine, db  # noqa: E402
+from poe2_mcp.config import DB_PATH, POB2_DIR  # noqa: E402
 from scripts.build_index import build_index  # noqa: E402
 
 
-def sync_pob2(branch: str = "dev") -> dict:
+def sync_pob2(branch: str = "dev", refresh_datamine: bool = True) -> dict:
     if not (POB2_DIR / ".git").exists():
         POB2_DIR.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
@@ -42,6 +43,13 @@ def sync_pob2(branch: str = "dev") -> dict:
             ["git", "-C", str(POB2_DIR), "reset", "--hard", "FETCH_HEAD"],
             check=True,
         )
+
+    if refresh_datamine:
+        fresh = datamine.check_client_freshness()
+        if fresh.get("client_detected") and fresh.get("needs_datamine") and DB_PATH.exists():
+            with db.connect_db() as conn:
+                datamine.datamine_local_client(conn, limit=5)
+
     return build_index(use_existing_dump=False)
 
 

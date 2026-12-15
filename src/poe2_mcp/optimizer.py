@@ -45,6 +45,16 @@ def _vendor_gem_tiers() -> dict[str, int]:
 
 def _support_tier_map(conn: sqlite3.Connection) -> dict[str, int]:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
+    if "crafting_level" in cols and "gem_tier" in cols:
+        rows = conn.execute(
+            "SELECT name, crafting_level, gem_tier FROM gems WHERE gem_type = 'Support'"
+        ).fetchall()
+        tiers = {
+            str(r[0]).lower(): int(r[1] or 0) if int(r[1] or 0) > 0 else int(r[2] or 0)
+            for r in rows
+        }
+        if any(tiers.values()):
+            return tiers
     if "gem_tier" in cols:
         rows = conn.execute("SELECT name, gem_tier FROM gems WHERE gem_type = 'Support'").fetchall()
         tiers = {str(r[0]).lower(): int(r[1] or 0) for r in rows}
@@ -100,11 +110,13 @@ def _rank_compatible_supports(
         if row:
             existing_families.update(f.lower() for f in json.loads(row["gem_families_json"]))
 
+    gem_cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
+    avail_clause = " AND availability != 'retired_or_unavailable'" if "availability" in gem_cols else ""
     rows = conn.execute(
-        """
+        f"""
         SELECT name, tags_json, require_skill_types_json, exclude_skill_types_json, gem_families_json, stats_text
         FROM gems
-        WHERE gem_type = 'Support' AND unique_triggered = 0
+        WHERE gem_type = 'Support' AND unique_triggered = 0{avail_clause}
         ORDER BY name
         """
     ).fetchall()

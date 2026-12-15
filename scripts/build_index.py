@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from poe2_mcp import datamine
 from poe2_mcp.config import DATA_DIR, DB_PATH, POB2_DIR, ensure_directories
 from poe2_mcp.db import get_patch_info, populate_from_dump
 from poe2_mcp.interactions import build_interaction_graph
@@ -81,6 +82,8 @@ def build_index(
     db_path: Path | None = None,
     dump_path: Path | None = None,
     min_counts: dict[str, int] | None = None,
+    datamine_snapshot: dict[str, Any] | None = None,
+    use_datamine_overlay: bool = True,
 ) -> dict[str, Any]:
     ensure_directories()
     db_path = Path(db_path or DB_PATH)
@@ -109,13 +112,22 @@ def build_index(
     with open(dump_path, "r", encoding="utf-8") as f:
         dump = json.load(f)
 
+    snapshot_overlay = datamine_snapshot
+    if snapshot_overlay is None and use_datamine_overlay:
+        snapshot_overlay = datamine.load_latest_snapshot()
+
     # Build into a unique temp database -> validate -> publish.
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_db = _unique_sibling(db_path, "build")
     conn = sqlite3.connect(str(tmp_db))
     conn.row_factory = sqlite3.Row
     try:
-        populate_from_dump(conn, dump, pob2_commit=_get_pob2_commit())
+        populate_from_dump(
+            conn,
+            dump,
+            pob2_commit=_get_pob2_commit(),
+            datamine_snapshot=snapshot_overlay,
+        )
         m_nodes, m_edges = build_interaction_graph(conn)
         info = get_patch_info(conn)
         info["counts"]["mechanic_nodes"] = m_nodes

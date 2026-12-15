@@ -503,7 +503,7 @@ local function _tc_collect_stats_table()
 			end
 			table.insert(g_list, {
 				name = gem.nameSpec or "",
-				gem_id = gem.gemId,
+				gem_id = gem.gemId or (gem.gemData and gem.gemData.id) or nil,
 				variant_id = gem.gemData and gem.gemData.variantId or nil,
 				granted_effect_id = ge_id,
 				level = gem.level or 1,
@@ -1872,11 +1872,35 @@ function tc_dump_game_data(out_json_path)
 					end
 				end
 			end
+			local unlock_reqs = {}
+			if node.unlockConstraint and node.unlockConstraint.nodes then
+				for _, uid in ipairs(node.unlockConstraint.nodes) do
+					if type(uid) == "number" then
+						table.insert(unlock_reqs, uid)
+					end
+				end
+			end
+			local anoint_oils = {}
+			if node.recipe then
+				for _, oil in ipairs(node.recipe) do
+					table.insert(anoint_oils, tostring(oil))
+				end
+			end
+			local is_asc_frame = false
+			if type(node.nodeOverlay) == "table" then
+				for _, ov in pairs(node.nodeOverlay) do
+					if type(ov) == "string" and ov:find("AscendancyFrame", 1, true) then
+						is_asc_frame = true
+						break
+					end
+				end
+			end
 			table.insert(passives_out, {
 				id = nid,
 				name = node.dn or node.name or "",
 				node_type = node.type or "Normal",
 				ascendancy = node.ascendancyName or "",
+				is_ascendancy_frame = is_asc_frame,
 				class_start_id = cs_id,
 				is_keystone = (node.type == "Keystone"),
 				is_notable = (node.type == "Notable"),
@@ -1885,6 +1909,8 @@ function tc_dump_game_data(out_json_path)
 				stats = stats_list,
 				neighbors = neighbors,
 				options = opts_out,
+				unlock_requires = unlock_reqs,
+				anoint_recipe = anoint_oils,
 			})
 		end
 	end

@@ -386,10 +386,12 @@ def build_interaction_graph(conn: sqlite3.Connection) -> tuple[int, int]:
         )
 
     # 3. Gems (Active, Meta, Buff/Spirit, and mechanically interesting Supports)
+    gem_cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
+    avail_filter = " AND availability != 'retired_or_unavailable'" if "availability" in gem_cols else ""
     for r in conn.execute(
-        """
+        f"""
         SELECT id, name, gem_type, tag_string, tags_json, skill_types_json, description, stats_text
-        FROM gems WHERE unique_triggered = 0
+        FROM gems WHERE unique_triggered = 0{avail_filter}
         """
     ).fetchall():
         tags = json.loads(r["tags_json"])
