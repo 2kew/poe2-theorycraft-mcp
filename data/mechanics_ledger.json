@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "poe2-spirit-reservation",
+      "title": "Spirit powers persistent buffs and Meta triggers in PoE2",
+      "category": "resource",
+      "status": "verified_baseline",
+      "patch": "1.0.0",
+      "mechanics_tags": ["spirit", "persistent", "meta", "reservation"],
+      "details": "Ongoing buffs, heralds, minions, and Meta trigger gems reserve Spirit rather than Mana. Unreserved Spirit must stay >= 0 or persistent skills cannot stay active."
+    },
+    {
+      "id": "poe2-support-gem-uniqueness",
+      "title": "Support gems and gem families cannot normally be duplicated",
+      "category": "gems",
+      "status": "verified_baseline",
+      "patch": "1.0.0",
+      "mechanics_tags": ["support", "gem_family", "gemling"],
+      "details": "In PoE2, tiered support gems (I/II/III) share a gemFamily and cannot be socketed together in the same skill, and normally only 1 copy of a support is usable per character unless modified by an ascendancy/item rule."
+    },
+    {
+      "id": "poe2-meta-energy-boss-scaling",
+      "title": "Meta-gem energy gain scales with enemy Power and ailment/crit thresholds",
+      "category": "triggers",
+      "status": "needs_ingame_test_per_combo",
+      "patch": "1.0.0",
+      "mechanics_tags": ["meta_energy", "trigger", "cast_on_critical", "cast_on_ailment", "icd"],
+      "details": "Triggered spells inside Meta gems gain energy per event scaled by enemy Power (bosses grant more per hit than white mobs, but hit cadence matters). Always test sustained boss trigger rate and triggered-spell mana drain in-game or with combat_sim."
+    },
+    {
+      "id": "poe2-single-step-conversion",
+      "title": "Damage conversion in PoE2 is single-step (no PoE1 multi-step double dipping)",
+      "category": "damage",
+      "status": "verified_baseline",
+      "patch": "1.0.0",
+      "mechanics_tags": ["damage_conversion", "damage_as_extra"],
+      "details": "Unlike PoE1, PoE2 converted damage is scaled only by modifiers to the final damage type, not both the pre-conversion and post-conversion types. PoB2 models this natively; trust PoB2 output over PoE1 intuition."
+    },
+    {
+      "id": "poe2-weapon-set-passives",
+      "title": "Weapon Set passive points automatically switch on skill use",
+      "category": "passives",
+      "status": "verified_baseline",
+      "patch": "1.0.0",
+      "mechanics_tags": ["weapon_swap_tech", "weapon_set", "passives"],
+      "details": "You can assign conditional passive branches to Weapon Set 1 vs Weapon Set 2 (e.g., curse/exposure/shock setup on Set 2, main single-target DPS on Set 1). Always confirm weapon requirements and skill slot weapon-set locks."
+    },
+    {
+      "id": "pob2-overlap-and-icd-caveats",
+      "title": "PoB2 offline math does not automatically prove projectile shotgunning or hidden ICDs",
+      "category": "simulator_caveat",
+      "status": "verified_baseline",
+      "patch": "1.0.0",
+      "mechanics_tags": ["shotgunning", "overlap", "icd", "count"],
+      "details": "PoB2 computes per-hit/per-cast math accurately, but AoE overlaps, tornado/chain returns, and undocumented server internal cooldowns depend on skill count and server behavior. Flag high-upside overlap/loop claims for quick in-game confirmation."
+    },
+    {
+      "id": "assassin-lethal-venom-necrotic-poison",
+      "title": "Lethal Venom 16s Necrotic Poison re-infliction stacking & snapshot behavior",
+      "category": "ailments",
+      "status": "needs_ingame_test",
+      "patch": "1.0.0",
+      "mechanics_tags": ["poison", "necrotic_poison", "lethal_venom", "assassin", "pob2_blindspot"],
+      "details": "PoB2 models Lethal Venom's 30% faster poisons, but leaves its non-Necrotic Poison cap lock and 50% 16-second Necrotic Poison re-infliction unparsed. Real single-target DPS depends on whether re-inflicted 16s Necrotic Poisons stack independently of normal Poison limit and whether First Sting / Low Tolerance snapshots onto the Necrotic re-infliction.",
+      "match_conditions": {
+        "match_mode": "all",
+        "passives": ["Lethal Venom"],
+        "unparsed_substrings": ["Necrotic Poison"]
+      },
+      "sandbox_override": {
+        "model": "delayed_reinflict_dot",
+        "label": "Lethal Venom 16s Necrotic Poison Re-Infliction",
+        "params": {
+          "reinflict_chance": 0.5,
+          "reinflict_duration_s": 16.0,
+          "non_necrotic_duration_s": 1.4,
+          "optimistic_snapshot_mult": 1.8
+        }
+      },
+      "experiment_protocol": {
+        "title": "Verify Lethal Venom 16s Necrotic Poison Stack Limit & Low Tolerance Snapshotting",
+        "duration_min": 2,
+        "setup": "Equip Poisonburst Arrow + Building Toxins against an Act 4+/Map Boss; isolate Poisonburst Arrow with no extra DoT procs.",
+        "steps": "1) Fire 1 arrow every ~1.5s for 12s and count distinct Necrotic Poison (16s icon) stacks in the boss debuff bar. 2) Compare 10s boss HP loss with Low Tolerance allocated vs unallocated.",
+        "confirm_if": "Multiple 16s Necrotic Poison stacks coexist above normal poison cap and/or Low Tolerance increases sustained 16s tick rate.",
+        "record_finding_example": "record_mechanic_finding(title='Lethal Venom 16s Necrotic Poison re-infliction stacking & snapshot behavior', category='ailments', status='confirmed', details='...', pob_custom_mods=['...'])"
+      }
+    }
+  ]
+}

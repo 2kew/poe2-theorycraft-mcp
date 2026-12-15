@@ -1,0 +1,263 @@
+"""Tests for Maxroll Feel Good scorecard, BuildGuideSpec POE2GUIDE1 codec, and HTML/tracker generator."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from poe2_mcp import feel_audit, tree_layout, web_guide
+from poe2_mcp.config import GUIDES_DIR
+from poe2_mcp.guide_schema import (
+    BuildGuideSpec,
+    ChecklistItem,
+    GearSlotPriority,
+    LevelingStep,
+    ProgressionStageSpec,
+    SkillGroupSpec,
+    VerificationTest,
+    decode_guide_share_code,
+    encode_guide_share_code,
+)
+
+
+def _sample_stats(dps: float = 180000.0, max_hit: float = 11000.0, res: float = 75.0, spirit_unres: float = 40.0, warnings: list[str] | None = None) -> dict:
+    return {
+        "character": {
+            "name": "TestChar",
+            "level": 90,
+            "class_name": "Shadow",
+            "ascendancy_name": "Assassin",
+            "passive_points_used": 95,
+            "ascendancy_points_used": 8,
+        },
+        "offense": {
+            "main_skill_name": "Poisonburst Arrow",
+            "combined_dps": dps,
+            "full_dps": dps,
+            "total_dps": dps * 0.4,
+            "total_dot_dps": dps * 0.6,
+            "poison_dps": dps * 0.6,
+            "speed": 2.3,
+            "mana_cost": 22.0,
+            "aoe_radius_m": 2.4,
+        },
+        "defense": {
+            "life": 2800.0,
+            "life_unreserved": 2800.0,
+            "mana": 900.0,
+            "mana_unreserved": 900.0,
+            "energy_shield": 1400.0,
+            "spirit": 160.0,
+            "spirit_unreserved": spirit_unres,
+            "phys_max_hit": max_hit,
+            "fire_max_hit": max_hit * 1.4,
+            "cold_max_hit": max_hit * 1.4,
+            "lightning_max_hit": max_hit * 1.4,
+            "chaos_max_hit": max_hit * 1.1,
+            "fire_res": res,
+            "cold_res": res,
+            "lightning_res": res,
+            "chaos_res": 35.0,
+            "chaos_inoculation": False,
+            "net_life_regen": 120.0,
+            "net_es_regen": 80.0,
+            "life_leech_rate": 150.0,
+            "mana_regen": 55.0,
+            "mana_leech_rate": 45.0,
+            "movement_speed_mod": 1.30,
+        },
+        "skills": [
+            {
+                "index": 1,
+                "label": "Poisonburst Arrow",
+                "enabled": True,
+                "is_main": True,
+                "gems": [{"name": "Poisonburst Arrow", "enabled": True, "support": False}],
+            },
+            {
+                "index": 2,
+                "label": "Herald of Plague",
+                "enabled": True,
+                "is_main": False,
+                "gems": [{"name": "Herald of Plague", "enabled": True, "support": False}],
+            },
+        ],
+        "warnings": warnings or [],
+    }
+
+
+def test_feel_audit_distinguishes_good_vs_glass_cannon() -> None:
+    good = feel_audit.audit_build_feel(_sample_stats(), stage_type="endgame", active_buttons=2, ramp_time_s=1.0)
+    assert good["overall_score"] >= 8.0
+    assert good["grade"] in ("S+", "S", "A")
+    assert all(g["status"] != "FAIL" for g in good["gates"])
+    assert "Phys/Ele Max Hit" in good["scores"]["survivability"]["note"]
+    assert "Chaos" in good["scores"]["survivability"]["note"]
+
+    # Campaign build with un-overridden future quest Spirit defaults (100 Spirit at Lv 14) must WARN
+    camp_stale = _sample_stats(dps=600.0, max_hit=600.0, res=50.0, spirit_unres=70.0)
+    camp_stale["character"]["level"] = 14
+    camp_stale["defense"]["spirit"] = 100.0
+    fa_stale = feel_audit.audit_build_feel(camp_stale, stage_type="campaign_early")
+    assert any(g["category"] == "Campaign Spirit" and g["status"] == "WARN" for g in fa_stale["gates"])
+
+    camp_true = _sample_stats(dps=600.0, max_hit=600.0, res=50.0, spirit_unres=0.0)
+    camp_true["character"]["level"] = 14
+    camp_true["defense"]["spirit"] = 30.0
+    fa_true = feel_audit.audit_build_feel(camp_true, stage_type="campaign_early")
+    assert any(g["category"] == "Spirit" and g["status"] == "PASS" for g in fa_true["gates"])
+
+    bait = feel_audit.audit_build_feel(
+        _sample_stats(dps=9000.0, max_hit=1800.0, res=20.0, spirit_unres=-20.0, warnings=["Unmet Dexterity: 80 / 160"]),
+        stage_type="endgame",
+        active_buttons=5,
+        ramp_time_s=4.0,
+    )
+    assert bait["overall_score"] < 5.0
+    assert bait["grade"] in ("C", "D")
+    assert any(g["status"] == "FAIL" for g in bait["gates"])
+
+
+def test_guide_share_code_roundtrip_and_html_publish(tmp_path: Path) -> None:
+    st = _sample_stats()
+    fa = feel_audit.audit_build_feel(st, stage_type="endgame", active_buttons=2)
+    spec = BuildGuideSpec(
+        slug="test-shadow-guide",
+        title="Test Shadow Guide",
+        subtitle="Poison Bow Tester",
+        base_class="Shadow",
+        ascendancy="Assassin",
+        budget="league_start",
+        playstyle_tags=["2-Button", "Poison"],
+        overview="Solid league-start poison bow build.",
+        mechanic_proof=["Lethal Venom + Building Toxins"],
+        pros=["Fast clear"],
+        cons=["DoT ramp"],
+        scorecard=fa,
+        stages=[
+            ProgressionStageSpec(
+                stage_id="endgame",
+                label="Endgame",
+                level_range="Lv 90",
+                stage_type="endgame",
+                summary="Endgame setup.",
+                pob_code="eNrtAAAAAA==",
+                live_stats=st,
+                feel_audit=fa,
+                skills=[SkillGroupSpec(label="Main", gems=["Poisonburst Arrow", "Deadly Poison II"], role="Main")],
+                leveling_steps=[
+                    LevelingStep(
+                        id="lv1-start",
+                        level="Lv 1",
+                        zone_or_quest="Riverbank -> Clearfell",
+                        headline="Start with Dagger Stab -> pick Shroud",
+                        uncut_picks=["1st Uncut Skill Gem I -> Shroud"],
+                        socket_changes=["Equip Shroud on hotbar"],
+                        passive_tip="Attack Damage -> Dex",
+                        gear_or_vendor_tip="Buy 2nd weapon",
+                        combat_tip="Shroud -> Ambush",
+                    )
+                ],
+                passive_milestones=["Lethal Venom"],
+                ascendancy_order=["Lethal Venom", "Marked for Death"],
+                gear_priorities=[GearSlotPriority(slot="Weapon 1", target_base="Gemini Bow", priority_stats=["Phys", "Attack Speed"])],
+                swap_checklist=[ChecklistItem(id="c1", label="Cap resists", required=True)],
+            )
+        ],
+        verification_tests=[VerificationTest(id="v1", title="Test Necrotic", steps="Shoot boss", expected="16s debuff")],
+    )
+
+    code = encode_guide_share_code(spec)
+    assert code.startswith("POE2GUIDE1:")
+
+    # Extract code even when embedded inside natural chat text
+    pasted = f"Hey Neon, check out this friend's build:\n\n{code}\n\nCan we upgrade the bow?"
+    decoded = decode_guide_share_code(pasted)
+    assert decoded.slug == spec.slug
+    assert decoded.title == spec.title
+    assert decoded.stages[0].skills[0].gems == ["Poisonburst Arrow", "Deadly Poison II"]
+    assert len(decoded.stages[0].leveling_steps) == 1
+    assert decoded.stages[0].leveling_steps[0].headline == "Start with Dagger Stab -> pick Shroud"
+
+    pub = web_guide.publish_guide(spec, client=None, guides_dir=tmp_path)
+    html_text = Path(pub["html_path"]).read_text(encoding="utf-8")
+    embed_text = Path(pub["embed_html_path"]).read_text(encoding="utf-8")
+    md_text = Path(pub["md_path"]).read_text(encoding="utf-8")
+    assert "Share to Agent (Copy POE2GUIDE1)" in html_text
+    assert "<svg " in html_text
+    assert 'id="treeCanvas"' in html_text
+    assert 'id="treeStepSlider"' in html_text
+    assert "skill-chain" in html_text
+    assert "Step-by-Step Leveling" in html_text
+    assert "1st Uncut Skill Gem I" in html_text
+    assert "Step-by-Step Leveling" in embed_text
+    assert "Start with Dagger Stab -> pick Shroud" in md_text
+    assert "Passive Milestones" in md_text
+    assert "Gear & Rune Priorities" in md_text
+    assert md_text.index("## Agent-to-Agent Share Code") > md_text.index("## 2-Minute In-Game Verification Checklist")
+    assert "Poisonburst Arrow" in html_text
+    assert "localStorage" in html_text
+    assert "vh" not in embed_text.split("<script>")[0]
+
+    reimp = web_guide.import_guide(pasted, client=None, load_stages_into_pob=False, guides_dir=tmp_path)
+    assert reimp["slug"] == "test-shadow-guide"
+    listed = web_guide.list_guides(guides_dir=tmp_path)
+    assert len(listed) == 1
+    assert listed[0]["slug"] == "test-shadow-guide"
+
+
+def test_extract_pob_attr_overrides_synthetic_code() -> None:
+    from poe2_mcp.pob_codec import encode_pob_code
+
+    xml = (
+        '<PathOfBuilding2><Tree><Spec nodes="44683,10364,42857">'
+        '<AttributeOverride dexNodes="42857,7576" intNodes="17088" strNodes=""/>'
+        "</Spec></Tree></PathOfBuilding2>"
+    )
+    attrs = tree_layout.extract_pob_attr_overrides(encode_pob_code(xml))
+    assert attrs == {"42857": "D", "7576": "D", "17088": "I"}
+    assert tree_layout.extract_pob_attr_overrides("") == {}
+
+
+def test_tree_layout_geometry_and_pob_overrides() -> None:
+    layout = tree_layout.load_tree_layout()
+    nodes = layout["nodes"]
+    assert 44683 in nodes
+    assert layout["class_starts"]["Shadow"] == 44683
+
+    # Shadow class-specific switchable node names (34168 -> Assassinate, 49220 -> Nimble Hands)
+    n_34168 = nodes[34168]
+    n_49220 = nodes[49220]
+    assert n_34168["options"]["Shadow"]["name"] == "Assassinate"
+    assert n_49220["options"]["Shadow"]["name"] == "Nimble Hands"
+
+    # Sentinel orbit (2147483647) on ascendancy edges is sanitized to 0
+    n_12799 = nodes[12799]
+    assert all(abs(orb) < len(layout["orbit_radii"]) for _, orb in n_12799["conns"])
+
+    # AttributeOverride extraction from real published Shadow Dagger stage code
+    guide_json = GUIDES_DIR / "shadow-dagger-day1-ascendancy1.guide.json"
+    if guide_json.exists():
+        import json
+
+        raw = json.loads(guide_json.read_text(encoding="utf-8"))
+        spec = BuildGuideSpec.model_validate(raw["spec"])
+        attrs = tree_layout.extract_pob_attr_overrides(spec.stages[1].pob_code)
+        # The published route changes as the guide is re-optimised (the Lv 2-4 attribute spine
+        # 55342/17248/53960 was replaced by the Attack Damage chain), so assert the invariant rather than
+        # specific node ids: every override is a Str/Dex/Int choice on a real "+5 any Attribute" node
+        # that the stage actually allocates.
+        stage_alloc = set(tree_layout.extract_pob_allocated_ids(spec.stages[1].pob_code))
+        assert set(attrs.values()) <= {"S", "D", "I"}
+        for nid in attrs:
+            assert nodes[int(nid)].get("kind") == "attr", nid
+            assert int(nid) in stage_alloc, nid
+        tp = tree_layout.build_guide_tree_payload(spec)
+        assert len(tp["stages"]) == 2
+        assert len(tp["stages"][1]["order"]) >= 28
+        for slug in ("shadow-dagger-day1-ascendancy1", "shadow-assassin-poison-leveling"):
+            ep = GUIDES_DIR / f"{slug}.embed.html"
+            if ep.exists():
+                assert ep.stat().st_size < 512_000
+                text = ep.read_text(encoding="utf-8")
+                assert 'id="treeCanvas"' in text
+                assert "vh" not in text.split("<script>")[0]

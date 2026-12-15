@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "poe2-theorycraft-mcp"
+version = "0.1.0"
+description = "Agent-native Path of Exile 2 (Patch 1.0.0) theorycrafting, interaction discovery, headless PoB2 simulation, optimization, and build guide MCP server."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.20",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+poe2-mcp = "poe2_mcp.server:main"
+poe2-tc = "poe2_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

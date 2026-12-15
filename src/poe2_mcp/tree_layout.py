@@ -1,0 +1,628 @@
+"""Pure-Python Patch 1_0 Passive Skill Tree geometry and progression extractor."""
+
+from __future__ import annotations
+
+import html
+import math
+import re
+from collections import deque
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from poe2_mcp.config import POB2_DIR
+from poe2_mcp.guide_schema import BuildGuideSpec
+from poe2_mcp.pob_codec import decode_pob_code
+
+
+KIND_CODE_MAP: dict[str, int] = {
+    "small": 0,
+    "attr": 1,
+    "notable": 2,
+    "keystone": 3,
+    "jewel": 4,
+    "start": 5,
+    "asc_start": 6,
+}
+
+_ATTR_OVERRIDE_RE = re.compile(r"<AttributeOverride\b([^>]*)/?>", re.IGNORECASE)
+_ATTR_PROP_RE = re.compile(r'(dexNodes|intNodes|strNodes)="([^"]*)"')
+_SPEC_NODES_RE = re.compile(r'<Spec\b[^>]*\bnodes="([^"]*)"', re.IGNORECASE)
+_SPEC_ASC_RE = re.compile(r'<Spec\b[^>]*\bascendancyInternalId="([^"]*)"', re.IGNORECASE)
+
+
+def _unescape_lua_str(raw: str) -> str:
+    return (
+        raw.replace("\\n", "\n")
+        .replace('\\"', '"')
+        .replace("\\\\", "\\")
+    )
+
+
+def _default_tree_lua_path() -> Path:
+    return (POB2_DIR / "src" / "TreeData" / "1_0" / "tree.lua").resolve()
+
+
+@lru_cache(maxsize=2)
+def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
+    """Parse PoB2 Patch 1_0 `tree.lua` geometry, connections, and class-switchable options."""
+    path = Path(tree_lua_path) if tree_lua_path else _default_tree_lua_path()
+    if not path.exists():
+        return {"orbit_radii": [], "nodes": {}, "class_starts": {}, "asc_starts": {}}
+
+    txt = path.read_text(encoding="utf-8", errors="replace")
+
+    m_const = re.search(r"^\tconstants=\{(.*?)\n\t\},", txt, re.M | re.S)
+    if not m_const:
+        return {"orbit_radii": [], "nodes": {}, "class_starts": {}, "asc_starts": {}}
+    const_txt = m_const.group(1)
+
+    m_radii = re.search(r"orbitRadii=\{(.*?)\}", const_txt, re.S)
+    orbit_radii = (
+        [float(x) for x in re.findall(r"\[\d+\]=([-0-9.eE]+)", m_radii.group(1))]
+        if m_radii
+        else []
+    )
+
+    m_ang_blk = re.search(r"orbitAnglesByOrbit=\{(.*?)\n\t\t\},", const_txt, re.S)
+    orbit_angles: dict[int, list[float]] = {}
+    if m_ang_blk:
+        for m_o in re.finditer(r"\[(\d+)\]=\{(.*?)\}", m_ang_blk.group(1), re.S):
+            oid = int(m_o.group(1)) - 1
+            orbit_angles[oid] = [
+                float(x) for x in re.findall(r"\[\d+\]=([-0-9.eE]+)", m_o.group(2))
+            ]
+
+    groups: dict[int, tuple[float, float]] = {}
+    m_grp = re.search(r"^\tgroups=\{(.*?)\n\t\},", txt, re.M | re.S)
+    if m_grp:
+        for m_g in re.finditer(r"\t\t\[(\d+)\]=\{(.*?)\n\t\t\}", m_grp.group(1), re.S):
+            gid = int(m_g.group(1))
+            body = m_g.group(2)
+            mx = re.search(r"\bx=([-0-9.eE]+)", body)
+            my = re.search(r"\by=([-0-9.eE]+)", body)
+            if mx and my:
+                groups[gid] = (float(mx.group(1)), float(my.group(1)))
+
+    nodes: dict[int, dict[str, Any]] = {}
+    class_starts: dict[str, int] = {}
+    asc_starts: dict[str, int] = {}
+
+    m_nodes = re.search(r"^\tnodes=\{(.*?)\n\t\},", txt, re.M | re.S)
+    if m_nodes:
+        chunks = m_nodes.group(1).split("\n\t\t[")
+        for ch in chunks[1:]:
+            m_id = re.match(r"(\d+)\]=\{", ch)
+            if not m_id:
+                continue
+            if "\n\t\t\tisOnlyImage=true" in ch or "\n\t\t\tisProxy=true" in ch:
+                continue
+            nid = int(m_id.group(1))
+            m_g = re.search(r"\n\t\t\tgroup=(\d+)", ch)
+            m_o = re.search(r"\n\t\t\torbit=(\d+)", ch)
+            m_oi = re.search(r"\n\t\t\torbitIndex=(\d+)", ch)
+            if not (m_g and m_o and m_oi):
+                continue
+            gid, o, oi = int(m_g.group(1)), int(m_o.group(1)), int(m_oi.group(1))
+            if gid not in groups or o >= len(orbit_radii) or o not in orbit_angles or oi >= len(orbit_angles[o]):
+                continue
+
+            gx, gy = groups[gid]
+            r = orbit_radii[o]
+            ang = orbit_angles[o][oi]
+            x = int(round(gx + math.sin(ang) * r))
+            y = int(round(gy - math.cos(ang) * r))
+
+            m_nm = re.search(r'\n\t\t\tname="((?:[^"\\]|\\.)*)"', ch)
+            name = _unescape_lua_str(m_nm.group(1)) if m_nm else ""
+            m_asc = re.search(r'\n\t\t\tascendancyName="([^"]+)"', ch)
+            asc = m_asc.group(1) if m_asc else ""
+
+            classes_start: list[str] = []
+            m_cs = re.search(r"\n\t\t\tclassesStart=\{(.*?)\n\t\t\t\}", ch, re.S)
+            if m_cs:
+                classes_start = re.findall(r'"([^"]+)"', m_cs.group(1))
+                for cname in classes_start:
+                    class_starts[cname] = nid
+
+            is_asc_start = "\n\t\t\tisAscendancyStart=true" in ch
+            if is_asc_start and asc:
+                asc_starts[asc] = nid
+
+            is_keystone = "\n\t\t\tisKeystone=true" in ch
+            is_notable = "\n\t\t\tisNotable=true" in ch
+            is_jewel = "\n\t\t\tisJewelSocket=true" in ch
+            is_attr = "\n\t\t\tisAttribute=true" in ch
+
+            if classes_start:
+                kind = "start"
+            elif is_asc_start:
+                kind = "asc_start"
+            elif is_keystone:
+                kind = "keystone"
+            elif is_notable:
+                kind = "notable"
+            elif is_jewel:
+                kind = "jewel"
+            elif is_attr:
+                kind = "attr"
+            else:
+                kind = "small"
+
+            conns: list[tuple[int, int]] = []
+            m_con = re.search(r"\n\t\t\tconnections=\{(.*?)\n\t\t\t\}", ch, re.S)
+            if m_con:
+                for mc in re.finditer(r"id=(\d+),\s*orbit=([-0-9]+)", m_con.group(1)):
+                    target_id = int(mc.group(1))
+                    raw_orbit = int(mc.group(2))
+                    orbit = (
+                        raw_orbit
+                        if (raw_orbit != 0 and abs(raw_orbit) < len(orbit_radii))
+                        else 0
+                    )
+                    conns.append((target_id, orbit))
+
+            stats: list[str] = []
+            m_st = re.search(r"\n\t\t\tstats=\{(.*?)\n\t\t\t\}", ch, re.S)
+            if m_st:
+                stats = [
+                    _unescape_lua_str(s)
+                    for s in re.findall(r'\[\d+\]="((?:[^"\\]|\\.)*)"', m_st.group(1))
+                ]
+
+            options: dict[str, dict[str, Any]] = {}
+            m_opt = re.search(r"\n\t\t\toptions=\{(.*?)\n\t\t\t\}", ch, re.S)
+            if m_opt:
+                for mo in re.finditer(r"\t\t\t\t([A-Za-z]+)=\{(.*?)\n\t\t\t\t\}", m_opt.group(1), re.S):
+                    cname = mo.group(1)
+                    ob = mo.group(2)
+                    onm = re.search(r'name="((?:[^"\\]|\\.)*)"', ob)
+                    ost = re.search(r"stats=\{(.*?)\}", ob, re.S)
+                    opt_stats = (
+                        [
+                            _unescape_lua_str(s)
+                            for s in re.findall(r'\[\d+\]="((?:[^"\\]|\\.)*)"', ost.group(1))
+                        ]
+                        if ost
+                        else list(stats)
+                    )
+                    options[cname] = {
+                        "name": _unescape_lua_str(onm.group(1)) if onm else name,
+                        "stats": opt_stats,
+                    }
+
+            nodes[nid] = {
+                "id": nid,
+                "x": x,
+                "y": y,
+                "name": name,
+                "asc": asc,
+                "kind": kind,
+                "kind_code": KIND_CODE_MAP[kind],
+                "class_start": classes_start,
+                "conns": conns,
+                "stats": stats,
+                "options": options,
+            }
+
+    return {
+        "orbit_radii": orbit_radii,
+        "nodes": nodes,
+        "class_starts": class_starts,
+        "asc_starts": asc_starts,
+    }
+
+
+def extract_pob_attr_overrides(pob_code: str) -> dict[str, str]:
+    """Decode a PoB2 share code and extract AttributeOverride Dex/Int/Str node choices."""
+    if not pob_code or not str(pob_code).strip():
+        return {}
+    try:
+        xml_text = decode_pob_code(pob_code.strip())
+    except Exception:
+        return {}
+
+    out: dict[str, str] = {}
+    code_map = {"dexNodes": "D", "intNodes": "I", "strNodes": "S"}
+    for m in _ATTR_OVERRIDE_RE.finditer(xml_text):
+        attrs_raw = html.unescape(m.group(1))
+        for prop_m in _ATTR_PROP_RE.finditer(attrs_raw):
+            label = code_map[prop_m.group(1)]
+            for tok in prop_m.group(2).split(","):
+                tok = tok.strip()
+                if tok.isdigit():
+                    out[tok] = label
+    return out
+
+
+def extract_pob_allocated_ids(pob_code: str) -> list[int]:
+    """Fallback extractor reading `<Spec nodes='...'>` from a PoB2 share code."""
+    if not pob_code or not str(pob_code).strip():
+        return []
+    try:
+        xml_text = decode_pob_code(pob_code.strip())
+    except Exception:
+        return []
+
+    m = _SPEC_NODES_RE.search(xml_text)
+    if not m:
+        return []
+    out: list[int] = []
+    for tok in html.unescape(m.group(1)).split(","):
+        tok = tok.strip()
+        if tok.isdigit():
+            out.append(int(tok))
+    return out
+
+
+def compute_allocation_order(
+    allocated_ids: list[int],
+    adj: dict[int, set[int]],
+    start_id: int | None,
+    prev_order: list[int] | None = None,
+    authored_order: list[int] | None = None,
+) -> list[int]:
+    """Order allocated nodes for the step-by-step tree slider.
+
+    Priority: class start -> nodes already allocated in the previous stage (``prev_order``) ->
+    the guide author's ``authored_order`` -> BFS fill for anything unlisted. Authored nodes are taken in
+    the given order but only once they connect to an already-placed node (or start their own
+    disconnected component, e.g. an ascendancy tree), so every step remains a legal allocation even if
+    the author listed a notable before its travel nodes.
+    """
+    alloc_set = {int(x) for x in allocated_ids}
+    if not alloc_set:
+        return []
+
+    order: list[int] = []
+    seen: set[int] = set()
+
+    if start_id is not None and start_id in alloc_set:
+        order.append(start_id)
+        seen.add(start_id)
+
+    authored = [int(n) for n in (authored_order or []) if int(n) in alloc_set]
+    authored_set = set(authored)
+    for nid in prev_order or []:
+        n_int = int(nid)
+        if n_int in alloc_set and n_int not in seen and (not authored or n_int not in authored_set):
+            order.append(n_int)
+            seen.add(n_int)
+
+    if authored:
+        # Connected components of the allocation (plus start) decide which node may begin a component.
+        comp_of: dict[int, int] = {}
+        roots_pool = ([start_id] if start_id is not None else []) + sorted(alloc_set)
+        for root in roots_pool:
+            if root is None or root in comp_of or (root not in alloc_set and root != start_id):
+                continue
+            comp_of[root] = root
+            stack = [root]
+            while stack:
+                u = stack.pop()
+                for v in adj.get(u, ()):
+                    if (v in alloc_set or v == start_id) and v not in comp_of:
+                        comp_of[v] = root
+                        stack.append(v)
+        comp_has_placed: set[int] = {comp_of[n] for n in seen if n in comp_of}
+        if start_id is not None and start_id in comp_of:
+            comp_has_placed.add(comp_of[start_id])
+
+        pending = [n for n in authored if n not in seen]
+        progressed = True
+        while pending and progressed:
+            progressed = False
+            rest: list[int] = []
+            for n in pending:
+                comp = comp_of.get(n)
+                connected = any(v in seen or v == start_id for v in adj.get(n, ()))
+                if connected or (comp is not None and comp not in comp_has_placed):
+                    order.append(n)
+                    seen.add(n)
+                    if comp is not None:
+                        comp_has_placed.add(comp)
+                    progressed = True
+                else:
+                    rest.append(n)
+            pending = rest
+
+    while len(order) < len(alloc_set):
+        seeds = list(order) if order else ([start_id] if start_id in alloc_set else [min(alloc_set)])
+        q = deque(seeds)
+        visited = set(seen)
+        progressed = False
+        while q:
+            u = q.popleft()
+            if u in alloc_set and u not in seen:
+                order.append(u)
+                seen.add(u)
+                progressed = True
+            for v in sorted(adj.get(u, ())):
+                if v in alloc_set and v not in visited:
+                    visited.add(v)
+                    q.append(v)
+        if not progressed:
+            remaining = sorted(alloc_set - seen)
+            if not remaining:
+                break
+            nxt = remaining[0]
+            order.append(nxt)
+            seen.add(nxt)
+
+    return order
+
+
+def _resolve_node_display(node: dict[str, Any], base_class: str) -> tuple[str, list[str]]:
+    opt = (node.get("options") or {}).get(base_class)
+    if opt:
+        name = opt.get("name") or node.get("name") or ""
+        stats = list(opt.get("stats") or node.get("stats") or [])
+    else:
+        name = node.get("name") or ""
+        stats = list(node.get("stats") or [])
+    if node.get("kind") == "attr" and not stats:
+        stats = ["+5 to Strength, Dexterity, or Intelligence"]
+    return name, stats
+
+
+def build_guide_tree_payload(
+    spec: BuildGuideSpec,
+    tree_lua_path: str | None = None,
+) -> dict[str, Any]:
+    """Build compact JSON tree geometry, edges, and step-by-step stage allocations for HTML UI."""
+    layout = load_tree_layout(tree_lua_path)
+    nodes: dict[int, dict[str, Any]] = layout.get("nodes") or {}
+    orbit_radii: list[float] = layout.get("orbit_radii") or []
+    class_starts: dict[str, int] = layout.get("class_starts") or {}
+    asc_starts: dict[str, int] = layout.get("asc_starts") or {}
+
+    if not nodes:
+        return {
+            "orbitRadii": [],
+            "baseClass": spec.base_class,
+            "classStartId": None,
+            "main": {"nodes": [], "edges": []},
+            "ascendancies": {},
+            "stages": [
+                {
+                    "allocated": [],
+                    "order": [],
+                    "newInStage": [],
+                    "ascName": "",
+                    "ascAllocated": [],
+                    "ascOrder": [],
+                    "attrMap": {},
+                    "notables": [],
+                }
+                for _ in spec.stages
+            ],
+        }
+
+    # Undirected adjacency lookup split cleanly between main tree and ascendancies
+    main_adj: dict[int, set[int]] = {}
+    asc_adj: dict[int, set[int]] = {}
+    for nid, n in nodes.items():
+        is_asc = bool(n["asc"])
+        for tid, _orb in n["conns"]:
+            tn = nodes.get(tid)
+            if not tn:
+                continue
+            if not is_asc and not tn["asc"]:
+                main_adj.setdefault(nid, set()).add(tid)
+                main_adj.setdefault(tid, set()).add(nid)
+            elif is_asc and tn["asc"] == n["asc"]:
+                asc_adj.setdefault(nid, set()).add(tid)
+                asc_adj.setdefault(tid, set()).add(nid)
+
+    class_start_id = class_starts.get(spec.base_class)
+    all_main_alloc: set[int] = set()
+    needed_ascs: set[str] = set()
+    if spec.ascendancy and spec.ascendancy != "None":
+        needed_ascs.add(spec.ascendancy)
+    if spec.endgame_pivot_ascendancy and spec.endgame_pivot_ascendancy != "None":
+        needed_ascs.add(spec.endgame_pivot_ascendancy)
+
+    raw_stage_allocs: list[tuple[list[int], str, dict[str, str], list[int]]] = []
+    for st in spec.stages:
+        char = (st.live_stats or {}).get("character") or {}
+        alloc_ids = [int(x) for x in (char.get("allocated_node_ids") or []) if int(x) in nodes]
+        if not alloc_ids and st.pob_code:
+            alloc_ids = [x for x in extract_pob_allocated_ids(st.pob_code) if x in nodes]
+        asc_name = str(char.get("ascendancy_name") or "").strip()
+        if asc_name in ("", "None"):
+            asc_name = ""
+            for nid in alloc_ids:
+                if nodes[nid]["asc"]:
+                    asc_name = nodes[nid]["asc"]
+                    break
+        if asc_name:
+            needed_ascs.add(asc_name)
+        for nid in alloc_ids:
+            if not nodes[nid]["asc"]:
+                all_main_alloc.add(nid)
+            else:
+                needed_ascs.add(nodes[nid]["asc"])
+        attr_map = extract_pob_attr_overrides(st.pob_code)
+        raw_stage_allocs.append((alloc_ids, asc_name, attr_map, list(st.allocation_order or [])))
+
+    # Determine viewport bounding box around allocated main nodes (or class start)
+    if all_main_alloc:
+        pad = 2000 if len(all_main_alloc) <= 60 else 950
+        xs = [nodes[nid]["x"] for nid in all_main_alloc]
+        ys = [nodes[nid]["y"] for nid in all_main_alloc]
+        min_x, max_x = min(xs) - pad, max(xs) + pad
+        min_y, max_y = min(ys) - pad, max(ys) + pad
+    elif class_start_id and class_start_id in nodes:
+        sx, sy = nodes[class_start_id]["x"], nodes[class_start_id]["y"]
+        min_x, max_x = sx - 2000, sx + 2000
+        min_y, max_y = sy - 2000, sy + 2000
+    else:
+        min_x, max_x, min_y, max_y = -2500, 2500, -2500, 2500
+
+    # Nodes within 2 hops of any allocated node get full names/stats for hover inspection
+    near_alloc: set[int] = set(all_main_alloc)
+    if class_start_id is not None:
+        near_alloc.add(class_start_id)
+    q = deque((nid, 0) for nid in near_alloc)
+    while q:
+        u, d = q.popleft()
+        if d >= 2:
+            continue
+        for v in main_adj.get(u, ()):
+            if v not in near_alloc:
+                near_alloc.add(v)
+                q.append((v, d + 1))
+
+    region_ids: set[int] = set()
+    main_nodes_out: list[list[Any]] = []
+    for nid, n in nodes.items():
+        if n["asc"]:
+            continue
+        if not (min_x <= n["x"] <= max_x and min_y <= n["y"] <= max_y):
+            continue
+        region_ids.add(nid)
+        if nid in near_alloc or n["kind"] == "keystone":
+            dname, dstats = _resolve_node_display(n, spec.base_class)
+            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], dname, dstats])
+        elif n["kind"] in ("notable", "jewel", "start"):
+            dname, _dstats = _resolve_node_display(n, spec.base_class)
+            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], dname])
+        else:
+            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"]])
+
+    # Deduplicate undirected edge pairs WITHOUT reversing (u, v, orbit) orientation
+    seen_pairs: set[tuple[int, int]] = set()
+    main_edges_out: list[list[int]] = []
+    for nid in sorted(region_ids):
+        for tid, orb in nodes[nid]["conns"]:
+            if tid not in region_ids or nodes[tid]["asc"]:
+                continue
+            pair = (nid, tid) if nid < tid else (tid, nid)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            main_edges_out.append([nid, tid, orb])
+
+    # Serialize relevant Ascendancy islands completely
+    ascendancies_out: dict[str, dict[str, Any]] = {}
+    for asc_name in sorted(needed_ascs):
+        asc_ids = [nid for nid, n in nodes.items() if n["asc"] == asc_name]
+        if not asc_ids:
+            continue
+        asc_id_set = set(asc_ids)
+        asc_nodes_out: list[list[Any]] = []
+        for nid in sorted(asc_ids):
+            n = nodes[nid]
+            dname, dstats = _resolve_node_display(n, spec.base_class)
+            asc_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], dname, dstats])
+        asc_seen: set[tuple[int, int]] = set()
+        asc_edges_out: list[list[int]] = []
+        for nid in sorted(asc_ids):
+            for tid, orb in nodes[nid]["conns"]:
+                if tid not in asc_id_set:
+                    continue
+                pair = (nid, tid) if nid < tid else (tid, nid)
+                if pair in asc_seen:
+                    continue
+                asc_seen.add(pair)
+                asc_edges_out.append([nid, tid, orb])
+        ascendancies_out[asc_name] = {
+            "startId": asc_starts.get(asc_name),
+            "nodes": asc_nodes_out,
+            "edges": asc_edges_out,
+        }
+
+    # Build stage-by-stage progression orders & notable jump chips
+    stage_entries: list[dict[str, Any]] = []
+    prev_main_order: list[int] | None = None
+    prev_main_set: set[int] = set()
+    prev_asc_order: list[int] | None = None
+    prev_asc_set: set[int] = set()
+
+    for alloc_ids, asc_name, attr_map, authored_all in raw_stage_allocs:
+        main_alloc = [nid for nid in alloc_ids if not nodes[nid]["asc"]]
+        asc_alloc = [nid for nid in alloc_ids if nodes[nid]["asc"]]
+        authored_main = [nid for nid in authored_all if nid in nodes and not nodes[nid]["asc"]] or None
+        authored_asc = [nid for nid in authored_all if nid in nodes and nodes[nid]["asc"]] or None
+
+        main_order = compute_allocation_order(
+            main_alloc,
+            main_adj,
+            class_start_id,
+            prev_order=prev_main_order,
+            authored_order=authored_main,
+        )
+        new_in_stage = [nid for nid in main_order if nid not in prev_main_set]
+
+        stage_asc_name = asc_name or (spec.ascendancy if spec.ascendancy != "None" else "")
+        asc_start_id = asc_starts.get(stage_asc_name)
+        asc_order = compute_allocation_order(
+            asc_alloc,
+            asc_adj,
+            asc_start_id,
+            prev_order=prev_asc_order if asc_alloc else None,
+            authored_order=authored_asc if asc_alloc else None,
+        )
+        main_paid_count = sum(1 for nid in main_alloc if nodes[nid]["kind"] != "start")
+        asc_paid_count = sum(1 for nid in asc_alloc if nodes[nid]["kind"] != "asc_start")
+
+        notables: list[dict[str, Any]] = []
+        for nid in main_order:
+            n = nodes[nid]
+            if n["kind"] in ("notable", "keystone", "jewel"):
+                dname, dstats = _resolve_node_display(n, spec.base_class)
+                notables.append(
+                    {
+                        "id": nid,
+                        "name": dname or n["name"],
+                        "kind": n["kind"],
+                        "asc": "",
+                        "stats": dstats,
+                        "isNew": nid not in prev_main_set,
+                    }
+                )
+        for nid in asc_order:
+            n = nodes[nid]
+            if n["kind"] in ("notable", "keystone"):
+                dname, dstats = _resolve_node_display(n, spec.base_class)
+                notables.append(
+                    {
+                        "id": nid,
+                        "name": dname or n["name"],
+                        "kind": n["kind"],
+                        "asc": n["asc"],
+                        "stats": dstats,
+                        "isNew": nid not in prev_asc_set,
+                    }
+                )
+
+        stage_entries.append(
+            {
+                "allocated": main_alloc,
+                "order": main_order,
+                "paidCount": main_paid_count,
+                "newInStage": new_in_stage,
+                "ascName": stage_asc_name,
+                "ascAllocated": asc_alloc,
+                "ascOrder": asc_order,
+                "ascPaidCount": asc_paid_count,
+                "attrMap": attr_map,
+                "notables": notables,
+            }
+        )
+        prev_main_order = main_order
+        prev_main_set = set(main_alloc)
+        prev_asc_order = asc_order if asc_alloc else prev_asc_order
+        prev_asc_set = set(asc_alloc) if asc_alloc else prev_asc_set
+
+    return {
+        "orbitRadii": orbit_radii,
+        "baseClass": spec.base_class,
+        "classStartId": class_start_id,
+        "main": {
+            "nodes": main_nodes_out,
+            "edges": main_edges_out,
+        },
+        "ascendancies": ascendancies_out,
+        "stages": stage_entries,
+    }
