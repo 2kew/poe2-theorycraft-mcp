@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import http.server
 import json
 import math
 import re
+import shutil
 import socketserver
 import sqlite3
+import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp.config import DB_PATH, GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
+from poe2_mcp.config import DATA_DIR, DB_PATH, GUIDES_DIR, POB2_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.feel_audit import audit_build_feel
 from poe2_mcp.guide_schema import (
     BuildGuideSpec,
@@ -43,6 +46,85 @@ def _safe_json_for_script(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
+_CDN_IMAGE_BASE = "https://cdn.poe2db.tw/image/"
+
+
+def _icon_path_to_cdn_url(icon_path: str) -> str:
+    cleaned = (icon_path or "").strip().lstrip("/")
+    if not cleaned:
+        return ""
+    webp = re.sub(r"\.(dds|png)$", ".webp", cleaned, flags=re.I)
+    return _CDN_IMAGE_BASE + webp
+
+
+def _stage_tree_assets(out_dir: Path, base_class: str) -> None:
+    """Copy real PoE2 passive sprite sheets (frame.webp, skills.webp, class medallion) beside published HTML guides."""
+    src_dir = POB2_DIR / "src" / "TreeData" / "1_0"
+    if not src_dir.is_dir():
+        return
+    dst_dir = out_dir / "assets" / "tree"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cls_slug = re.sub(r"[^a-z]+", "", (base_class or "").lower())
+    files = ["frame.webp", "skills.webp", "group-background.webp"]
+    if cls_slug:
+        files.append(f"background-{cls_slug}.webp")
+    for fname in files:
+        src = src_dir / fname
+        dst = dst_dir / fname
+        if src.is_file():
+            try:
+                if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                    shutil.copy2(src, dst)
+            except OSError:
+                pass
+
+
+def _inline_tree_asset_data_uri(filename: str) -> str:
+    """Inline a PoE2 TreeData/1_0 .webp sprite sheet as a base64 data URI for zero-dependency standalone HTML."""
+    fp = POB2_DIR / "src" / "TreeData" / "1_0" / filename
+    if not fp.is_file():
+        return ""
+    try:
+        b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+        return f"data:image/webp;base64,{b64}"
+    except OSError:
+        return ""
+
+
+def _cached_gem_icon_data_uri(icon_path: str) -> str:
+    """Return a tiny (~1.8 KB) base64 webp data URI for a PoE2 gem icon, cached locally in data/icon_cache."""
+    url = _icon_path_to_cdn_url(icon_path)
+    if not url:
+        return ""
+    rel = re.sub(r"[^A-Za-z0-9._-]+", "_", re.sub(r"\.(dds|png)$", ".webp", icon_path.strip().lstrip("/"), flags=re.I))
+    cache_dir = DATA_DIR / "icon_cache"
+    cache_file = cache_dir / rel
+    raw: bytes | None = None
+    if cache_file.is_file() and cache_file.stat().st_size > 100:
+        try:
+            raw = cache_file.read_bytes()
+        except OSError:
+            raw = None
+    if raw is None:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    if len(data) > 100 and len(data) < 65536:
+                        raw = data
+                        try:
+                            cache_dir.mkdir(parents=True, exist_ok=True)
+                            cache_file.write_bytes(raw)
+                        except OSError:
+                            pass
+        except Exception:
+            return url
+    if raw:
+        return "data:image/webp;base64," + base64.b64encode(raw).decode("ascii")
+    return url
+
+
 def _lookup_gem_row(conn: sqlite3.Connection, raw_gem: str) -> sqlite3.Row | None:
     """Resolve a possibly annotated skill string to the closest row in data/poe2.db."""
     text = (raw_gem or "").strip()
@@ -57,12 +139,17 @@ def _lookup_gem_row(conn: sqlite3.Connection, raw_gem: str) -> sqlite3.Row | Non
         if p and p not in candidates:
             candidates.append(p)
 
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
+    extra_cols = []
+    for c in ("icon_path", "crafting_level", "is_lineage", "mana_cost", "stats_text"):
+        extra_cols.append(c if c in cols else f"'' AS {c}")
+    sel = (
+        "SELECT name, gem_type, spirit_cost, req_str, req_dex, req_int, tag_string, description, "
+        + ", ".join(extra_cols)
+        + " FROM gems WHERE LOWER(name) = ? LIMIT 1"
+    )
     for cand in candidates:
-        row = conn.execute(
-            "SELECT name, gem_type, spirit_cost, req_str, req_dex, req_int, tag_string, description "
-            "FROM gems WHERE LOWER(name) = ? LIMIT 1",
-            (cand.lower(),),
-        ).fetchone()
+        row = conn.execute(sel, (cand.lower(),)).fetchone()
         if row is not None:
             return row
     return None
@@ -93,14 +180,17 @@ def _classify_gem_color(raw_gem: str, row: sqlite3.Row | None) -> str:
 def _extract_pick_gem_name(raw_pick: str) -> str:
     """Extract primary gem name from a leveling pick like 'Uncut Skill Gem I -> Shroud (...)'."""
     text = (raw_pick or "").strip()
-    if "->" in text:
-        text = text.split("->", 1)[1].strip()
+    for arrow in ("->", "\u2192"):
+        if arrow in text:
+            text = text.split(arrow, 1)[1].strip()
+            break
     return _PAREN_RE.sub(" ", text).strip()
 
 
 def _build_gem_meta_map(
     spec: BuildGuideSpec,
     db_path: Path | None = None,
+    inline_icons: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Enrich gem chips across all stages with PoE2 database tooltips and socket colors."""
     gem_names: list[str] = []
@@ -145,13 +235,26 @@ def _build_gem_meta_map(
                 )
             )
             if row is not None:
+                raw_icon_path = str(row["icon_path"] or "")
+                icon_url = (
+                    (_cached_gem_icon_data_uri(raw_icon_path) if inline_icons else _icon_path_to_cdn_url(raw_icon_path))
+                    if raw_icon_path
+                    else ""
+                )
+                c_lvl = int(row["crafting_level"] or 0) if str(row["crafting_level"] or "").isdigit() else 0
+                is_lin = bool(int(row["is_lineage"] or 0)) if str(row["is_lineage"] or "").isdigit() else False
+                mana = float(row["mana_cost"] or 0.0) if row["mana_cost"] not in (None, "") else 0.0
                 meta[raw_gem] = {
                     "color": _classify_gem_color(raw_gem, row),
                     "type": str(row["gem_type"] or ""),
                     "spirit": float(row["spirit_cost"] or 0.0),
+                    "mana": mana,
                     "tags": str(row["tag_string"] or ""),
                     "desc": str(row["description"] or ""),
                     "matched": str(row["name"] or ""),
+                    "iconUrl": icon_url,
+                    "tier": c_lvl,
+                    "lineage": is_lin,
                     "preview": is_preview,
                 }
             else:
@@ -159,6 +262,7 @@ def _build_gem_meta_map(
                     "color": _classify_gem_color(raw_gem, None),
                     "type": "Pre-Launch 1.0" if is_preview else "",
                     "spirit": 0.0,
+                    "mana": 0.0,
                     "tags": "Pre-Launch 1.0 Reveal" if is_preview else "",
                     "desc": (
                         "Brand-new Patch 1.0 launch skill — exact scaling & tags are verified once Steam patches."
@@ -166,6 +270,9 @@ def _build_gem_meta_map(
                         else ""
                     ),
                     "matched": "",
+                    "iconUrl": "",
+                    "tier": 0,
+                    "lineage": False,
                     "preview": is_preview,
                 }
     finally:
@@ -248,64 +355,71 @@ def _render_radar_svg(scores: dict[str, Any]) -> str:
 
 
 _THEME_CSS = """:root {
-  --background: #0d1017;
-  --foreground: #e8ecf4;
-  --muted: #161b26;
-  --muted-foreground: #9aa6bd;
-  --card: #131823;
-  --popover: #181f2e;
-  --secondary: #1e2638;
-  --border: #2a344a;
-  --ring: #f59e0b;
-  --primary: #f59e0b;
-  --primary-foreground: #111318;
-  --accent: #38bdf8;
-  --accent-surface: rgba(56, 189, 248, 0.14);
-  --success: #22c55e;
-  --warning: #f59e0b;
-  --warning-surface: rgba(245, 158, 11, 0.14);
-  --destructive: #ef4444;
-  --destructive-surface: rgba(239, 68, 68, 0.14);
-  --info: #38bdf8;
-  --code-background: #0b0e14;
-  --chart-1: #f59e0b;
-  --chart-2: #38bdf8;
-  --chart-3: #22c55e;
-  --chart-4: #a855f7;
+  --background: #08090d;
+  --foreground: #ece6d8;
+  --muted: #10131c;
+  --muted-foreground: #969082;
+  --card: #12151f;
+  --popover: #171b27;
+  --secondary: #191d2b;
+  --border: #2c2820;
+  --border-gold: rgba(212, 168, 79, 0.38);
+  --ring: #d4a84f;
+  --primary: #d4a84f;
+  --primary-bright: #f2cf7e;
+  --primary-foreground: #0c0d11;
+  --accent: #56c2f0;
+  --accent-surface: rgba(86, 194, 240, 0.14);
+  --success: #34c769;
+  --warning: #e6a23c;
+  --warning-surface: rgba(230, 162, 60, 0.14);
+  --destructive: #e05252;
+  --destructive-surface: rgba(224, 82, 82, 0.14);
+  --info: #56c2f0;
+  --code-background: #090b10;
+  --chart-1: #d4a84f;
+  --chart-2: #56c2f0;
+  --chart-3: #34c769;
+  --chart-4: #b57bff;
   --radius: 10px;
+  --font-display: Georgia, "Palatino Linotype", "Book Antiqua", serif;
   --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", Consolas, monospace;
 }"""
 
 _SHELL_EMBED_CSS = """
 :where(:root) {
-  --background: #0d1017;
-  --foreground: #e8ecf4;
-  --muted: #161b26;
-  --muted-foreground: #9aa6bd;
-  --card: #131823;
-  --popover: #181f2e;
-  --secondary: #1e2638;
-  --border: #2a344a;
-  --ring: #f59e0b;
-  --primary: #f59e0b;
-  --primary-foreground: #111318;
-  --accent: #38bdf8;
-  --accent-surface: rgba(56, 189, 248, 0.14);
-  --success: #22c55e;
-  --warning: #f59e0b;
-  --warning-surface: rgba(245, 158, 11, 0.14);
-  --destructive: #ef4444;
-  --destructive-surface: rgba(239, 68, 68, 0.14);
-  --info: #38bdf8;
-  --code-background: #0b0e14;
+  --background: #08090d;
+  --foreground: #ece6d8;
+  --muted: #10131c;
+  --muted-foreground: #969082;
+  --card: #12151f;
+  --popover: #171b27;
+  --secondary: #191d2b;
+  --border: #2c2820;
+  --border-gold: rgba(212, 168, 79, 0.38);
+  --ring: #d4a84f;
+  --primary: #d4a84f;
+  --primary-bright: #f2cf7e;
+  --primary-foreground: #0c0d11;
+  --accent: #56c2f0;
+  --accent-surface: rgba(86, 194, 240, 0.14);
+  --success: #34c769;
+  --warning: #e6a23c;
+  --warning-surface: rgba(230, 162, 60, 0.14);
+  --destructive: #e05252;
+  --destructive-surface: rgba(224, 82, 82, 0.14);
+  --info: #56c2f0;
+  --code-background: #090b10;
   --radius: 10px;
+  --font-display: Georgia, "Palatino Linotype", "Book Antiqua", serif;
   --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", Consolas, monospace;
 }
 html, body {
   margin: 0;
   padding: 0;
+  background: var(--background);
   font-family: var(--font-sans);
   color: var(--foreground);
   font-size: 14px;
@@ -314,6 +428,7 @@ html, body {
 .outer {
   width: 100%;
   box-sizing: border-box;
+  padding: 10px;
 }
 """
 
@@ -321,45 +436,59 @@ _SHELL_FULL_CSS = """
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--background);
+  background: radial-gradient(ellipse at 50% 0%, #151824 0%, #08090d 62%);
   color: var(--foreground);
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 .outer {
-  max-width: 1080px;
+  max-width: 1180px;
   margin: 0 auto;
-  padding: 20px 16px 44px 16px;
+  padding: 24px 18px 56px 18px;
   box-sizing: border-box;
 }
 """
 
 _EXTRA_CSS = """
 .card {
-  background: var(--card);
+  background: linear-gradient(180deg, rgba(22, 26, 38, 0.96) 0%, rgba(14, 16, 24, 0.98) 100%);
   border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 rgba(242, 207, 126, 0.08), 0 10px 30px rgba(0, 0, 0, 0.42);
   border-radius: var(--radius);
-  padding: 16px;
-  margin-bottom: 14px;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+.hero-card {
+  border-color: var(--border-gold);
+  background: radial-gradient(circle at 88% 15%, rgba(212, 168, 79, 0.12), transparent 46%),
+              linear-gradient(180deg, #171a26 0%, #0e1018 100%);
 }
 .hero {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 12px;
+  gap: 14px;
+}
+.hero > div:first-child {
+  flex: 1 1 500px;
+  min-width: 260px;
 }
 .title {
-  font-size: 21px;
+  font-family: var(--font-display);
+  font-size: 25px;
   font-weight: 700;
-  margin: 0 0 4px 0;
-  color: var(--foreground);
+  letter-spacing: 0.02em;
+  margin: 0 0 5px 0;
+  color: var(--primary-bright, #f2cf7e);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
 }
 .subtitle {
-  margin: 0 0 10px 0;
-  color: var(--muted-foreground);
-  font-size: 13px;
+  margin: 0 0 12px 0;
+  color: #b7b0a0;
+  font-size: 13.5px;
+  max-width: 740px;
 }
 .badges {
   display: flex;
@@ -367,70 +496,83 @@ _EXTRA_CSS = """
   gap: 6px;
 }
 .badge {
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  color: var(--foreground);
-  border-radius: 999px;
-  padding: 2px 10px;
+  background: rgba(25, 29, 43, 0.9);
+  border: 1px solid #353129;
+  color: #dfd8c8;
+  border-radius: 6px;
+  padding: 2px 9px;
   font-size: 11px;
   font-weight: 600;
 }
 .badge.accent {
-  border-color: var(--primary);
-  color: var(--primary);
+  border-color: rgba(212, 168, 79, 0.65);
+  background: rgba(212, 168, 79, 0.12);
+  color: var(--primary-bright, #f2cf7e);
 }
 .grade-box {
-  background: var(--secondary);
-  border: 1px solid var(--primary);
-  border-radius: var(--radius);
-  padding: 8px 14px;
+  background: radial-gradient(circle at 50% 25%, rgba(212, 168, 79, 0.18), rgba(14, 16, 24, 0.96));
+  border: 1.5px solid var(--primary);
+  border-radius: 10px;
+  padding: 10px 16px;
   text-align: center;
-  min-width: 82px;
+  min-width: 88px;
+  box-shadow: 0 0 22px rgba(212, 168, 79, 0.16);
 }
 .grade-letter {
-  font-size: 24px;
+  font-family: var(--font-display);
+  font-size: 28px;
   font-weight: 800;
-  color: var(--primary);
-  line-height: 1.1;
+  color: var(--primary-bright, #f2cf7e);
+  line-height: 1.05;
 }
 .grade-sub {
   font-size: 11px;
   color: var(--muted-foreground);
+  margin-top: 2px;
 }
 .toolbar {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(212, 168, 79, 0.16);
   align-items: center;
 }
 .btn {
-  background: var(--secondary);
-  color: var(--foreground);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 6px 11px;
+  background: linear-gradient(180deg, #212536 0%, #151824 100%);
+  color: #ece6d8;
+  border: 1px solid #3a352b;
+  border-radius: 7px;
+  padding: 6px 12px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, transform 0.08s;
 }
-.btn.sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+.btn.sm { padding: 4px 9px; font-size: 11px; border-radius: 6px; }
 .btn.primary {
-  background: var(--primary);
-  color: var(--primary-foreground, #111);
-  border-color: var(--primary);
+  background: linear-gradient(180deg, #e2ba64 0%, #b88732 100%);
+  color: #100e09;
+  border-color: #f2cf7e;
+  font-weight: 700;
 }
 .btn.active {
-  background: var(--accent-surface, rgba(56, 189, 248, 0.14));
-  border-color: var(--accent);
-  color: var(--accent);
+  background: linear-gradient(180deg, rgba(212, 168, 79, 0.28), rgba(164, 120, 40, 0.18));
+  border-color: var(--primary);
+  color: var(--primary-bright, #f2cf7e);
 }
-.btn:hover { opacity: 0.92; }
+.btn.planner-on {
+  background: linear-gradient(180deg, rgba(86, 194, 240, 0.25), rgba(30, 90, 130, 0.2));
+  border-color: var(--accent);
+  color: #b5e8ff;
+}
+.btn:hover { border-color: var(--primary); }
 .toast { font-size: 12px; color: var(--success); font-weight: 600; }
 .share-drawer {
   margin-top: 10px;
   background: var(--code-background);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-gold);
   border-radius: 8px;
   padding: 10px;
   display: none;
@@ -448,12 +590,22 @@ _EXTRA_CSS = """
   resize: vertical;
 }
 .section-title {
-  font-size: 14px;
+  font-family: var(--font-display);
+  font-size: 15px;
   font-weight: 700;
-  margin: 0 0 10px 0;
+  margin: 0 0 12px 0;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--primary);
+  letter-spacing: 0.08em;
+  color: var(--primary-bright, #f2cf7e);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.section-title::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(212, 168, 79, 0.45), transparent);
 }
 .score-grid {
   display: flex;
@@ -467,7 +619,7 @@ _EXTRA_CSS = """
 .bar-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
 .bar-note { font-size: 11px; color: var(--muted-foreground); }
 .bar-track { height: 7px; background: var(--secondary); border-radius: 999px; overflow: hidden; }
-.bar-fill { height: 100%; background: var(--primary); border-radius: 999px; }
+.bar-fill { height: 100%; background: linear-gradient(90deg, #b88732, #f2cf7e); border-radius: 999px; }
 .gates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .gate {
   font-size: 11px;
@@ -476,75 +628,82 @@ _EXTRA_CSS = """
   border: 1px solid var(--border);
   background: var(--secondary);
 }
-.gate.PASS { border-color: var(--success); color: var(--success); }
-.gate.WARN { border-color: var(--warning); color: var(--warning); }
-.gate.FAIL { border-color: var(--destructive); color: var(--destructive); }
+.gate.PASS { border-color: rgba(52, 199, 105, 0.55); color: var(--success); }
+.gate.WARN { border-color: rgba(230, 162, 60, 0.65); color: var(--warning); }
+.gate.FAIL { border-color: rgba(224, 82, 82, 0.7); color: var(--destructive); }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .tab {
   background: var(--secondary);
   color: var(--muted-foreground);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 7px 12px;
+  border: 1px solid #312d24;
+  border-radius: 7px;
+  padding: 7px 14px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
 .tab.active {
-  background: var(--primary);
-  color: var(--primary-foreground, #111);
-  border-color: var(--primary);
+  background: linear-gradient(180deg, #e2ba64 0%, #b88732 100%);
+  color: #100e09;
+  border-color: #f2cf7e;
+  font-weight: 700;
 }
-.sec-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.sec-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
 .sec-pill {
-  background: var(--muted);
-  color: var(--muted-foreground);
-  border: 1px solid var(--border);
+  background: rgba(16, 19, 28, 0.9);
+  color: #a69f90;
+  border: 1px solid #2b2923;
   border-radius: 999px;
-  padding: 4px 11px;
-  font-size: 11px;
+  padding: 4px 12px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
 }
 .sec-pill.active {
-  background: var(--accent-surface, rgba(56, 189, 248, 0.14));
-  border-color: var(--accent);
-  color: var(--accent);
+  background: rgba(212, 168, 79, 0.16);
+  border-color: var(--primary);
+  color: var(--primary-bright, #f2cf7e);
 }
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
   gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 .stat-box {
-  background: var(--secondary);
-  border: 1px solid var(--border);
+  background: linear-gradient(180deg, #171a26 0%, #10131c 100%);
+  border: 1px solid #2d2a22;
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 9px 11px;
 }
-.stat-k { font-size: 11px; color: var(--muted-foreground); }
-.stat-v { font-size: 14px; font-weight: 700; color: var(--foreground); }
+.stat-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-foreground); }
+.stat-v { font-size: 14.5px; font-weight: 700; color: var(--foreground); margin-top: 2px; }
 .subpanel {
-  background: var(--muted);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 13px;
-  margin-bottom: 12px;
+  background: rgba(11, 13, 20, 0.78);
+  border: 1px solid #292620;
+  border-radius: 9px;
+  padding: 14px 15px;
+  margin-bottom: 14px;
 }
 .subpanel h4 {
-  margin: 0 0 8px 0;
-  font-size: 13px;
-  color: var(--accent);
+  font-family: var(--font-display);
+  margin: 0 0 10px 0;
+  font-size: 13.5px;
+  color: var(--primary-bright, #f2cf7e);
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.06em;
 }
 .two-col {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
-/* Interactive Maxroll Passive Tree */
+/* In-Game PoE2 Interactive Passive Skill Tree */
+.tree-panel {
+  border-color: var(--border-gold);
+  padding: 14px;
+  background: linear-gradient(180deg, #0d1018 0%, #07080d 100%);
+}
 .tree-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -555,45 +714,89 @@ _EXTRA_CSS = """
 }
 .tree-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .tree-search {
-  background: var(--code-background);
+  background: #090b10;
   color: var(--foreground);
-  border: 1px solid var(--border);
+  border: 1px solid #3a3428;
   border-radius: 6px;
-  padding: 4px 9px;
+  padding: 4px 10px;
   font-size: 12px;
-  width: 155px;
+  width: 175px;
 }
+.tree-search:focus { outline: none; border-color: var(--primary); }
 .tree-slider-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
-  background: var(--card);
-  border: 1px solid var(--border);
+  background: rgba(18, 21, 31, 0.9);
+  border: 1px solid #2c2820;
   border-radius: 7px;
   padding: 6px 10px;
   margin-bottom: 8px;
 }
 .tree-slider { flex: 1 1 160px; accent-color: var(--primary); cursor: pointer; }
-.tree-step-lbl { font-size: 12px; font-weight: 600; color: var(--primary); min-width: 155px; }
+.tree-step-lbl { font-size: 12px; font-weight: 600; color: var(--primary-bright, #f2cf7e); min-width: 175px; }
 .tree-canvas-wrap {
   position: relative;
-  border: 1px solid var(--border);
+  border: 1.5px solid rgba(212, 168, 79, 0.42);
   border-radius: 8px;
   overflow: hidden;
-  background: radial-gradient(circle at 50% 45%, #161d2f 0%, #090c12 100%);
+  background: radial-gradient(circle at 50% 48%, #131826 0%, #07090f 75%, #040509 100%);
+  box-shadow: inset 0 0 60px rgba(0, 0, 0, 0.78);
 }
-.tree-canvas { width: 100%; height: 430px; display: block; cursor: grab; touch-action: none; }
+.tree-canvas-wrap.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+}
+.tree-canvas-wrap.is-fullscreen .tree-canvas {
+  flex: 1 1 auto;
+  height: 100%;
+}
+.tree-canvas { width: 100%; height: 540px; display: block; cursor: grab; touch-action: none; }
 .tree-canvas.dragging { cursor: grabbing; }
+.tree-canvas.clickable { cursor: pointer; }
+.tree-hud {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 12;
+}
+.tree-hud-pill {
+  background: rgba(8, 10, 15, 0.86);
+  border: 1px solid rgba(212, 168, 79, 0.42);
+  color: #efe5cf;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  backdrop-filter: blur(4px);
+}
+.tree-hud-pill strong { color: var(--primary-bright, #f2cf7e); }
+.tree-hud-right {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 5px;
+  z-index: 14;
+}
 .tree-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 12px;
   font-size: 11px;
-  color: var(--muted-foreground);
-  padding: 6px 10px;
-  background: rgba(11, 14, 20, 0.78);
-  border-top: 1px solid var(--border);
+  color: #a69f90;
+  padding: 7px 12px;
+  background: rgba(7, 9, 14, 0.92);
+  border-top: 1px solid rgba(212, 168, 79, 0.22);
 }
 .leg-dot {
   display: inline-block;
@@ -603,26 +806,64 @@ _EXTRA_CSS = """
   margin-right: 4px;
   vertical-align: middle;
 }
+/* Authentic PoE2 Obsidian + Gold-Filigree Hover Tooltip */
 .tree-tooltip {
   position: absolute;
   pointer-events: none;
-  background: rgba(11, 14, 20, 0.96);
-  border: 1px solid var(--primary);
-  border-radius: 7px;
-  padding: 7px 10px;
-  font-size: 11px;
-  color: var(--foreground);
-  max-width: 260px;
-  z-index: 20;
+  background: linear-gradient(180deg, rgba(14, 16, 23, 0.98) 0%, rgba(8, 9, 14, 0.98) 100%);
+  border: 1.5px solid #c99d49;
+  border-radius: 6px;
+  padding: 0;
+  font-size: 11.5px;
+  color: #c8d6f0;
+  min-width: 210px;
+  max-width: 310px;
+  z-index: 30;
   display: none;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(0, 0, 0, 0.9);
+  overflow: hidden;
+}
+.tt-head {
+  background: linear-gradient(180deg, rgba(84, 62, 24, 0.72) 0%, rgba(36, 27, 12, 0.88) 100%);
+  border-bottom: 1px solid rgba(212, 168, 79, 0.55);
+  padding: 6px 10px;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: #f7de9c;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.tt-kind { font-family: var(--font-sans); font-size: 10px; font-weight: 700; text-transform: uppercase; color: #d4b982; opacity: 0.9; }
+.tt-body { padding: 7px 10px; display: flex; flex-direction: column; gap: 3px; }
+.tt-stat { color: #9ec0ff; line-height: 1.35; }
+.tt-anoint {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(212, 168, 79, 0.22);
+  font-size: 10.5px;
+  color: #e2c583;
+}
+.tt-req {
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: #f08a65;
+}
+.tt-hint {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10px;
+  color: #9e9788;
 }
 .tree-inspector {
   margin-top: 8px;
-  background: var(--code-background);
-  border: 1px solid var(--border);
+  background: #0a0c12;
+  border: 1px solid #2e2a21;
   border-radius: 7px;
-  padding: 8px 11px;
+  padding: 9px 12px;
   font-size: 12px;
 }
 .notable-pills {
@@ -632,94 +873,155 @@ _EXTRA_CSS = """
   margin-top: 8px;
 }
 .notable-pill {
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  color: var(--foreground);
+  background: #171b27;
+  border: 1px solid #353027;
+  color: #e6dfc8;
   border-radius: 6px;
-  padding: 3px 8px;
+  padding: 3px 9px;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
-.notable-pill.is-new { border-color: var(--accent); color: var(--accent); }
-.notable-pill.is-asc { border-color: var(--primary); color: var(--primary); }
-.notable-pill.selected { background: var(--primary); color: #111318; border-color: var(--primary); }
-/* Maxroll Linked Skill Rows */
+.notable-pill.is-new { border-color: rgba(86, 194, 240, 0.65); color: #8ad8fa; }
+.notable-pill.is-asc { border-color: rgba(212, 168, 79, 0.72); color: #f2cf7e; }
+.notable-pill.selected { background: var(--primary); color: #100e09; border-color: var(--primary-bright); }
+/* In-Game PoE2 Gem Socket Links with Real Art */
 .spirit-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   justify-content: space-between;
-  background: var(--card);
-  border: 1px solid var(--border);
+  background: rgba(18, 21, 31, 0.92);
+  border: 1px solid #2e2a21;
   border-radius: 7px;
-  padding: 7px 10px;
-  margin-bottom: 10px;
+  padding: 8px 11px;
+  margin-bottom: 12px;
 }
 .skill-row {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--primary);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 9px;
+  background: linear-gradient(180deg, #151926 0%, #0e111a 100%);
+  border: 1px solid #2e2b24;
+  border-left: 3.5px solid var(--primary);
+  border-radius: 9px;
+  padding: 11px 13px;
+  margin-bottom: 10px;
 }
-.skill-row.role-Clear { border-left-color: #22d3ee; }
+.skill-row.role-Clear { border-left-color: #38bdf8; }
 .skill-row.role-Boss { border-left-color: #f97316; }
-.skill-row.role-Utility { border-left-color: #a855f7; }
+.skill-row.role-Utility { border-left-color: #b57bff; }
 .skill-row-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 7px;
+  margin-bottom: 9px;
 }
 .role-tag {
   font-size: 10px;
   font-weight: 800;
   text-transform: uppercase;
+  letter-spacing: 0.05em;
   padding: 2px 7px;
   border-radius: 4px;
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  color: var(--primary);
+  background: rgba(212, 168, 79, 0.14);
+  border: 1px solid rgba(212, 168, 79, 0.45);
+  color: var(--primary-bright, #f2cf7e);
 }
 .skill-chain {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 .gem-socket {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 4px 9px;
+  gap: 7px;
+  background: linear-gradient(180deg, #1b2030 0%, #11141f 100%);
+  border: 1px solid #36332c;
+  border-radius: 8px;
+  padding: 4px 10px 4px 5px;
   font-size: 12px;
-  color: var(--foreground);
+  color: #efe9dc;
   cursor: pointer;
+  transition: border-color 0.14s, box-shadow 0.14s, transform 0.08s;
+}
+.gem-socket:hover {
+  border-color: var(--primary);
+  box-shadow: 0 0 12px rgba(212, 168, 79, 0.22);
 }
 .gem-socket.active-gem {
   font-weight: 700;
   border-width: 1.5px;
-  background: #1a2234;
+  padding: 5px 12px 5px 6px;
+  background: linear-gradient(180deg, #22273a 0%, #141826 100%);
 }
-.gem-socket.selected { box-shadow: 0 0 0 1.5px var(--primary); }
-.gem-socket.c-str { border-color: rgba(239, 68, 68, 0.65); }
-.gem-socket.c-dex { border-color: rgba(34, 197, 94, 0.65); }
-.gem-socket.c-int { border-color: rgba(56, 189, 248, 0.65); }
-.gem-socket.c-spirit { border-color: rgba(245, 158, 11, 0.8); }
-.gem-socket.c-hyb { border-color: rgba(45, 212, 191, 0.65); }
+.gem-socket.selected {
+  box-shadow: 0 0 0 1.5px var(--primary-bright), 0 0 14px rgba(212, 168, 79, 0.35);
+}
+.gem-socket.c-str { border-color: rgba(224, 82, 82, 0.7); }
+.gem-socket.c-dex { border-color: rgba(52, 199, 105, 0.7); }
+.gem-socket.c-int { border-color: rgba(86, 194, 240, 0.72); }
+.gem-socket.c-spirit { border-color: rgba(212, 168, 79, 0.85); }
+.gem-socket.c-hyb { border-color: rgba(78, 214, 192, 0.7); }
+.gem-art-wrap {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  border-radius: 6px;
+  background: radial-gradient(circle, #222638 0%, #0b0d14 100%);
+  border: 1.5px solid #4c4637;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-shadow: inset 0 0 8px rgba(0, 0, 0, 0.7);
+}
+.gem-socket.active-gem .gem-art-wrap {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border-radius: 7px;
+}
+.gem-socket.sm-pick .gem-art-wrap {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: 5px;
+}
+.gem-art-wrap.c-str { border-color: #d94c4c; box-shadow: inset 0 0 8px rgba(217, 76, 76, 0.35); }
+.gem-art-wrap.c-dex { border-color: #34c769; box-shadow: inset 0 0 8px rgba(52, 199, 105, 0.35); }
+.gem-art-wrap.c-int { border-color: #4eb8f0; box-shadow: inset 0 0 8px rgba(78, 184, 240, 0.35); }
+.gem-art-wrap.c-spirit { border-color: #e6b84c; box-shadow: inset 0 0 10px rgba(230, 184, 76, 0.45); }
+.gem-art-wrap.c-hyb { border-color: #4cd4be; box-shadow: inset 0 0 8px rgba(76, 212, 190, 0.35); }
+.gem-art-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.gem-tier-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #b7ad9a;
+  background: rgba(8, 10, 16, 0.75);
+  border: 1px solid #353027;
+  border-radius: 4px;
+  padding: 0 4px;
+  margin-left: 2px;
+}
+.gem-tier-tag.lineage {
+  color: #d3a6ff;
+  border-color: rgba(181, 123, 255, 0.6);
+  background: rgba(108, 48, 180, 0.25);
+}
 .sock-dot {
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-radius: 999px;
-  flex: 0 0 9px;
+  flex: 0 0 10px;
 }
 .sock-dot.c-str { background: #ef4444; }
 .sock-dot.c-dex { background: #22c55e; }
@@ -728,37 +1030,55 @@ _EXTRA_CSS = """
 .sock-dot.c-hyb { background: #2dd4bf; }
 .link-bar {
   display: inline-block;
-  width: 14px;
-  height: 3px;
-  background: linear-gradient(90deg, #b45309, #f59e0b, #b45309);
+  width: 16px;
+  height: 4px;
+  background: linear-gradient(90deg, #75531d, #f2cf7e, #75531d);
+  border-top: 1px solid rgba(255, 240, 190, 0.55);
+  border-bottom: 1px solid rgba(30, 20, 8, 0.9);
   border-radius: 2px;
+  box-shadow: 0 0 6px rgba(212, 168, 79, 0.4);
 }
 .gem-detail-box {
-  margin-top: 8px;
-  background: var(--code-background);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 8px 11px;
+  margin-top: 10px;
+  background: linear-gradient(180deg, #11141e 0%, #090b10 100%);
+  border: 1px solid var(--border-gold);
+  border-radius: 8px;
+  padding: 10px 13px;
   font-size: 12px;
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
 }
-.skill-note { font-size: 11px; color: var(--muted-foreground); margin-top: 6px; }
+.gem-detail-art {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  border-radius: 8px;
+  border: 1.5px solid var(--primary);
+  background: #0a0c12;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.skill-note { font-size: 11.5px; color: #a8a193; margin-top: 7px; }
 /* Checklist, Gear & Notes */
 .gem-chip {
   display: inline-block;
   background: var(--secondary);
-  border: 1px solid var(--border);
+  border: 1px solid #353027;
   border-radius: 5px;
   padding: 2px 7px;
   font-size: 11px;
   margin: 2px 4px 2px 0;
 }
-.gem-chip.main { border-color: var(--primary); color: var(--primary); font-weight: 600; }
+.gem-chip.main { border-color: var(--primary); color: var(--primary-bright); font-weight: 600; }
 .stat-pill {
   display: inline-block;
-  background: var(--card);
-  border: 1px solid var(--border);
+  background: #171a26;
+  border: 1px solid #2e2b24;
   border-radius: 5px;
-  padding: 1px 6px;
+  padding: 1px 7px;
   font-size: 11px;
   margin: 1px 3px 1px 0;
 }
@@ -767,13 +1087,13 @@ _EXTRA_CSS = """
   align-items: flex-start;
   gap: 8px;
   padding: 6px 0;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid #23201b;
   font-size: 12px;
 }
 .chk-item:last-child { border-bottom: none; }
 .chk-ready {
   display: inline-block;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 700;
@@ -786,11 +1106,11 @@ _EXTRA_CSS = """
 table.gear-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
 table.gear-tbl th, table.gear-tbl td {
   text-align: left;
-  padding: 7px 9px;
-  border-bottom: 1px solid var(--border);
+  padding: 8px 10px;
+  border-bottom: 1px solid #25221d;
   vertical-align: top;
 }
-table.gear-tbl th { color: var(--muted-foreground); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+table.gear-tbl th { color: #b8aa8b; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
 ul.clean { margin: 0; padding-left: 18px; font-size: 12px; }
 ul.clean li { margin-bottom: 5px; }
 /* Step-by-Step Leveling Walkthrough */
@@ -801,26 +1121,26 @@ ul.clean li { margin-bottom: 5px; }
   align-items: center;
   justify-content: space-between;
   background: var(--card);
-  border: 1px solid var(--border);
+  border: 1px solid #2e2b24;
   border-radius: 7px;
-  padding: 7px 10px;
-  margin-bottom: 9px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
   font-size: 12px;
 }
 .lvl-step {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--muted-foreground);
+  background: linear-gradient(180deg, #141723 0%, #0e1119 100%);
+  border: 1px solid #2a2720;
+  border-left: 4px solid #595244;
   border-radius: 8px;
-  padding: 9px 11px;
-  margin-bottom: 8px;
+  padding: 10px 12px;
+  margin-bottom: 9px;
 }
 .lvl-step.next-up {
-  border-color: rgba(56, 189, 248, 0.55);
-  border-left-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.16);
+  border-color: rgba(212, 168, 79, 0.55);
+  border-left-color: var(--primary);
+  box-shadow: 0 0 0 1px rgba(212, 168, 79, 0.16);
 }
-.lvl-step.done { opacity: 0.72; border-left-color: var(--success); }
+.lvl-step.done { opacity: 0.68; border-left-color: var(--success); }
 .lvl-head {
   display: flex;
   flex-wrap: wrap;
@@ -829,9 +1149,9 @@ ul.clean li { margin-bottom: 5px; }
   cursor: pointer;
 }
 .lvl-badge {
-  background: var(--secondary);
+  background: rgba(212, 168, 79, 0.14);
   border: 1px solid var(--primary);
-  color: var(--primary);
+  color: var(--primary-bright, #f2cf7e);
   border-radius: 5px;
   padding: 1px 7px;
   font-size: 11px;
@@ -839,33 +1159,33 @@ ul.clean li { margin-bottom: 5px; }
 }
 .lvl-zone { font-size: 11px; color: var(--muted-foreground); }
 .lvl-next-pill {
-  background: var(--accent-surface, rgba(56, 189, 248, 0.14));
-  border: 1px solid var(--accent);
-  color: var(--accent);
+  background: rgba(212, 168, 79, 0.16);
+  border: 1px solid var(--primary);
+  color: var(--primary-bright, #f2cf7e);
   border-radius: 4px;
-  padding: 1px 6px;
+  padding: 1px 7px;
   font-size: 10px;
   font-weight: 800;
   text-transform: uppercase;
   margin-left: auto;
 }
-.lvl-body { margin-top: 7px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
-.lvl-picks { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.lvl-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.lvl-picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .lvl-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 12px; }
 .lvl-lbl {
   font-size: 10px;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--muted-foreground);
+  letter-spacing: 0.04em;
+  color: #9e9684;
   min-width: 96px;
 }
 .lvl-chip {
   display: inline-block;
   background: var(--secondary);
-  border: 1px solid var(--border);
+  border: 1px solid #343027;
   border-radius: 5px;
-  padding: 1px 7px;
+  padding: 2px 8px;
   font-size: 11px;
 }
 .hidden { display: none !important; }
@@ -885,7 +1205,7 @@ __EXTRA_CSS__
 </head>
 <body>
 <div class="outer">
-  <div class="card">
+  <div class="card hero-card">
     <div class="hero">
       <div>
         <h1 class="title">__TITLE_ESC__</h1>
@@ -904,8 +1224,8 @@ __EXTRA_CSS__
       </div>
     </div>
     <div class="toolbar">
-      <button class="btn primary" id="btnShareAgent" type="button">Share to Agent (Copy POE2GUIDE1)</button>
-      <button class="btn" id="btnCopyPob" type="button">Copy Stage PoB2 Code</button>
+      <button class="btn primary" id="btnCopyPob" type="button">Copy Stage PoB2 Code</button>
+      <button class="btn" id="btnShareAgent" type="button">Share to Agent (Copy POE2GUIDE1)</button>
       <button class="btn" id="btnResetProgress" type="button">Reset Checklists</button>
       <span class="toast" id="toastMsg"></span>
     </div>
@@ -916,20 +1236,20 @@ __EXTRA_CSS__
   </div>
 
   <div class="card">
-    <div class="section-title">Maxroll Feel &amp; Playability Scorecard</div>
+    <div class="section-title">Passive Skill Tree, Gem Links &amp; Progression</div>
+    <div class="tabs" id="stageTabs"></div>
+    <div class="sec-pills" id="sectionPills"></div>
+    <div id="stageBody"></div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Build Feel &amp; Playability Scorecard</div>
     <div class="score-grid">
       <div class="radar-wrap">__RADAR_SVG__</div>
       <div class="bars-wrap">__BARS_HTML__</div>
     </div>
     <div style="margin-top:8px;font-size:12px;color:var(--muted-foreground);">__VERDICT_ESC__</div>
     <div class="gates">__GATES_HTML__</div>
-  </div>
-
-  <div class="card">
-    <div class="section-title">Leveling, Passive Tree &amp; Gem Links</div>
-    <div class="tabs" id="stageTabs"></div>
-    <div class="sec-pills" id="sectionPills"></div>
-    <div id="stageBody"></div>
   </div>
 
   <div class="card">
@@ -966,15 +1286,38 @@ __EXTRA_CSS__
   let roleFilter = "all";
   let selectedGemKey = null;
 
-  // Interactive Passive Tree state
+  // Interactive Passive Tree state (with PoE2 sprite sheets + click-to-allocate planner)
   let treeViewMode = "main"; // "main" | "asc:<Name>"
   let treeStep = null;       // null = full stage order length
   let treeSearch = "";
   let selectedNodeId = null;
   let hoveredNodeId = null;
-  let cam = { x: 0, y: 0, zoom: 0.22 };
+  let hoverPathIds = [];
+  let treeFullscreen = false;
+  let customTrees = {};      // key -> { activeSet: Set, attrMap: {} }
+  let cam = { x: 0, y: 0, zoom: 0.24 };
   let nodeMap = new Map();
+  let adjMap = new Map();
   let screenNodes = [];
+
+  // Load real PoE2 sprite sheets (frame.webp, skills.webp, class medallion)
+  const ASSETS = DATA.treeAssets || {};
+  const SPR = { frame: null, skills: null, classBg: null };
+  function loadSprite(url, key, fallbackUrl) {
+    if (!url && !fallbackUrl) return;
+    const img = new Image();
+    img.onload = () => { SPR[key] = img; drawTree(); };
+    img.onerror = () => {
+      if (fallbackUrl && img.src !== fallbackUrl) {
+        img.onerror = null;
+        img.src = fallbackUrl;
+      }
+    };
+    img.src = url || fallbackUrl;
+  }
+  loadSprite(ASSETS.frameDataUri || ASSETS.frameUrl, "frame", ASSETS.frameUrl);
+  loadSprite(ASSETS.skillsDataUri || ASSETS.skillsUrl, "skills", ASSETS.skillsUrl);
+  loadSprite(ASSETS.classBgDataUri || ASSETS.classBgUrl, "classBg", ASSETS.classBgUrl);
 
   const tabsEl = document.getElementById("stageTabs");
   const secEl = document.getElementById("sectionPills");
@@ -1103,12 +1446,16 @@ __EXTRA_CSS__
 
   function buildActiveGraph() {
     nodeMap = new Map();
+    adjMap = new Map();
     let src = TREE.main || { nodes: [], edges: [] };
     if (treeViewMode.startsWith("asc:")) {
       const aname = treeViewMode.slice(4);
       src = (TREE.ascendancies && TREE.ascendancies[aname]) || { nodes: [], edges: [] };
     }
+    const iconTable = TREE.spriteIcons || [];
     const nodes = (src.nodes || []).map(arr => {
+      const icIdx = (arr.length > 6 && typeof arr[6] === "number") ? arr[6] : -1;
+      const extra = (arr.length > 7 && arr[7] && typeof arr[7] === "object") ? arr[7] : null;
       const obj = {
         id: arr[0],
         x: arr[1],
@@ -1116,11 +1463,25 @@ __EXTRA_CSS__
         kind: arr[3],
         name: arr[4] || "",
         stats: arr[5] || [],
+        icRect: (icIdx >= 0 && icIdx < iconTable.length) ? iconTable[icIdx] : null,
+        anoint: extra && extra.anoint ? extra.anoint : null,
+        req: extra && extra.req ? extra.req : null,
       };
       nodeMap.set(obj.id, obj);
+      adjMap.set(obj.id, []);
       return obj;
     });
+    (src.edges || []).forEach(e => {
+      if (adjMap.has(e[0]) && adjMap.has(e[1])) {
+        adjMap.get(e[0]).push(e[1]);
+        adjMap.get(e[1]).push(e[0]);
+      }
+    });
     return { nodes, edges: src.edges || [] };
+  }
+
+  function treeCustomKey() {
+    return activeIdx + ":" + treeViewMode;
   }
 
   function getActiveTreeState() {
@@ -1133,28 +1494,142 @@ __EXTRA_CSS__
       : (ts.order || []);
     const ascMeta = isAsc ? (TREE.ascendancies && TREE.ascendancies[treeViewMode.slice(4)]) : null;
     const freeStartId = isAsc ? (ascMeta ? ascMeta.startId : null) : TREE.classStartId;
-    const hasStart = (freeStartId != null) && fullOrder.includes(freeStartId);
+    const hasStart = (freeStartId != null) && (fullOrder.includes(freeStartId) || nodeMap.has(freeStartId));
     const paidOrder = (freeStartId != null)
       ? fullOrder.filter(id => id !== freeStartId)
       : fullOrder.slice();
     const maxStep = paidOrder.length;
     const curStep = (treeStep === null || treeStep > maxStep) ? maxStep : Math.max(0, treeStep);
-    const activeIds = (hasStart ? [freeStartId] : []).concat(paidOrder.slice(0, curStep));
-    const activeSet = new Set(activeIds);
+    const guideActiveIds = (hasStart && freeStartId != null ? [freeStartId] : []).concat(paidOrder.slice(0, curStep));
+    const guideSet = new Set(guideActiveIds);
+
+    const cKey = treeCustomKey();
+    const custom = customTrees[cKey];
+    const isCustom = !!custom;
+    const activeSet = isCustom ? custom.activeSet : guideSet;
+    const attrMap = isCustom ? custom.attrMap : (ts.attrMap || {});
     const newSet = new Set(isAsc ? (ts.ascAllocated || []) : (ts.newInStage || []));
+
+    // Compute live allocated paid point count + attribute choice counts
+    let paidUsed = 0;
+    let strAdd = 0, dexAdd = 0, intAdd = 0;
+    activeSet.forEach(nid => {
+      const nd = nodeMap.get(nid);
+      if (!nd || nd.kind === 5 || nd.kind === 6) return;
+      paidUsed++;
+      if (nd.kind === 1) {
+        const ac = attrMap[String(nid)];
+        if (ac === "S") strAdd += 5;
+        else if (ac === "D") dexAdd += 5;
+        else if (ac === "I") intAdd += 5;
+      }
+    });
+
     return {
       ts,
       isAsc,
+      isCustom,
       order: fullOrder,
       paidOrder,
       freeStartId,
       hasStart,
       maxStep,
       curStep,
+      guideSet,
       activeSet,
       newSet,
-      attrMap: ts.attrMap || {}
+      attrMap,
+      paidUsed,
+      attrTotals: { S: strAdd, D: dexAdd, I: intAdd },
     };
+  }
+
+  function ensureCustomTree() {
+    const cKey = treeCustomKey();
+    if (!customTrees[cKey]) {
+      const st = getActiveTreeState();
+      customTrees[cKey] = {
+        activeSet: new Set(st.activeSet),
+        attrMap: Object.assign({}, st.attrMap),
+      };
+    }
+    return customTrees[cKey];
+  }
+
+  function findShortestTreePath(targetId, activeSet, freeStartId) {
+    if (activeSet.has(targetId) || !nodeMap.has(targetId)) return [];
+    const seeds = activeSet.size ? Array.from(activeSet) : (freeStartId != null && nodeMap.has(freeStartId) ? [freeStartId] : []);
+    if (!seeds.length) return [];
+    const visited = new Set(seeds);
+    const parent = new Map();
+    const q = seeds.slice();
+    let qi = 0;
+    while (qi < q.length) {
+      const u = q[qi++];
+      if (u === targetId) break;
+      const nbs = adjMap.get(u) || [];
+      for (let i = 0; i < nbs.length; i++) {
+        const v = nbs[i];
+        if (visited.has(v)) continue;
+        const vn = nodeMap.get(v);
+        if (vn && vn.kind === 5 && v !== targetId) continue;
+        visited.add(v);
+        parent.set(v, u);
+        if (v === targetId) { qi = q.length; break; }
+        q.push(v);
+      }
+    }
+    if (!parent.has(targetId)) return [];
+    const path = [];
+    let cur = targetId;
+    while (cur !== undefined && !activeSet.has(cur)) {
+      path.push(cur);
+      cur = parent.get(cur);
+    }
+    path.reverse();
+    return path;
+  }
+
+  function canRefundNode(nid, activeSet, freeStartId) {
+    if (!activeSet.has(nid)) return false;
+    const nd = nodeMap.get(nid);
+    if (!nd || nd.kind === 5 || nd.kind === 6 || nid === freeStartId) return false;
+    if (activeSet.size <= 1) return true;
+    const remaining = new Set(activeSet);
+    remaining.delete(nid);
+    const root = (freeStartId != null && remaining.has(freeStartId)) ? freeStartId : remaining.values().next().value;
+    if (root == null) return true;
+    const seen = new Set([root]);
+    const q = [root];
+    let qi = 0;
+    while (qi < q.length) {
+      const u = q[qi++];
+      const nbs = adjMap.get(u) || [];
+      for (let i = 0; i < nbs.length; i++) {
+        const v = nbs[i];
+        if (remaining.has(v) && !seen.has(v)) {
+          seen.add(v);
+          q.push(v);
+        }
+      }
+    }
+    return seen.size === remaining.size;
+  }
+
+  function updateTreeHud() {
+    const hud = document.getElementById("treeHud");
+    const resetBtn = document.getElementById("btnTreeResetCustom");
+    if (!hud) return;
+    const st = getActiveTreeState();
+    const modeTag = st.isCustom
+      ? '<span class="tree-hud-pill" style="border-color:var(--accent);color:#8ad8fa;"><strong>Interactive Planner</strong> (Edited)</span>'
+      : '<span class="tree-hud-pill"><strong>Guide Route</strong> &bull; Click any node to customize</span>';
+    const ptsTag = '<span class="tree-hud-pill">Points: <strong>' + st.paidUsed + '</strong></span>';
+    const attrTag = (!st.isAsc && (st.attrTotals.S || st.attrTotals.D || st.attrTotals.I))
+      ? '<span class="tree-hud-pill">Choices: <span style="color:#f87171">+' + st.attrTotals.S + ' Str</span> / <span style="color:#4ade80">+' + st.attrTotals.D + ' Dex</span> / <span style="color:#56c2f0">+' + st.attrTotals.I + ' Int</span></span>'
+      : '';
+    hud.innerHTML = modeTag + ptsTag + attrTag;
+    if (resetBtn) resetBtn.style.display = st.isCustom ? "inline-block" : "none";
   }
 
   function fitTreeCamera() {
@@ -1220,11 +1695,62 @@ __EXTRA_CSS__
     return { title, stats };
   }
 
+  function getNodeKindLabel(n, isAsc) {
+    if (n.kind === 5) return "Class Start";
+    if (n.kind === 6) return "Ascendancy Start";
+    if (n.kind === 3) return "Keystone";
+    if (n.kind === 4) return "Jewel Socket";
+    if (n.kind === 2) return isAsc ? "Ascendancy Notable" : "Notable";
+    if (n.kind === 1) return "Attribute";
+    return isAsc ? "Ascendancy Minor" : "Passive";
+  }
+
+  function getFrameKey(n, isAsc, isAct, isPreview) {
+    const suffix = isAct ? "Allocated" : (isPreview ? "CanAllocate" : "Unallocated");
+    if (isAsc) {
+      if (n.kind === 2 || n.kind === 3) return "AscendancyFrameNotable" + suffix;
+      return "AscendancyFrameNormal" + suffix;
+    }
+    if (n.kind === 3) return "KeystoneFrame" + suffix;
+    if (n.kind === 2) return "NotableFrame" + suffix;
+    if (n.kind === 4) return "JewelFrame" + suffix;
+    return isAct ? "PSSkillFrameActive" : (isPreview ? "PSSkillFrameHighlighted" : "PSSkillFrame");
+  }
+
+  function formatPoE2TooltipHtml(n, state, pathPreview) {
+    const { title, stats } = getNodeTextDetails(n, state.attrMap);
+    const kindLbl = getNodeKindLabel(n, state.isAsc);
+    const isAct = state.activeSet.has(n.id);
+    const statHtml = stats.length
+      ? stats.map(s => '<div class="tt-stat">' + esc(s) + '</div>').join("")
+      : '<div style="color:var(--muted-foreground);">Travel passive</div>';
+    const anointHtml = (n.anoint && n.anoint.length)
+      ? '<div class="tt-anoint"><strong>Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" &bull; ") + '</div>'
+      : '';
+    const reqHtml = (n.req && n.req.length)
+      ? '<div class="tt-req"><strong>Requires Unlock:</strong> ' + n.req.map(r => esc(r.name || r.id)).join(", ") + '</div>'
+      : '';
+    let hint = "";
+    if (n.kind === 5 || n.kind === 6) {
+      hint = "Starting origin";
+    } else if (isAct) {
+      if (n.kind === 1) hint = "Click to cycle Str / Dex / Int &bull; Right-click to refund";
+      else if (canRefundNode(n.id, state.activeSet, state.freeStartId)) hint = "Click or Right-click to refund (-1 pt)";
+      else hint = "Allocated (refund outer nodes first)";
+    } else if (pathPreview && pathPreview.length) {
+      hint = "Click to allocate (+" + pathPreview.length + (pathPreview.length === 1 ? " pt)" : " pts)");
+    } else {
+      hint = "Click to inspect";
+    }
+    return '<div class="tt-head"><span>' + esc(title) + '</span><span class="tt-kind">' + esc(kindLbl) + '</span></div>' +
+      '<div class="tt-body">' + statHtml + anointHtml + reqHtml + '<div class="tt-hint">' + hint + '</div></div>';
+  }
+
   function drawTree() {
     const canvas = document.getElementById("treeCanvas");
     if (!canvas) return;
-    const W = canvas.clientWidth || 680;
-    const H = canvas.clientHeight || 430;
+    const W = canvas.clientWidth || 760;
+    const H = canvas.clientHeight || 540;
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
       canvas.width = Math.round(W * dpr);
@@ -1237,20 +1763,42 @@ __EXTRA_CSS__
     const graph = buildActiveGraph();
     const state = getActiveTreeState();
     const radii = TREE.orbitRadii || [];
+    const frames = TREE.spriteFrames || {};
+    const hoverPathSet = new Set(hoverPathIds || []);
     const qLower = treeSearch.trim().toLowerCase();
     const matchSet = new Set();
     if (qLower.length >= 2) {
       graph.nodes.forEach(n => {
-        const hay = (n.name + " " + (n.stats || []).join(" ")).toLowerCase();
+        const hay = (n.name + " " + (n.stats || []).join(" ") + " " + (n.anoint || []).join(" ")).toLowerCase();
         if (hay.includes(qLower)) matchSet.add(n.id);
       });
     }
 
-    // Step 1: Draw world-space edges (inactive first, then glowing allocated edges)
+    // Step 1: World-space atmospheric class medallion + curved orbital connectors
     ctx.save();
     ctx.translate(W / 2, H / 2);
     ctx.scale(cam.zoom, cam.zoom);
     ctx.translate(-cam.x, -cam.y);
+
+    // Subtle PoE2 class medallion background anchored to start node
+    if (SPR.classBg && state.freeStartId != null && nodeMap.has(state.freeStartId)) {
+      const sn = nodeMap.get(state.freeStartId);
+      const medR = state.isAsc ? 880 : 1250;
+      ctx.save();
+      ctx.globalAlpha = state.isAsc ? 0.34 : 0.16;
+      ctx.beginPath();
+      ctx.arc(sn.x, sn.y, medR, 0, Math.PI * 2);
+      ctx.clip();
+      const sw = Math.min(SPR.classBg.naturalWidth || 1500, 1500);
+      const sh = Math.min(SPR.classBg.naturalHeight || 1500, 1500);
+      ctx.drawImage(SPR.classBg, 0, 0, sw, sh, sn.x - medR, sn.y - medR, medR * 2, medR * 2);
+      ctx.restore();
+      ctx.beginPath();
+      ctx.arc(sn.x, sn.y, medR, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(212, 168, 79, 0.20)";
+      ctx.lineWidth = 2 / cam.zoom;
+      ctx.stroke();
+    }
 
     const strokeEdge = (uId, vId, orb, color, pxWidth) => {
       const n1 = nodeMap.get(uId);
@@ -1287,109 +1835,160 @@ __EXTRA_CSS__
     };
 
     const activeEdges = [];
+    const previewEdges = [];
     graph.edges.forEach(e => {
       const a1 = state.activeSet.has(e[0]);
       const a2 = state.activeSet.has(e[1]);
+      const p1 = hoverPathSet.has(e[0]);
+      const p2 = hoverPathSet.has(e[1]);
       if (a1 && a2) {
         activeEdges.push(e);
+      } else if ((p1 && p2) || (p1 && a2) || (p2 && a1)) {
+        previewEdges.push(e);
       } else if (a1 || a2) {
-        strokeEdge(e[0], e[1], e[2], "rgba(148, 163, 184, 0.38)", 1.6);
+        strokeEdge(e[0], e[1], e[2], "rgba(212, 168, 79, 0.34)", 1.9);
       } else {
-        strokeEdge(e[0], e[1], e[2], "rgba(148, 163, 184, 0.20)", 1.15);
+        strokeEdge(e[0], e[1], e[2], "rgba(138, 130, 114, 0.22)", 1.25);
       }
     });
+    previewEdges.forEach(e => {
+      strokeEdge(e[0], e[1], e[2], "rgba(86, 194, 240, 0.42)", 7.0);
+      strokeEdge(e[0], e[1], e[2], "#7dd3fc", 2.8);
+    });
     activeEdges.forEach(e => {
-      const hasNew = state.newSet.has(e[0]) || state.newSet.has(e[1]);
-      strokeEdge(e[0], e[1], e[2], hasNew ? "rgba(56, 189, 248, 0.35)" : "rgba(245, 158, 11, 0.32)", 6.5);
-      strokeEdge(e[0], e[1], e[2], hasNew ? "#38bdf8" : "#f59e0b", 2.8);
+      const isCustomEdge = state.isCustom && (!state.guideSet.has(e[0]) || !state.guideSet.has(e[1]));
+      const hasNew = !state.isCustom && (state.newSet.has(e[0]) || state.newSet.has(e[1]));
+      const glow = isCustomEdge ? "rgba(86, 194, 240, 0.40)" : (hasNew ? "rgba(86, 194, 240, 0.34)" : "rgba(212, 168, 79, 0.36)");
+      const core = isCustomEdge ? "#56c2f0" : (hasNew ? "#7dd3fc" : "#e5b85c");
+      strokeEdge(e[0], e[1], e[2], glow, 7.2);
+      strokeEdge(e[0], e[1], e[2], core, 3.0);
     });
     ctx.restore();
 
-    // Step 2: Project nodes to screen space & sort landmarks on top
+    // Step 2: Project nodes & render authentic PoE2 skills.webp + frame.webp sprites
     const drawList = graph.nodes.slice().sort((a, b) => {
       const prio = k => (k === 5 || k === 6 ? 4 : k === 3 ? 3 : k === 2 || k === 4 ? 2 : 1);
-      const pa = prio(a.kind) + (state.activeSet.has(a.id) ? 5 : 0);
-      const pb = prio(b.kind) + (state.activeSet.has(b.id) ? 5 : 0);
+      const pa = prio(a.kind) + (state.activeSet.has(a.id) ? 5 : (hoverPathSet.has(a.id) ? 3 : 0));
+      const pb = prio(b.kind) + (state.activeSet.has(b.id) ? 5 : (hoverPathSet.has(b.id) ? 3 : 0));
       return pa - pb;
     });
 
     screenNodes = [];
-    const scaleFactor = Math.pow(cam.zoom / 0.20, 0.55);
+    const scaleFactor = Math.pow(cam.zoom / 0.22, 0.62);
     const placedLabels = [];
     const labelCandidates = [];
 
     drawList.forEach(n => {
       const sx = (n.x - cam.x) * cam.zoom + W / 2;
       const sy = (n.y - cam.y) * cam.zoom + H / 2;
-      if (sx < -30 || sx > W + 30 || sy < -30 || sy > H + 30) return;
+      if (sx < -42 || sx > W + 42 || sy < -42 || sy > H + 42) return;
 
       const isAct = state.activeSet.has(n.id);
-      const isNew = isAct && state.newSet.has(n.id);
+      const isPrev = !isAct && hoverPathSet.has(n.id);
+      const isNew = isAct && !state.isCustom && state.newSet.has(n.id);
       const isMatch = matchSet.has(n.id);
       const isSel = (n.id === selectedNodeId || n.id === hoveredNodeId);
       const attrCode = state.attrMap[String(n.id)];
 
-      let baseR = 4.2;
-      if (n.kind === 2 || n.kind === 4) baseR = 7.8;
-      else if (n.kind === 3) baseR = 9.5;
-      else if (n.kind === 5 || n.kind === 6) baseR = 11.5;
-      else if (n.kind === 1) baseR = 4.6;
-      const r = clamp(baseR * scaleFactor, n.kind >= 2 ? 6.0 : 3.2, 16.0);
-      screenNodes.push({ n, sx, sy, r: Math.max(r + 4, 9) });
+      let baseR = 6.2;
+      if (n.kind === 2 || n.kind === 4) baseR = 11.0;
+      else if (n.kind === 3) baseR = 14.2;
+      else if (n.kind === 5 || n.kind === 6) baseR = 15.0;
+      else if (n.kind === 1) baseR = 6.6;
+      const r = clamp(baseR * scaleFactor, n.kind >= 2 ? 8.0 : 4.6, 26.0);
+      screenNodes.push({ n, sx, sy, r: Math.max(r + 5, 11) });
 
-      let fill = "#1e293b";
-      let stroke = "#475569";
-      let lw = 1.2;
-
-      if (isAct) {
-        if (n.kind === 5 || n.kind === 6) {
-          fill = "#f59e0b";
-          stroke = "#fef08a";
-          lw = 2.2;
-        } else if (n.kind === 1 && attrCode) {
-          fill = attrCode === "D" ? "#166534" : (attrCode === "I" ? "#075985" : "#7f1d1d");
-          stroke = attrCode === "D" ? "#4ade80" : (attrCode === "I" ? "#38bdf8" : "#f87171");
-          lw = 1.8;
-        } else {
-          fill = isNew ? "#0e7490" : "#b45309";
-          stroke = isNew ? "#38bdf8" : "#fbbf24";
-          lw = (n.kind >= 2 ? 2.2 : 1.7);
-        }
-      } else if (n.kind === 2 || n.kind === 3) {
-        fill = "#182032";
-        stroke = "#64748b";
-        lw = 1.4;
-      }
-
+      // Search & selection halos
       if (isMatch) {
         ctx.beginPath();
-        ctx.arc(sx, sy, r + 5, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r + 6, 0, Math.PI * 2);
         ctx.strokeStyle = "#fde047";
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 2.4;
         ctx.stroke();
       }
-      if (isSel) {
+      if (isSel || isPrev) {
         ctx.beginPath();
-        ctx.arc(sx, sy, r + 4, 0, Math.PI * 2);
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 2;
+        ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isSel ? "#fff6d6" : "#7dd3fc";
+        ctx.lineWidth = 2.0;
         ctx.stroke();
       }
 
-      drawNodeShape(ctx, n, sx, sy, r, fill, stroke, lw);
+      const fKey = getFrameKey(n, state.isAsc, isAct, isPrev);
+      const fRect = frames[fKey];
+      const hasFrameSpr = !!(SPR.frame && fRect);
+      const hasIconSpr = !!(SPR.skills && n.icRect && n.kind !== 5 && n.kind !== 6);
 
-      if (n.kind === 1 && isAct && attrCode && r >= 5.0) {
-        ctx.fillStyle = "#f8fafc";
-        ctx.font = "bold " + Math.round(clamp(r * 1.15, 8, 12)) + "px sans-serif";
+      // Dark backing disc
+      ctx.beginPath();
+      ctx.arc(sx, sy, r * 0.92, 0, Math.PI * 2);
+      ctx.fillStyle = isAct ? "#17130a" : "#0b0d14";
+      ctx.fill();
+
+      // Draw real PoE2 passive skill art clipped inside circular medallion
+      if (hasIconSpr) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, r * 0.86, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.globalAlpha = isAct ? 1.0 : (isPrev ? 0.92 : 0.46);
+        const ir = n.icRect;
+        ctx.drawImage(SPR.skills, ir[0], ir[1], ir[2], ir[3], sx - r * 0.92, sy - r * 0.92, r * 1.84, r * 1.84);
+        ctx.restore();
+      }
+
+      // Draw real PoE2 gilded frame sprite around the icon (or crisp gilded fallback)
+      if (hasFrameSpr && n.kind !== 5 && n.kind !== 6) {
+        const frameScale = n.kind === 3 ? 2.55 : (n.kind === 2 || n.kind === 4 ? 2.45 : 2.32);
+        const fw = r * frameScale;
+        const fh = fw * (fRect[3] / fRect[2]);
+        ctx.save();
+        ctx.globalAlpha = isAct || isPrev ? 1.0 : 0.72;
+        ctx.drawImage(SPR.frame, fRect[0], fRect[1], fRect[2], fRect[3], sx - fw / 2, sy - fh / 2, fw, fh);
+        ctx.restore();
+      } else {
+        let fill = "#141824", stroke = "#5e5749", lw = 1.4;
+        if (isAct) {
+          if (n.kind === 5 || n.kind === 6) { fill = "#d4a84f"; stroke = "#fff2c2"; lw = 2.4; }
+          else if (n.kind === 1 && attrCode) {
+            fill = attrCode === "D" ? "#166534" : (attrCode === "I" ? "#075985" : "#7f1d1d");
+            stroke = attrCode === "D" ? "#4ade80" : (attrCode === "I" ? "#56c2f0" : "#f87171");
+            lw = 2.0;
+          } else {
+            fill = hasIconSpr ? "transparent" : (isNew ? "#0e7490" : "#8c611e");
+            stroke = isNew ? "#56c2f0" : "#f2cf7e";
+            lw = n.kind >= 2 ? 2.4 : 1.8;
+          }
+        } else if (isPrev) {
+          fill = hasIconSpr ? "transparent" : "#15324a";
+          stroke = "#7dd3fc";
+          lw = 2.0;
+        }
+        drawNodeShape(ctx, n, sx, sy, r, fill, stroke, lw);
+      }
+
+      // Attribute Choice gemstone badge (Str / Dex / Int)
+      if (n.kind === 1 && isAct && attrCode && r >= 5.2) {
+        const bCol = attrCode === "D" ? "#22c55e" : (attrCode === "I" ? "#38bdf8" : "#ef4444");
+        const br = clamp(r * 0.52, 4.5, 8.5);
+        ctx.beginPath();
+        ctx.arc(sx, sy, br, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = bCol;
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold " + Math.round(clamp(br * 1.45, 7, 11)) + "px sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(attrCode, sx, sy + 0.5);
       } else if (n.kind === 5 || n.kind === 6) {
-        ctx.fillStyle = "#111827";
-        ctx.font = "bold " + Math.round(clamp(r * 0.9, 8, 11)) + "px sans-serif";
+        ctx.fillStyle = "#100e09";
+        ctx.font = "bold " + Math.round(clamp(r * 0.85, 9, 13)) + "px Georgia, serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(n.kind === 6 ? "A" : "S", sx, sy + 0.5);
+        ctx.fillText(n.kind === 6 ? "A" : (TREE.baseClass ? TREE.baseClass[0] : "S"), sx, sy + 0.5);
       }
 
       if ((isAct && (n.kind === 2 || n.kind === 3 || n.kind === 5 || n.kind === 6)) || isSel || isMatch) {
@@ -1400,32 +1999,34 @@ __EXTRA_CSS__
       }
     });
 
-    // Step 3: Draw collision-avoided floating landmark labels
+    // Step 3: Draw collision-avoided landmark nameplates
     labelCandidates.sort((a, b) => b.pri - a.pri);
     ctx.font = "600 11px Segoe UI, sans-serif";
     ctx.textBaseline = "middle";
     labelCandidates.forEach(c => {
       const txt = c.n.name;
-      const tw = ctx.measureText(txt).width + 10;
-      const th = 17;
+      const tw = ctx.measureText(txt).width + 12;
+      const th = 18;
       const lx = clamp(c.sx - tw / 2, 4, W - tw - 4);
-      const ly = clamp(c.sy - c.r - th - 4, 4, H - th - 4);
+      const ly = clamp(c.sy - c.r - th - 5, 4, H - th - 4);
       const collides = placedLabels.some(b =>
         !(lx + tw + 2 < b.x || lx > b.x + b.w + 2 || ly + th + 2 < b.y || ly > b.y + b.h + 2)
       );
       if (collides && !c.isSel) return;
       placedLabels.push({ x: lx, y: ly, w: tw, h: th });
-      ctx.fillStyle = "rgba(11, 14, 20, 0.88)";
-      ctx.strokeStyle = c.isSel ? "#ffffff" : (c.isNew ? "#38bdf8" : "#f59e0b");
+      ctx.fillStyle = "rgba(9, 11, 16, 0.92)";
+      ctx.strokeStyle = c.isSel ? "#fff6d6" : (c.isNew ? "#56c2f0" : "rgba(212, 168, 79, 0.85)");
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.roundRect ? ctx.roundRect(lx, ly, tw, th, 4) : ctx.rect(lx, ly, tw, th);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = "#f8fafc";
+      ctx.fillStyle = "#f4edd9";
       ctx.textAlign = "left";
-      ctx.fillText(txt, lx + 5, ly + th / 2 + 0.5);
+      ctx.fillText(txt, lx + 6, ly + th / 2 + 0.5);
     });
+
+    updateTreeHud();
   }
 
   function updateNodeInspector(nid) {
@@ -1433,46 +2034,77 @@ __EXTRA_CSS__
     if (!inspEl) return;
     const n = nodeMap.get(nid);
     if (!n) {
-      inspEl.innerHTML = '<span style="color:var(--muted-foreground);">Click or hover any node on the Passive Tree (or click a Notable pill below) to inspect stats, node ID, and Dex/Int/Str override.</span>';
+      inspEl.innerHTML = '<span style="color:var(--muted-foreground);">Click any unallocated node to path &amp; allocate it live, right-click to refund, click +5 Attribute nodes to switch Str/Dex/Int, or scroll to zoom.</span>';
       return;
     }
     const state = getActiveTreeState();
     const { title, stats } = getNodeTextDetails(n, state.attrMap);
     const badge = state.activeSet.has(n.id)
-      ? (state.newSet.has(n.id) ? '<span class="badge accent">New This Stage</span>' : '<span class="badge">Allocated</span>')
+      ? (state.newSet.has(n.id) && !state.isCustom ? '<span class="badge accent">New This Stage</span>' : '<span class="badge accent">Allocated</span>')
       : '<span class="badge">Unallocated</span>';
+    const anointSpan = (n.anoint && n.anoint.length)
+      ? '<div style="margin-top:4px;font-size:11px;color:#e2c583;"><strong>1.0 Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" + ") + '</div>'
+      : '';
+    const reqSpan = (n.req && n.req.length)
+      ? '<div style="margin-top:3px;font-size:11px;color:#f08a65;"><strong>Hidden until allocated:</strong> ' + n.req.map(r => esc(r.name || r.id)).join(", ") + '</div>'
+      : '';
     inspEl.innerHTML =
       '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">' +
-        '<div><strong>' + esc(title) + '</strong> <span style="font-size:11px;color:var(--muted-foreground);">(ID ' + n.id + ')</span></div>' +
+        '<div><strong style="color:var(--primary-bright);">' + esc(title) + '</strong> <span style="font-size:11px;color:var(--muted-foreground);">(ID ' + n.id + ')</span></div>' +
         badge +
       '</div>' +
-      (stats.length ? '<div style="margin-top:4px;color:var(--foreground);font-size:11px;">' + stats.map(s => esc(s)).join(" &bull; ") + '</div>' : '');
+      (stats.length ? '<div style="margin-top:4px;color:#b8d0fa;font-size:11.5px;">' + stats.map(s => esc(s)).join(" &bull; ") + '</div>' : '') +
+      anointSpan + reqSpan;
   }
 
   function extractPickGem(rawPick) {
     const s = String(rawPick || "").trim();
-    const after = s.includes("->") ? s.split("->").slice(1).join("->").trim() : s;
+    let after = s;
+    if (s.includes("->")) after = s.split("->").slice(1).join("->").trim();
+    else if (s.includes("\\u2192")) after = s.split("\\u2192").slice(1).join(" ").trim();
     return after.replace(/\\s*\\([^)]*\\)\\s*/g, " ").trim();
+  }
+
+  function renderGemArtHtml(rawGem, gm) {
+    const clr = "c-" + ((gm && gm.color) || "hyb");
+    const url = (gm && gm.iconUrl) || "";
+    if (url) {
+      return '<span class="gem-art-wrap ' + clr + '">' +
+        '<img class="gem-art-img" src="' + esc(url) + '" alt="' + esc(rawGem) + '" onerror="this.style.display=String.fromCharCode(110,111,110,101);if(this.nextElementSibling)this.nextElementSibling.style.display=String.fromCharCode(105,110,108,105,110,101,45,98,108,111,99,107);">' +
+        '<span class="sock-dot ' + clr + '" style="display:none;"></span>' +
+      '</span>';
+    }
+    return '<span class="gem-art-wrap ' + clr + '"><span class="sock-dot ' + clr + '"></span></span>';
   }
 
   function updateGemDetail(rawGem) {
     const boxes = [document.getElementById("gemDetailBox"), document.getElementById("lvlGemDetailBox")].filter(Boolean);
     if (!boxes.length) return;
-    let htmlOut = '<span style="color:var(--muted-foreground);">Click or hover any gem socket above to see PoE2 base tags, Spirit cost, and skill description.</span>';
+    let htmlOut = '<span style="color:var(--muted-foreground);">Click or hover any gem socket above to inspect its PoE2 skill art, Spirit/Mana cost, tags, and Patch 1.0 description.</span>';
     if (rawGem) {
       const gm = GEM_META[rawGem] || {};
       const pills = [
         gm.type ? '<span class="badge">' + esc(gm.type) + '</span>' : '',
+        gm.lineage ? '<span class="badge" style="border-color:#b57bff;color:#d3a6ff;">Lineage Drop</span>' : (gm.tier > 0 && gm.type === "Support" ? '<span class="badge">Uncut Support T' + gm.tier + '</span>' : ''),
         gm.spirit ? '<span class="badge accent">' + gm.spirit + ' Spirit</span>' : '',
+        gm.mana ? '<span class="badge">' + Math.round(gm.mana) + ' Mana</span>' : '',
         gm.tags ? '<span class="badge">' + esc(gm.tags) + '</span>' : '',
         gm.preview ? '<span class="badge accent">Launch 1.0 Reveal</span>' : '',
       ].filter(Boolean).join(" ");
+      const artBox = '<div class="gem-detail-art">' +
+        (gm.iconUrl
+          ? '<img class="gem-art-img" src="' + esc(gm.iconUrl) + '" alt="' + esc(rawGem) + '" onerror="this.remove()">'
+          : '<span class="sock-dot c-' + (gm.color || "hyb") + '"></span>') +
+      '</div>';
       htmlOut =
-        '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">' +
-          '<strong>' + esc(rawGem) + (gm.matched && gm.matched !== rawGem ? ' <span style="font-weight:400;color:var(--muted-foreground);">(DB: ' + esc(gm.matched) + ')</span>' : '') + '</strong>' +
-          '<div>' + pills + '</div>' +
-        '</div>' +
-        (gm.desc ? '<div style="margin-top:4px;color:var(--muted-foreground);">' + esc(gm.desc) + '</div>' : '');
+        artBox +
+        '<div style="flex:1 1 auto;">' +
+          '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">' +
+            '<strong style="font-family:var(--font-display);font-size:14px;color:var(--primary-bright);">' + esc(rawGem) + (gm.matched && gm.matched !== rawGem ? ' <span style="font-family:var(--font-sans);font-size:11px;font-weight:400;color:var(--muted-foreground);">(' + esc(gm.matched) + ')</span>' : '') + '</strong>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:4px;">' + pills + '</div>' +
+          '</div>' +
+          (gm.desc ? '<div style="margin-top:5px;color:#c9c2b2;line-height:1.45;">' + esc(gm.desc) + '</div>' : '') +
+        '</div>';
     }
     boxes.forEach(b => { b.innerHTML = htmlOut; });
   }
@@ -1480,6 +2112,7 @@ __EXTRA_CSS__
   function wireTreeEvents() {
     const canvas = document.getElementById("treeCanvas");
     const tipEl = document.getElementById("treeTooltip");
+    const wrapEl = document.getElementById("treeCanvasWrap");
     if (!canvas) return;
 
     const hitTest = (clientX, clientY) => {
@@ -1495,11 +2128,52 @@ __EXTRA_CSS__
       return { node: best, x, y };
     };
 
-    let drag = { active: false, moved: false, sx: 0, sy: 0, cx: 0, cy: 0 };
+    const toggleNodeAllocation = (node, forceRefund) => {
+      if (!node || node.kind === 5 || node.kind === 6) return;
+      const state = getActiveTreeState();
+      if (state.activeSet.has(node.id)) {
+        // Click on allocated +5 Attribute cycles S -> D -> I (unless right-click forceRefund)
+        if (!forceRefund && node.kind === 1) {
+          const ct = ensureCustomTree();
+          const cur = ct.attrMap[String(node.id)] || "D";
+          const next = cur === "S" ? "D" : (cur === "D" ? "I" : "S");
+          ct.attrMap[String(node.id)] = next;
+          showToast("Attribute node -> " + (next === "D" ? "Dexterity" : (next === "I" ? "Intelligence" : "Strength")));
+        } else if (canRefundNode(node.id, state.activeSet, state.freeStartId)) {
+          const ct = ensureCustomTree();
+          ct.activeSet.delete(node.id);
+          delete ct.attrMap[String(node.id)];
+        } else {
+          showToast("Refund outer connected nodes first");
+        }
+      } else if (!forceRefund) {
+        const path = findShortestTreePath(node.id, state.activeSet, state.freeStartId);
+        if (path.length) {
+          const ct = ensureCustomTree();
+          path.forEach(pid => {
+            ct.activeSet.add(pid);
+            const pn = nodeMap.get(pid);
+            if (pn && pn.kind === 1 && !ct.attrMap[String(pid)]) ct.attrMap[String(pid)] = "D";
+          });
+        }
+      }
+      hoverPathIds = [];
+      selectedNodeId = node.id;
+      drawTree();
+      updateNodeInspector(node.id);
+    };
+
+    let drag = { active: false, moved: false, btn: 0, sx: 0, sy: 0, cx: 0, cy: 0 };
     canvas.addEventListener("pointerdown", e => {
-      drag = { active: true, moved: false, sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y };
+      if (e.button === 2) return;
+      drag = { active: true, moved: false, btn: e.button, sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y };
       canvas.classList.add("dragging");
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    canvas.addEventListener("contextmenu", e => {
+      e.preventDefault();
+      const { node } = hitTest(e.clientX, e.clientY);
+      if (node) toggleNodeAllocation(node, true);
     });
     canvas.addEventListener("pointermove", e => {
       if (drag.active) {
@@ -1514,21 +2188,25 @@ __EXTRA_CSS__
       }
       const { node, x, y } = hitTest(e.clientX, e.clientY);
       const nextHover = node ? node.id : null;
+      canvas.classList.toggle("clickable", !!node);
       if (nextHover !== hoveredNodeId) {
         hoveredNodeId = nextHover;
+        const st = getActiveTreeState();
+        hoverPathIds = (node && !st.activeSet.has(node.id))
+          ? findShortestTreePath(node.id, st.activeSet, st.freeStartId)
+          : [];
         drawTree();
       }
       if (node && tipEl) {
-        const state = getActiveTreeState();
-        const { title, stats } = getNodeTextDetails(node, state.attrMap);
-        tipEl.innerHTML =
-          '<div style="font-weight:700;color:var(--primary);margin-bottom:3px;">' + esc(title) + '</div>' +
-          (stats.length ? stats.map(s => '<div>' + esc(s) + '</div>').join("") : '<div style="color:var(--muted-foreground);">Small travel passive</div>');
-        const W = canvas.clientWidth || 680;
-        const H = canvas.clientHeight || 430;
-        tipEl.style.left = clamp(x + 12, 6, W - 265) + "px";
-        tipEl.style.top = clamp(y + 12, 6, H - 105) + "px";
+        const st = getActiveTreeState();
+        tipEl.innerHTML = formatPoE2TooltipHtml(node, st, hoverPathIds);
+        const W = canvas.clientWidth || 760;
+        const H = canvas.clientHeight || 540;
         tipEl.style.display = "block";
+        const tw = tipEl.offsetWidth || 260;
+        const th = tipEl.offsetHeight || 110;
+        tipEl.style.left = clamp(x + 16, 8, Math.max(8, W - tw - 8)) + "px";
+        tipEl.style.top = clamp(y + 14, 8, Math.max(8, H - th - 8)) + "px";
       } else if (tipEl) {
         tipEl.style.display = "none";
       }
@@ -1536,9 +2214,13 @@ __EXTRA_CSS__
     const endDrag = e => {
       if (drag.active && !drag.moved) {
         const { node } = hitTest(e.clientX, e.clientY);
-        selectedNodeId = node ? node.id : null;
-        drawTree();
-        updateNodeInspector(selectedNodeId);
+        if (node) {
+          toggleNodeAllocation(node, false);
+        } else {
+          selectedNodeId = null;
+          drawTree();
+          updateNodeInspector(null);
+        }
         document.querySelectorAll(".notable-pill").forEach(p => {
           p.classList.toggle("selected", Number(p.getAttribute("data-nid")) === selectedNodeId);
         });
@@ -1550,34 +2232,73 @@ __EXTRA_CSS__
     canvas.addEventListener("pointerleave", () => {
       drag.active = false;
       hoveredNodeId = null;
+      hoverPathIds = [];
       canvas.classList.remove("dragging");
+      canvas.classList.remove("clickable");
       if (tipEl) tipEl.style.display = "none";
       drawTree();
     });
     canvas.addEventListener("wheel", e => {
-      if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const W = canvas.clientWidth || 760;
+      const H = canvas.clientHeight || 540;
+      const wxBefore = (mx - W / 2) / cam.zoom + cam.x;
+      const wyBefore = (my - H / 2) / cam.zoom + cam.y;
       const factor = e.deltaY < 0 ? 1.18 : 0.85;
-      cam.zoom = clamp(cam.zoom * factor, 0.04, 1.2);
+      cam.zoom = clamp(cam.zoom * factor, 0.05, 1.35);
+      cam.x = wxBefore - (mx - W / 2) / cam.zoom;
+      cam.y = wyBefore - (my - H / 2) / cam.zoom;
       drawTree();
     }, { passive: false });
     canvas.addEventListener("dblclick", e => {
       const { node } = hitTest(e.clientX, e.clientY);
       if (node) { cam.x = node.x; cam.y = node.y; }
-      cam.zoom = clamp(cam.zoom * 1.35, 0.04, 1.2);
+      cam.zoom = clamp(cam.zoom * 1.35, 0.05, 1.35);
       drawTree();
     });
 
-    const zoomAt = mult => { cam.zoom = clamp(cam.zoom * mult, 0.04, 1.2); drawTree(); };
+    const zoomAt = mult => { cam.zoom = clamp(cam.zoom * mult, 0.05, 1.35); drawTree(); };
     document.getElementById("btnTreeZoomIn")?.addEventListener("click", () => zoomAt(1.25));
     document.getElementById("btnTreeZoomOut")?.addEventListener("click", () => zoomAt(0.8));
     document.getElementById("btnTreeFit")?.addEventListener("click", () => { fitTreeCamera(); drawTree(); });
+    document.getElementById("btnTreeResetCustom")?.addEventListener("click", () => {
+      delete customTrees[treeCustomKey()];
+      hoverPathIds = [];
+      drawTree();
+      updateNodeInspector(selectedNodeId);
+      showToast("Reset tree to guide route");
+    });
+    const setFullscreen = on => {
+      treeFullscreen = !!on;
+      if (wrapEl) wrapEl.classList.toggle("is-fullscreen", treeFullscreen);
+      const fsBtn = document.getElementById("btnTreeFullscreen");
+      if (fsBtn) fsBtn.textContent = treeFullscreen ? "Exit Fullscreen (Esc)" : "Fullscreen";
+      setTimeout(() => { drawTree(); }, 20);
+    };
+    document.getElementById("btnTreeFullscreen")?.addEventListener("click", () => setFullscreen(!treeFullscreen));
+    if (!window._poe2TreeEscBound) {
+      window._poe2TreeEscBound = true;
+      window.addEventListener("keydown", ev => {
+        if (ev.key === "Escape" && treeFullscreen) {
+          const w = document.getElementById("treeCanvasWrap");
+          if (w) w.classList.remove("is-fullscreen");
+          treeFullscreen = false;
+          const b = document.getElementById("btnTreeFullscreen");
+          if (b) b.textContent = "Fullscreen";
+          drawTree();
+        }
+      });
+    }
 
     document.querySelectorAll("[data-tree-mode]").forEach(btn => {
       btn.addEventListener("click", () => {
         treeViewMode = btn.getAttribute("data-tree-mode");
         treeStep = null;
         selectedNodeId = null;
+        hoverPathIds = [];
         renderStage(true);
       });
     });
@@ -1585,6 +2306,7 @@ __EXTRA_CSS__
     const slider = document.getElementById("treeStepSlider");
     const stepLbl = document.getElementById("treeStepLbl");
     const setStep = val => {
+      delete customTrees[treeCustomKey()];
       const state = getActiveTreeState();
       treeStep = clamp(Number(val), 0, state.maxStep);
       if (slider) slider.value = String(treeStep);
@@ -1625,7 +2347,7 @@ __EXTRA_CSS__
         if (n) {
           cam.x = n.x;
           cam.y = n.y;
-          cam.zoom = Math.max(cam.zoom, asc ? 0.30 : 0.25);
+          cam.zoom = Math.max(cam.zoom, asc ? 0.32 : 0.28);
         }
         drawTree();
         updateNodeInspector(nid);
@@ -1677,9 +2399,10 @@ __EXTRA_CSS__
     const showCheck = activeSection === "all" || activeSection === "checklist";
 
     // Build Granular Step-by-Step Leveling Walkthrough (earliest campaign stages)
+    const stageSkills = st.skills || [];
+    let defaultDetailGem = selectedGemKey || (stageSkills.length && stageSkills[0].gems && stageSkills[0].gems.length ? stageSkills[0].gems[0] : null);
     const rawSteps = st.leveling_steps || [];
     let levelingSectionHtml = "";
-    let defaultDetailGem = selectedGemKey;
     if (showSteps && rawSteps.length) {
       let stepsDone = 0;
       let firstOpenIdx = -1;
@@ -1698,8 +2421,8 @@ __EXTRA_CSS__
           const gm = GEM_META[gKey] || { color: "hyb" };
           const clr = "c-" + (gm.color || "hyb");
           const isSel = selectedGemKey && gKey && selectedGemKey === gKey;
-          return '<button type="button" class="gem-socket ' + clr + (isSel ? " selected" : "") + '" data-gem="' + esc(gKey) + '">' +
-            '<span class="sock-dot ' + clr + '"></span>' +
+          return '<button type="button" class="gem-socket sm-pick ' + clr + (isSel ? " selected" : "") + '" data-gem="' + esc(gKey) + '">' +
+            renderGemArtHtml(gKey, gm) +
             '<span>' + esc(pick) + '</span>' +
           '</button>';
         }).join("");
@@ -1755,15 +2478,17 @@ __EXTRA_CSS__
     }).join("");
 
     const treeSectionHtml = showTree ? (
-      '<div class="subpanel">' +
-        '<h4>Interactive Passive Skill Tree (Patch 1.0 Geometry)</h4>' +
+      '<div class="subpanel tree-panel">' +
+        '<h4>Interactive Passive Skill Tree (In-Game Patch 1.0)</h4>' +
         '<div class="tree-toolbar">' +
           '<div class="tree-group">' + treeModeButtons + '</div>' +
           '<div class="tree-group">' +
-            '<input id="treeSearchInput" class="tree-search" type="search" placeholder="Search passive..." value="' + esc(treeSearch) + '">' +
+            '<input id="treeSearchInput" class="tree-search" type="search" placeholder="Search passive / anoint..." value="' + esc(treeSearch) + '">' +
+            '<button type="button" class="btn sm" id="btnTreeResetCustom" style="display:none;border-color:var(--accent);color:#8ad8fa;">Reset to Guide</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomIn">+</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomOut">&minus;</button>' +
             '<button type="button" class="btn sm" id="btnTreeFit">Fit</button>' +
+            '<button type="button" class="btn sm" id="btnTreeFullscreen">Fullscreen</button>' +
           '</div>' +
         '</div>' +
         '<div class="tree-slider-bar">' +
@@ -1773,14 +2498,15 @@ __EXTRA_CSS__
           '<button type="button" class="btn sm" id="btnStepAll">Full</button>' +
           '<span id="treeStepLbl" class="tree-step-lbl">Step ' + statePreview.curStep + ' / ' + statePreview.maxStep + '</span>' +
         '</div>' +
-        '<div class="tree-canvas-wrap">' +
+        '<div id="treeCanvasWrap" class="tree-canvas-wrap' + (treeFullscreen ? ' is-fullscreen' : '') + '">' +
+          '<div id="treeHud" class="tree-hud"></div>' +
           '<canvas id="treeCanvas" class="tree-canvas"></canvas>' +
           '<div id="treeTooltip" class="tree-tooltip"></div>' +
           '<div class="tree-legend">' +
-            '<span><span class="leg-dot" style="background:#f59e0b;"></span>Allocated</span>' +
-            '<span><span class="leg-dot" style="background:#38bdf8;"></span>New in Stage</span>' +
-            '<span><span class="leg-dot" style="background:#4ade80;"></span>Dex / <span style="color:#38bdf8;">Int</span> / <span style="color:#f87171;">Str</span> Choice</span>' +
-            '<span><span class="leg-dot" style="background:#475569;"></span>Nearby Unallocated (Drag to pan, Ctrl+Wheel to zoom)</span>' +
+            '<span><span class="leg-dot" style="background:#e5b85c;"></span>Allocated</span>' +
+            '<span><span class="leg-dot" style="background:#56c2f0;"></span>New / Hover Path</span>' +
+            '<span><span class="leg-dot" style="background:#4ade80;"></span>Dex / <span style="color:#56c2f0;">Int</span> / <span style="color:#f87171;">Str</span> Choice</span>' +
+            '<span>Click node to allocate &bull; Right-click to refund &bull; Scroll to zoom &bull; Drag to pan</span>' +
           '</div>' +
         '</div>' +
         '<div id="treeInspector" class="tree-inspector"></div>' +
@@ -1788,8 +2514,7 @@ __EXTRA_CSS__
       '</div>'
     ) : "";
 
-    // Build Maxroll Linked Skill Rows
-    const stageSkills = st.skills || [];
+    // Build In-Game Linked Skill Rows
     const totalSkillSpirit = stageSkills.reduce((acc, s) => acc + Number(s.spirit_cost || 0), 0);
     const roles = ["all"].concat(Array.from(new Set(stageSkills.map(s => s.role || "Main"))));
     const roleFilterHtml = roles.map(r =>
@@ -1805,10 +2530,14 @@ __EXTRA_CSS__
         const clr = "c-" + (gm.color || "hyb");
         const isFirst = gi === 0;
         const isSel = selectedGemKey === g;
+        const tierBadge = !isFirst
+          ? (gm.lineage ? '<span class="gem-tier-tag lineage">Lineage</span>' : (gm.tier > 0 ? '<span class="gem-tier-tag">T' + gm.tier + '</span>' : ''))
+          : '';
         return (gi > 0 ? '<span class="link-bar" title="Linked Support"></span>' : '') +
           '<button type="button" class="gem-socket ' + clr + (isFirst ? " active-gem" : "") + (isSel ? " selected" : "") + '" data-gem="' + esc(g) + '">' +
-            '<span class="sock-dot ' + clr + '"></span>' +
+            renderGemArtHtml(g, gm) +
             '<span>' + esc(g) + '</span>' +
+            tierBadge +
           '</button>';
       }).join("");
       const spCost = Number(sk.spirit_cost || 0);
@@ -1890,9 +2619,9 @@ __EXTRA_CSS__
         '<div class="stat-box"><div class="stat-k">Spirit (Free / Tot)</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
         '<div class="stat-box"><div class="stat-k">Res (F / C / L / Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
       '</div>' +
-      levelingSectionHtml +
       treeSectionHtml +
       skillsSectionHtml +
+      levelingSectionHtml +
       gearSectionHtml +
       checklistSectionHtml;
 
@@ -1972,6 +2701,16 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     scores = scorecard.get("scores", {})
     radar_svg = _render_radar_svg(scores)
 
+    cls_slug = re.sub(r"[^a-z]+", "", (spec.base_class or "").lower())
+    tree_assets = {
+        "frameUrl": "./assets/tree/frame.webp",
+        "skillsUrl": "./assets/tree/skills.webp",
+        "classBgUrl": f"./assets/tree/background-{cls_slug}.webp" if cls_slug else "",
+        "frameDataUri": "" if embed_mode else _inline_tree_asset_data_uri("frame.webp"),
+        "skillsDataUri": "" if embed_mode else _inline_tree_asset_data_uri("skills.webp"),
+        "classBgDataUri": "" if (embed_mode or not cls_slug) else _inline_tree_asset_data_uri(f"background-{cls_slug}.webp"),
+    }
+
     payload = {
         "slug": spec.slug,
         "title": spec.title,
@@ -1980,7 +2719,8 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "stages": [_compact_stage_for_ui(st) for st in spec.stages],
         "verificationTests": [vt.model_dump() for vt in spec.verification_tests],
         "tree": build_guide_tree_payload(spec),
-        "gemMeta": _build_gem_meta_map(spec),
+        "treeAssets": tree_assets,
+        "gemMeta": _build_gem_meta_map(spec, inline_icons=(not embed_mode)),
     }
 
     bars_html = []
@@ -2228,6 +2968,7 @@ def publish_guide(
     embed_path = (out_dir / f"{safe_slug}.embed.html").resolve()
     md_path = (out_dir / f"{safe_slug}.md").resolve()
 
+    _stage_tree_assets(out_dir, spec.base_class)
     json_path.write_text(
         json.dumps({"share_code": share_code, "spec": spec.model_dump()}, indent=2),
         encoding="utf-8",

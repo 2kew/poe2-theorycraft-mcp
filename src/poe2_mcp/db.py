@@ -127,7 +127,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             gem_tier INTEGER NOT NULL DEFAULT 0,
             availability TEXT NOT NULL DEFAULT 'unknown',
             crafting_level INTEGER NOT NULL DEFAULT 0,
-            is_lineage INTEGER NOT NULL DEFAULT 0
+            is_lineage INTEGER NOT NULL DEFAULT 0,
+            icon_path TEXT NOT NULL DEFAULT ''
         );
 
         CREATE VIRTUAL TABLE gems_fts USING fts5(
@@ -444,8 +445,11 @@ def populate_from_dump(
             availability = "unknown"
             crafting_level = 0
             is_lineage = 0
+        icon_path = str(g.get("icon_path") or "").strip()
+        if not icon_path and dm_rec is not None:
+            icon_path = str(dm_rec.get("icon_path") or "").strip()
         cur.execute(
-            "INSERT INTO gems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO gems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 g["id"],
                 gname,
@@ -479,6 +483,7 @@ def populate_from_dump(
                 availability,
                 crafting_level,
                 is_lineage,
+                icon_path,
             ),
         )
         cur.execute(
@@ -845,6 +850,7 @@ def search_gems(
             "availability": r["availability"] if "availability" in r.keys() else "unknown",
             "crafting_level": r["crafting_level"] if "crafting_level" in r.keys() else 0,
             "is_lineage": bool(r["is_lineage"]) if "is_lineage" in r.keys() else False,
+            "icon_path": r["icon_path"] if "icon_path" in r.keys() else "",
             "tag_string": r["tag_string"],
             "tags": json.loads(r["tags_json"]),
             "weapon_types": [w for w in r["weapon_types"].split(", ") if w],

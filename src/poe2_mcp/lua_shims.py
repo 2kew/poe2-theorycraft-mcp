@@ -2007,6 +2007,8 @@ function tc_dump_game_data(out_json_path)
 			base_type = gem.baseTypeName or "",
 			game_id = gem.gameId or "",
 			variant_id = gem.variantId or "",
+			granted_effect_id = gem.grantedEffectId or "",
+			icon_path = (ge and ge.icon) or "",
 			gem_type = gem.gemType or (ge and ge.support and "Support" or "Active"),
 			tag_string = gem.tagString or "",
 			tags = tags,

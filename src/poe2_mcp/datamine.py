@@ -903,10 +903,17 @@ def _build_snapshot(
             else:
                 availability = "non_craftable"
 
+            icon_path = str(
+                (sup_row.get("Icon") if sup_row else None)
+                or (active_row.get("Icon") if active_row else None)
+                or ""
+            ).strip()
+
             gems_out.append(
                 {
                     "name": display_name,
                     "granted_effect_id": str(ge_row.get("Id") or "") if ge_row else "",
+                    "icon_path": icon_path,
                     "is_support": is_support,
                     "gem_type": "Support" if is_support else ("Spell" if "Spell" in active_types else "Attack"),
                     "min_level_req": row.get("MinLevelReq") or 1,

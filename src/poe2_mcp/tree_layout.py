@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import html
+import json
 import math
 import re
+import sqlite3
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp.config import POB2_DIR
+from poe2_mcp.config import DB_PATH, POB2_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_codec import decode_pob_code
 
@@ -84,6 +86,24 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
             if mx and my:
                 groups[gid] = (float(mx.group(1)), float(my.group(1)))
 
+    # Parse spriteCoords for real PoE2 passive icons (skills.webp) and ornate frames (frame.webp)
+    frame_sprites: dict[str, list[int]] = {}
+    skill_sprites: dict[str, list[int]] = {}
+    m_fr = re.search(r'\["frame\.webp"\]=\{(.*?)\n\t\t\},?', txt, re.S)
+    if m_fr:
+        for fm in re.finditer(
+            r'([A-Za-z0-9_]+)=\{\s*h=(\d+),\s*w=(\d+),\s*x=(\d+),\s*y=(\d+)\s*\}',
+            m_fr.group(1),
+        ):
+            frame_sprites[fm.group(1)] = [int(fm.group(4)), int(fm.group(5)), int(fm.group(3)), int(fm.group(2))]
+    m_sk = re.search(r'\["skills\.webp"\]=\{(.*?)\n\t\t\},?', txt, re.S)
+    if m_sk:
+        for sm in re.finditer(
+            r'\["([^"]+)"\]=\{\s*h=(\d+),\s*w=(\d+),\s*x=(\d+),\s*y=(\d+)\s*\}',
+            m_sk.group(1),
+        ):
+            skill_sprites[sm.group(1)] = [int(sm.group(4)), int(sm.group(5)), int(sm.group(3)), int(sm.group(2))]
+
     nodes: dict[int, dict[str, Any]] = {}
     class_starts: dict[str, int] = {}
     asc_starts: dict[str, int] = {}
@@ -117,6 +137,14 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
             name = _unescape_lua_str(m_nm.group(1)) if m_nm else ""
             m_asc = re.search(r'\n\t\t\tascendancyName="([^"]+)"', ch)
             asc = m_asc.group(1) if m_asc else ""
+            m_ic = re.search(r'\n\t\t\ticon="([^"]+)"', ch)
+            icon_key = m_ic.group(1) if m_ic else ""
+            icon_rect = skill_sprites.get(icon_key)
+            is_asc_frame = "AscendancyFrame" in ch
+            unlock_reqs: list[int] = []
+            m_uc = re.search(r"\n\t\t\tunlockConstraint=\{(.*?)\n\t\t\t\}", ch, re.S)
+            if m_uc:
+                unlock_reqs = [int(u) for u in re.findall(r"\[\d+\]=(\d+)", m_uc.group(1))]
 
             classes_start: list[str] = []
             m_cs = re.search(r"\n\t\t\tclassesStart=\{(.*?)\n\t\t\t\}", ch, re.S)
@@ -197,19 +225,41 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
                 "y": y,
                 "name": name,
                 "asc": asc,
+                "is_asc_frame": is_asc_frame,
                 "kind": kind,
                 "kind_code": KIND_CODE_MAP[kind],
                 "class_start": classes_start,
                 "conns": conns,
                 "stats": stats,
                 "options": options,
+                "icon_key": icon_key,
+                "icon_rect": icon_rect,
+                "unlock_reqs": unlock_reqs,
             }
+
+    # Propagate ascendancy ownership onto untagged ascendancy-frame nodes (e.g. Lethal Venom -> Assassin)
+    if nodes:
+        undir: dict[int, set[int]] = {nid: set() for nid in nodes}
+        for nid, nd in nodes.items():
+            for tid, _ in nd["conns"]:
+                if tid in undir:
+                    undir[nid].add(tid)
+                    undir[tid].add(nid)
+        q_asc: deque[int] = deque(nid for nid, nd in nodes.items() if nd["asc"])
+        while q_asc:
+            u = q_asc.popleft()
+            asc_val = nodes[u]["asc"]
+            for v in undir.get(u, ()):
+                if not nodes[v]["asc"] and nodes[v].get("is_asc_frame") and nodes[v]["kind"] != "start":
+                    nodes[v]["asc"] = asc_val
+                    q_asc.append(v)
 
     return {
         "orbit_radii": orbit_radii,
         "nodes": nodes,
         "class_starts": class_starts,
         "asc_starts": asc_starts,
+        "frame_sprites": frame_sprites,
     }
 
 
@@ -473,6 +523,50 @@ def build_guide_tree_payload(
                 near_alloc.add(v)
                 q.append((v, d + 1))
 
+    # Load live 1.0 anoint recipes from data/poe2.db if available
+    anoint_by_id: dict[int, list[str]] = {}
+    if DB_PATH.exists():
+        try:
+            with sqlite3.connect(str(DB_PATH)) as _conn:
+                pcols = {r[1] for r in _conn.execute("PRAGMA table_info(passives)").fetchall()}
+                if "anoint_recipe_json" in pcols:
+                    for pid, aj in _conn.execute(
+                        "SELECT id, anoint_recipe_json FROM passives WHERE anoint_recipe_json != '[]'"
+                    ).fetchall():
+                        oils = json.loads(aj or "[]")
+                        if oils:
+                            anoint_by_id[int(pid)] = oils
+        except Exception:
+            pass
+
+    sprite_icons_list: list[list[int]] = []
+    sprite_icon_index: dict[tuple[int, int, int, int], int] = {}
+
+    def _icon_idx_for(n_obj: dict[str, Any]) -> int:
+        rect = n_obj.get("icon_rect")
+        if not rect or len(rect) != 4:
+            return -1
+        key = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        idx = sprite_icon_index.get(key)
+        if idx is None:
+            idx = len(sprite_icons_list)
+            sprite_icon_index[key] = idx
+            sprite_icons_list.append(list(key))
+        return idx
+
+    def _extra_meta_for(nid_val: int, n_obj: dict[str, Any]) -> dict[str, Any] | None:
+        meta_obj: dict[str, Any] = {}
+        oils = anoint_by_id.get(nid_val)
+        if oils:
+            meta_obj["anoint"] = oils
+        reqs = n_obj.get("unlock_reqs") or []
+        if reqs:
+            meta_obj["req"] = [
+                {"id": int(u), "name": nodes[int(u)]["name"] if int(u) in nodes else str(u)}
+                for u in reqs
+            ]
+        return meta_obj or None
+
     region_ids: set[int] = set()
     main_nodes_out: list[list[Any]] = []
     for nid, n in nodes.items():
@@ -481,14 +575,22 @@ def build_guide_tree_payload(
         if not (min_x <= n["x"] <= max_x and min_y <= n["y"] <= max_y):
             continue
         region_ids.add(nid)
+        ic_idx = _icon_idx_for(n)
+        extra = _extra_meta_for(nid, n)
         if nid in near_alloc or n["kind"] == "keystone":
             dname, dstats = _resolve_node_display(n, spec.base_class)
-            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], dname, dstats])
+            row_n: list[Any] = [nid, n["x"], n["y"], n["kind_code"], dname, dstats, ic_idx]
+            if extra:
+                row_n.append(extra)
+            main_nodes_out.append(row_n)
         elif n["kind"] in ("notable", "jewel", "start"):
             dname, _dstats = _resolve_node_display(n, spec.base_class)
-            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], dname])
+            row_n = [nid, n["x"], n["y"], n["kind_code"], dname, [], ic_idx]
+            if extra:
+                row_n.append(extra)
+            main_nodes_out.append(row_n)
         else:
-            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"]])
+            main_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], "", [], ic_idx])
 
     # Deduplicate undirected edge pairs WITHOUT reversing (u, v, orbit) orientation
     seen_pairs: set[tuple[int, int]] = set()
@@ -514,7 +616,12 @@ def build_guide_tree_payload(
         for nid in sorted(asc_ids):
             n = nodes[nid]
             dname, dstats = _resolve_node_display(n, spec.base_class)
-            asc_nodes_out.append([nid, n["x"], n["y"], n["kind_code"], dname, dstats])
+            ic_idx = _icon_idx_for(n)
+            extra = _extra_meta_for(nid, n)
+            row_a: list[Any] = [nid, n["x"], n["y"], n["kind_code"], dname, dstats, ic_idx]
+            if extra:
+                row_a.append(extra)
+            asc_nodes_out.append(row_a)
         asc_seen: set[tuple[int, int]] = set()
         asc_edges_out: list[list[int]] = []
         for nid in sorted(asc_ids):
@@ -615,10 +722,36 @@ def build_guide_tree_payload(
         prev_asc_order = asc_order if asc_alloc else prev_asc_order
         prev_asc_set = set(asc_alloc) if asc_alloc else prev_asc_set
 
+    wanted_frames = (
+        "PSSkillFrame",
+        "PSSkillFrameActive",
+        "PSSkillFrameHighlighted",
+        "NotableFrameUnallocated",
+        "NotableFrameAllocated",
+        "NotableFrameCanAllocate",
+        "KeystoneFrameUnallocated",
+        "KeystoneFrameAllocated",
+        "KeystoneFrameCanAllocate",
+        "JewelFrameUnallocated",
+        "JewelFrameAllocated",
+        "JewelFrameCanAllocate",
+        "AscendancyFrameNormalUnallocated",
+        "AscendancyFrameNormalAllocated",
+        "AscendancyFrameNormalCanAllocate",
+        "AscendancyFrameNotableUnallocated",
+        "AscendancyFrameNotableAllocated",
+        "AscendancyFrameNotableCanAllocate",
+        "AscendancyMiddle",
+    )
+    all_frames = layout.get("frame_sprites") or {}
+    sprite_frames_out = {k: all_frames[k] for k in wanted_frames if k in all_frames}
+
     return {
         "orbitRadii": orbit_radii,
         "baseClass": spec.base_class,
         "classStartId": class_start_id,
+        "spriteFrames": sprite_frames_out,
+        "spriteIcons": sprite_icons_list,
         "main": {
             "nodes": main_nodes_out,
             "edges": main_edges_out,
