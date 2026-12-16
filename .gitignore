@@ -2,7 +2,7 @@
 vendor/
 data/*
 !data/mechanics_ledger.json
-guides/
+/guides/
 Builds/
 Settings.xml
 poe_api_response.json
@@ -10,6 +10,7 @@ tc-build.xml
 tc-result.json
 *.pob.txt
 *.guide.json
+!docs/guides/*.guide.json
 *.xml
 *.db*
 *.log
