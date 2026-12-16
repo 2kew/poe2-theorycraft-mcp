@@ -1171,6 +1171,8 @@ def _build_index_html(docs_dir: Path) -> Path:
         shareCode,
         shareUrl,
         agentSnippet,
+        howToPlay: spec.how_to_play || {{}},
+        tradeLeague: "Conquerors of Wraeclast",
         stages: spec.stages || [],
         verificationTests: spec.verification_tests || [],
         tree: treePayload,

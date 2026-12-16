@@ -533,7 +533,7 @@ html, body {
 .skill-row {
   background: linear-gradient(180deg, #151926 0%, #0e111a 100%);
   border: 1px solid #2e2b24;
-  border-left: 3.5px solid var(--primary);
+  border-left: 4px solid var(--primary);
   border-radius: 9px;
   padding: 11px 13px;
   margin-bottom: 10px;
@@ -541,6 +541,114 @@ html, body {
 .skill-row.role-Clear { border-left-color: #38bdf8; }
 .skill-row.role-Boss { border-left-color: #f97316; }
 .skill-row.role-Utility { border-left-color: #b57bff; }
+.skill-row.ws-1 {
+  background: linear-gradient(135deg, rgba(168, 36, 36, 0.24) 0%, rgba(23, 14, 19, 0.96) 58%, rgba(14, 12, 18, 0.98) 100%);
+  border-color: rgba(239, 68, 68, 0.42);
+  border-left: 4px solid #ef4444;
+  box-shadow: inset 0 1px 0 rgba(239, 68, 68, 0.16);
+}
+.skill-row.ws-2 {
+  background: linear-gradient(135deg, rgba(24, 134, 68, 0.24) 0%, rgba(13, 23, 18, 0.96) 58%, rgba(11, 16, 15, 0.98) 100%);
+  border-color: rgba(34, 197, 94, 0.42);
+  border-left: 4px solid #22c55e;
+  box-shadow: inset 0 1px 0 rgba(34, 197, 94, 0.16);
+}
+.ws-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 4px;
+  margin-left: 5px;
+}
+.ws-pill.ws-1 {
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.65);
+  color: #fca5a5;
+}
+.ws-pill.ws-2 {
+  background: rgba(34, 197, 94, 0.2);
+  border: 1px solid rgba(34, 197, 94, 0.65);
+  color: #86efac;
+}
+.ws-pill.ws-both {
+  background: rgba(212, 168, 79, 0.14);
+  border: 1px solid rgba(212, 168, 79, 0.42);
+  color: #e6d19a;
+}
+/* How to Play: Mapping & Bossing Rotations */
+.htp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+.htp-col {
+  background: linear-gradient(180deg, #141825 0%, #0d1018 100%);
+  border: 1px solid #2e2a22;
+  border-radius: 9px;
+  padding: 12px 13px;
+}
+.htp-col.htp-map { border-top: 2.5px solid #ef4444; }
+.htp-col.htp-boss { border-top: 2.5px solid #22c55e; }
+.htp-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.htp-col-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--primary-bright, #f2cf7e);
+}
+.htp-steps { display: flex; flex-direction: column; gap: 7px; }
+.htp-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  background: rgba(9, 11, 18, 0.72);
+  border: 1px solid #26231d;
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+.htp-num {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 999px;
+  background: rgba(212, 168, 79, 0.18);
+  border: 1px solid rgba(212, 168, 79, 0.65);
+  color: var(--primary-bright, #f2cf7e);
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+}
+.htp-step-body { flex: 1 1 auto; min-width: 0; }
+.htp-step-top { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 3px; }
+.htp-step-txt { font-size: 12px; color: #d6d0c2; line-height: 1.4; }
+.htp-tips {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: rgba(212, 168, 79, 0.08);
+  border: 1px solid rgba(212, 168, 79, 0.25);
+  font-size: 11.5px;
+  color: #ded6c4;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
 .skill-row-head {
   display: flex;
   flex-wrap: wrap;
@@ -1031,15 +1139,63 @@ ul.clean li { margin-bottom: 5px; }
 .pd-slot.r-magic .pd-pri-badge, .ep-thumb.r-magic .pd-pri-badge { background: #749bf0; color: #09101f; }
 .pd-rune-pip {
   position: absolute;
-  left: 4px;
-  bottom: 4px;
-  width: 8px;
-  height: 8px;
+  right: 4px;
+  top: 4px;
+  width: 7px;
+  height: 7px;
   border-radius: 2px;
   transform: rotate(45deg);
   background: #56c2f0;
   border: 1px solid #d4f4ff;
   box-shadow: 0 0 6px rgba(86, 194, 240, 0.8);
+}
+.pd-trade-pip {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 19px;
+  height: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  line-height: 1;
+  color: #100e09;
+  background: rgba(226, 194, 101, 0.92);
+  border-top-right-radius: 4px;
+  opacity: 0.85;
+  transition: opacity 0.14s, transform 0.1s;
+}
+.pd-slot.r-unique .pd-trade-pip { background: rgba(217, 130, 54, 0.92); color: #120b05; }
+.pd-slot.r-magic .pd-trade-pip { background: rgba(116, 155, 240, 0.92); color: #09101f; }
+.pd-slot:hover .pd-trade-pip { opacity: 1; transform: scale(1.06); }
+.ep-trade-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(16, 20, 32, 0.92);
+  border: 1px solid rgba(212, 168, 79, 0.45);
+  color: var(--primary-bright, #f2cf7e);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex: 0 0 auto;
+  text-decoration: none;
+  transition: background 0.14s, border-color 0.14s;
+}
+.ep-trade-btn:hover {
+  background: rgba(212, 168, 79, 0.2);
+  border-color: var(--primary-bright, #f2cf7e);
+}
+.poe-tip-trade-hint {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10.5px;
+  color: #c9b98c;
+  text-align: center;
 }
 .pd-mh { grid-column: 1 / 2; grid-row: 1 / 4; }
 .pd-helm { grid-column: 3 / 4; grid-row: 1 / 2; }
@@ -2291,6 +2447,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const secs = [["all", "Quick Guide"]];
     secs.push(
       ["tree", "Passive Tree"],
+      ["play", "How to Play"],
       ["skills", "Skills & Order"],
       ["gear", "Equip & Upgrades"]
     );
@@ -3534,7 +3691,173 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       );
     }
 
+    blocks.push('<div class="poe-tip-trade-hint">&#9878; Click item to search similar on PoE2 Trade</div>');
     return headHtml + '<div class="poe-tip-body">' + blocks.join("") + '</div>';
+  }
+
+  function buildPoE2TradeUrl(item) {
+    if (!item) return "";
+    if (item.gp && item.gp.trade_url) return item.gp.trade_url;
+    const league = DATA.tradeLeague || "Conquerors of Wraeclast";
+    const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(league);
+    const q = { status: { option: "online" }, filters: {} };
+
+    const uniqueName = (item.rarity === "unique")
+      ? ((item.eq && item.eq.r === "unique" && item.eq.n) || (item.gp && item.gp.unique_option) || item.displayName || "")
+      : "";
+    if (uniqueName) {
+      q.name = uniqueName;
+      return baseUrl + "?q=" + encodeURIComponent(JSON.stringify({ query: q, sort: { price: "asc" } }));
+    }
+
+    const slotTxt = String((item.gp && item.gp.slot) || item.slotLabel || item.key || "").toLowerCase();
+    const baseTxt = String(item.baseName || (item.gp && item.gp.target_base) || "").trim();
+    const bLow = baseTxt.toLowerCase();
+    let cat = "";
+    if (slotTxt.includes("jewel")) cat = "jewel";
+    else if (slotTxt.includes("flask")) cat = "flask";
+    else if (slotTxt.includes("charm")) cat = "charm";
+    else if (slotTxt.includes("helm")) cat = "armour.helmet";
+    else if (slotTxt.includes("body") || slotTxt.includes("chest") || slotTxt.includes("armour")) cat = "armour.chest";
+    else if (slotTxt.includes("glove")) cat = "armour.gloves";
+    else if (slotTxt.includes("boot")) cat = "armour.boots";
+    else if (slotTxt.includes("amulet")) cat = "accessory.amulet";
+    else if (slotTxt.includes("ring")) cat = "accessory.ring";
+    else if (slotTxt.includes("belt")) cat = "accessory.belt";
+    else if (bLow.includes("dagger") || bLow.includes("blade") || bLow.includes("knife") || bLow.includes("cinquedea") || bLow.includes("kris") || bLow.includes("dirk")) cat = "weapon.dagger";
+    else if (bLow.includes("bow")) cat = "weapon.bow";
+    else if (bLow.includes("quiver")) cat = "armour.quiver";
+    else if (bLow.includes("wand")) cat = "weapon.wand";
+    else if (bLow.includes("staff")) cat = "weapon.staff";
+    else if (bLow.includes("shield") || bLow.includes("buckler")) cat = "armour.shield";
+    else if (slotTxt.includes("mainhand") || slotTxt.includes("offhand") || slotTxt.includes("weapon")) cat = "weapon.dagger";
+
+    if (cat) {
+      q.filters.type_filters = { filters: { category: { option: cat } } };
+    }
+    if ((cat === "jewel" || cat === "charm" || cat === "flask") && baseTxt && !baseTxt.includes("/") && !baseTxt.includes("+")) {
+      q.type = baseTxt;
+    }
+
+    // Map priority stats + equipped mod hints to verified PoE2 Trade2 stat filter IDs
+    const statBlob = (
+      ((item.gp && item.gp.priority_stats) || []).join(" | ") + " | " +
+      ((item.eq && item.eq.mods) || []).slice(0, 4).join(" | ")
+    ).toLowerCase();
+    const statRules = [
+      [/melee\s*skill|\+\d*\s*melee/i, "explicit.stat_9187492", null],
+      [/projectile\s*skill/i, "explicit.stat_1202301673", null],
+      [/movement\s*speed|\bms\b/i, "pseudo.pseudo_increased_movement_speed", { min: 25 }],
+      [/chaos\s*res/i, "explicit.stat_2923486259", { min: 15 }],
+      [/ele\s*res|elemental\s*res|fire\s*res|cold\s*res|lightning\s*res|resists/i, "pseudo.pseudo_total_elemental_resistance", { min: 45 }],
+      [/maximum\s*life|\blife\b/i, "pseudo.pseudo_total_life", { min: 70 }],
+      [/flat\s*phys|added\s*.*phys|physical\s*damage\s*to\s*attack/i, "explicit.stat_3032590688", null],
+      [/impale/i, "explicit.stat_859094198", null],
+      [/projectile\s*damage/i, "explicit.stat_1839076647", null],
+      [/crit.*damage|crit.*bonus|crit.*multi/i, "explicit.stat_3556824919", null],
+      [/crit.*chance|local\s*crit/i, "explicit.stat_587431675", null],
+      [/attack\s*speed|\bas\b/i, cat.startsWith("weapon.") ? "explicit.stat_210067635" : "explicit.stat_681332047", null],
+      [/\bspirit\b/i, "explicit.stat_3981240776", null],
+    ];
+    const filters = [];
+    const usedIds = new Set();
+    statRules.forEach(([re, sid, val]) => {
+      if (re.test(statBlob) && !usedIds.has(sid) && filters.length < 5) {
+        usedIds.add(sid);
+        const f = { id: sid, disabled: false };
+        if (val && cat !== "jewel" && cat !== "flask" && cat !== "charm") f.value = val;
+        filters.push(f);
+      }
+    });
+    if (filters.length >= 2) {
+      q.stats = [{ type: "count", value: { min: Math.min(2, filters.length) }, filters }];
+    } else if (filters.length === 1) {
+      q.stats = [{ type: "and", filters }];
+    }
+    return baseUrl + "?q=" + encodeURIComponent(JSON.stringify({ query: q, sort: { price: "asc" } }));
+  }
+
+  function detectSkillWeaponSet(sk) {
+    const raw = String((sk && sk.weapon_set) || "").trim().toLowerCase();
+    if (raw === "1" || raw === "set 1" || raw === "set1" || raw === "ws1") return 1;
+    if (raw === "2" || raw === "set 2" || raw === "set2" || raw === "ws2") return 2;
+    if (raw === "both" || raw === "all") return 0;
+    const blob = (String((sk && sk.label) || "") + " " + String((sk && sk.notes) || "")).toLowerCase();
+    const has1 = /\bset\s*1\b|weapon\s*set\s*1/.test(blob);
+    const has2 = /\bset\s*2\b|weapon\s*set\s*2/.test(blob);
+    if (has1 && !has2) return 1;
+    if (has2 && !has1) return 2;
+    return 0;
+  }
+
+  function renderHowToPlayHtml(st) {
+    const htp = (DATA.howToPlay && (DATA.howToPlay.mapping || DATA.howToPlay.bossing)) ? DATA.howToPlay : null;
+    let mapSteps = (htp && Array.isArray(htp.mapping)) ? htp.mapping : [];
+    let bossSteps = (htp && Array.isArray(htp.bossing)) ? htp.bossing : [];
+    const tips = (htp && Array.isArray(htp.tips)) ? htp.tips : [];
+
+    // Smart auto-fallback if a guide did not explicitly author `how_to_play`
+    if (!mapSteps.length && !bossSteps.length) {
+      const sks = st.skills || [];
+      const auras = sks.filter(s => s.role === "Aura");
+      const clears = sks.filter(s => s.role === "Clear" || detectSkillWeaponSet(s) === 1);
+      const mains = sks.filter(s => s.role === "Main" || s.role === "Boss" || detectSkillWeaponSet(s) === 2);
+      const utils = sks.filter(s => s.role === "Utility");
+      if (auras.length) {
+        mapSteps.push({ skill: auras[0].gems[0], weapon_set: "Both", detail: "Keep persistent Spirit buffs active (" + auras.map(a => a.gems[0]).join(" + ") + ")." });
+      }
+      if (clears.length) {
+        mapSteps.push({ skill: clears[0].gems[0], weapon_set: "Set 1", detail: clears[0].notes || ("Spam " + clears[0].gems[0] + " to clear packs fast.") });
+      } else if (mains.length) {
+        mapSteps.push({ skill: mains[0].gems[0], weapon_set: "Set 1", detail: mains[0].notes || ("Clear packs with " + mains[0].gems[0] + ".") });
+      }
+      utils.slice(0, 2).forEach(u => {
+        bossSteps.push({ skill: u.gems[0], weapon_set: detectSkillWeaponSet(u) === 1 ? "Set 1" : (detectSkillWeaponSet(u) === 2 ? "Set 2" : "Both"), detail: u.notes || ("Apply " + u.gems[0] + " before burst window.") });
+      });
+      if (mains.length) {
+        bossSteps.push({ skill: mains[0].gems[0], weapon_set: detectSkillWeaponSet(mains[0]) === 2 ? "Set 2" : "Set 1", detail: mains[0].notes || ("Execute boss damage with " + mains[0].gems[0] + ".") });
+      }
+    }
+    if (!mapSteps.length && !bossSteps.length) return "";
+
+    const renderStepList = (arr) => arr.map((step, i) => {
+      const sObj = (typeof step === "string") ? { detail: step } : (step || {});
+      const gName = sObj.skill || "";
+      const gm = gName ? (GEM_META[gName] || { color: "hyb" }) : null;
+      const wsRaw = String(sObj.weapon_set || "").toLowerCase();
+      const wsBadge = /1/.test(wsRaw)
+        ? '<span class="ws-pill ws-1">Set 1</span>'
+        : (/2/.test(wsRaw) ? '<span class="ws-pill ws-2">Set 2</span>' : (wsRaw ? '<span class="ws-pill ws-both">' + esc(sObj.weapon_set) + '</span>' : ''));
+      const gemBtn = gName
+        ? '<button type="button" class="gem-socket sm-pick c-' + (gm.color || "hyb") + '" data-gem="' + esc(gName) + '">' + renderGemArtHtml(gName, gm) + '<span>' + esc(gName) + '</span></button>'
+        : '';
+      return '<div class="htp-step">' +
+        '<span class="htp-num">' + (i + 1) + '</span>' +
+        '<div class="htp-step-body">' +
+          ((gemBtn || wsBadge) ? '<div class="htp-step-top">' + gemBtn + wsBadge + '</div>' : '') +
+          '<div class="htp-step-txt">' + esc(sObj.detail || "") + '</div>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+
+    const tipsHtml = tips.length
+      ? '<div class="htp-tips">' + tips.map(t => '<span>&#9670; ' + esc(t) + '</span>').join("") + '</div>'
+      : '';
+
+    return '<div class="subpanel">' +
+      '<h4>How to Play &mdash; Mapping &amp; Bossing Rotations</h4>' +
+      '<div class="htp-grid">' +
+        '<div class="htp-col htp-map">' +
+          '<div class="htp-col-head"><span class="htp-col-title">Mapping Rotation</span><span class="ws-pill ws-1">Weapon Set 1</span></div>' +
+          '<div class="htp-steps">' + renderStepList(mapSteps) + '</div>' +
+        '</div>' +
+        '<div class="htp-col htp-boss">' +
+          '<div class="htp-col-head"><span class="htp-col-title">Boss Damage Rotation</span><span class="ws-pill ws-2">Set 1 &rarr; Set 2 Burst</span></div>' +
+          '<div class="htp-steps">' + renderStepList(bossSteps) + '</div>' +
+        '</div>' +
+      '</div>' +
+      tipsHtml +
+    '</div>';
   }
 
   function buildGemTipHtml(rawGem) {
@@ -3659,7 +3982,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       : '<span class="pd-fallback">' + esc(item.slotLabel) + '</span>';
     const priHtml = item.priority ? '<span class="pd-pri-badge">' + item.priority + '</span>' : '';
     const runeHtml = item.hasRune ? '<span class="pd-rune-pip" title="Socketed Rune / Anoint"></span>' : '';
-    return '<div class="pd-slot ' + extraCls + ' ' + rCls + '" data-item-tip="' + esc(regKey) + '">' + artHtml + runeHtml + priHtml + '</div>';
+    const tradeHtml = item.rarity !== "empty" ? '<span class="pd-trade-pip" title="Click to open PoE2 Trade search">&#9878;</span>' : '';
+    return '<div class="pd-slot ' + extraCls + ' ' + rCls + '" data-item-tip="' + esc(regKey) + '">' + artHtml + runeHtml + tradeHtml + priHtml + '</div>';
   }
 
   function renderStage(refitTree) {
@@ -3698,6 +4022,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
     const showSteps = activeSection === "all" || activeSection === "leveling";
     const showTree = activeSection === "all" || activeSection === "tree";
+    const showPlay = activeSection === "all" || activeSection === "play";
     const showSkills = activeSection === "all" || activeSection === "skills";
     const showGear = activeSection === "all" || activeSection === "gear";
     const showCheck = activeSection === "all" || activeSection === "checklist";
@@ -3861,9 +4186,14 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           ? '<div class="skill-note">' + esc(rawNote) + '</div>'
           : '<details class="skill-note-fold"><summary>Usage tip &#9662;</summary><div>' + esc(rawNote) + '</div></details>'
       );
-      return '<div class="skill-row role-' + esc(sk.role || "Main") + '">' +
+      const ws = detectSkillWeaponSet(sk);
+      const wsCls = ws === 1 ? " ws-1" : (ws === 2 ? " ws-2" : "");
+      const wsPill = ws === 1
+        ? '<span class="ws-pill ws-1">Set 1</span>'
+        : (ws === 2 ? '<span class="ws-pill ws-2">Set 2</span>' : '<span class="ws-pill ws-both">Both Sets</span>');
+      return '<div class="skill-row role-' + esc(sk.role || "Main") + wsCls + '">' +
         '<div class="skill-row-head">' +
-          '<div><span class="role-tag">' + esc(sk.role || "Main") + '</span> <strong style="margin-left:5px;">' + esc(sk.label) + '</strong></div>' +
+          '<div><span class="role-tag">' + esc(sk.role || "Main") + '</span>' + wsPill + ' <strong style="margin-left:5px;">' + esc(sk.label) + '</strong></div>' +
           (spCost > 0 ? '<span class="badge accent">' + spCost + ' Spirit</span>' : '') +
         '</div>' +
         '<div class="skill-chain">' + chainHtml + '</div>' +
@@ -3871,15 +4201,18 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       '</div>';
     }).join("");
 
+    const howToPlaySectionHtml = showPlay ? renderHowToPlayHtml(st) : "";
+
     const skillsSectionHtml = showSkills ? (
       '<div class="subpanel">' +
         '<h4>Skill Links &amp; Support Priority Order</h4>' +
         '<div class="spirit-bar">' +
-          '<div style="font-size:12px;"><strong>Spirit:</strong> <span style="color:var(--primary-bright);">' + totalSkillSpirit + ' / ' + Math.round(spTot) + '</span> <span style="color:var(--muted-foreground);">(' + Math.round(spUnres) + ' free) &bull; Supports numbered 1 &rarr; 4 in add order</span></div>' +
+          '<div style="font-size:12px;"><strong>Spirit:</strong> <span style="color:var(--primary-bright);">' + totalSkillSpirit + ' / ' + Math.round(spTot) + '</span> <span style="color:var(--muted-foreground);">(' + Math.round(spUnres) + ' free)</span>' +
+            ' <span class="ws-pill ws-1">Set 1</span><span class="ws-pill ws-2">Set 2</span><span class="ws-pill ws-both">Both</span>' +
+          '</div>' +
           '<div class="tree-group">' + roleFilterHtml + '</div>' +
         '</div>' +
         skillsRowsHtml +
-        '<div id="gemDetailBox" class="gem-detail-box"></div>' +
       '</div>'
     ) : "";
 
@@ -4074,6 +4407,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           '<div class="ep-row-name">' + esc(e.labelText) + '</div>' +
         '</div>' +
         '<div class="ep-row-stats">' + statsPills + runeChip + '</div>' +
+        '<a class="ep-trade-btn" href="' + esc(buildPoE2TradeUrl(e)) + '" target="_blank" rel="noopener" onclick="event.stopPropagation();">&#9878; Trade</a>' +
       '</div>';
     }).join("") + '</div>';
 
@@ -4144,6 +4478,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         '<div class="stat-box"><div class="stat-k">Res (F/C/L/Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
       '</div>' +
       treeSectionHtml +
+      howToPlaySectionHtml +
       skillsSectionHtml +
       gearSectionHtml +
       levelingSectionHtml +
@@ -4182,13 +4517,12 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       const gName = btn.getAttribute("data-gem");
       const gm = GEM_META[gName] || {};
       const gTheme = "r-" + (gm.color || "hyb");
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", ev => {
         selectedGemKey = gName;
-        updateGemDetail(gName);
         bodyEl.querySelectorAll('.gem-socket').forEach(b => b.classList.toggle("selected", b.getAttribute("data-gem") === gName));
+        showHoverTip(buildGemTipHtml(gName), gTheme, ev);
       });
       btn.addEventListener("mouseenter", ev => {
-        updateGemDetail(gName);
         showHoverTip(buildGemTipHtml(gName), gTheme, ev);
       });
       btn.addEventListener("mousemove", positionHoverTip);
@@ -4218,8 +4552,13 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       });
       el.addEventListener("mousemove", positionHoverTip);
       el.addEventListener("mouseleave", hideHoverTip);
+      el.addEventListener("click", () => {
+        const it = hoverRegistry[rk];
+        if (!it || it.rarity === "empty") return;
+        const url = buildPoE2TradeUrl(it);
+        if (url) window.open(url, "_blank", "noopener");
+      });
     });
-    if (showSkills || (showSteps && rawSteps.length)) updateGemDetail(defaultDetailGem);
 
     if (showTree) {
       if (refitTree !== false) fitTreeCamera();
@@ -4347,6 +4686,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         shareCode,
         shareUrl,
         agentSnippet,
+        howToPlay: spec.how_to_play || {},
+        tradeLeague: "Conquerors of Wraeclast",
         stages: spec.stages || [],
         verificationTests: spec.verification_tests || [],
         tree: treePayload,

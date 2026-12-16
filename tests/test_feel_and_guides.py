@@ -449,7 +449,16 @@ Implicits: 0
     embed_text = Path(pub["embed_html_path"]).read_text(encoding="utf-8")
     assert Path(pub["embed_html_path"]).stat().st_size < 512_000
     assert 'id="poe2HoverTip"' in embed_text
+    assert 'id="gemDetailBox"' not in embed_text
     assert "pd-shell" in embed_text
+    assert "pd-trade-pip" in embed_text
+    assert "ep-trade-btn" in embed_text
+    assert "buildPoE2TradeUrl" in embed_text
+    assert "pathofexile.com/trade2/search/poe2/" in embed_text
+    assert "renderHowToPlayHtml" in embed_text
+    assert "Mapping Rotation" in embed_text
+    assert "Boss Damage Rotation" in embed_text
+    assert "detectSkillWeaponSet" in embed_text
     assert "Equipment Priority" in embed_text
     assert "buildItemTipHtml" in embed_text
     assert "buildGemTipHtml" in embed_text

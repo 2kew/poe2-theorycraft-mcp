@@ -19,6 +19,7 @@ class SkillGroupSpec(BaseModel):
     gems: list[str]
     spirit_cost: float = 0.0
     role: str = "Main"
+    weapon_set: str = ""
     notes: str = ""
 
 
@@ -28,6 +29,7 @@ class GearSlotPriority(BaseModel):
     unique_option: str = ""
     priority_stats: list[str] = Field(default_factory=list)
     rune_or_soul_core: str = ""
+    trade_url: str = ""
 
 
 class ChecklistItem(BaseModel):
@@ -94,6 +96,7 @@ class BuildGuideSpec(BaseModel):
     budget: str = "league_start"
     playstyle_tags: list[str] = Field(default_factory=list)
     overview: str = ""
+    how_to_play: dict[str, Any] = Field(default_factory=dict)
     mechanic_proof: list[str] = Field(default_factory=list)
     pros: list[str] = Field(default_factory=list)
     cons: list[str] = Field(default_factory=list)
