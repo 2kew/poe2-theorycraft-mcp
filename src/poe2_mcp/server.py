@@ -8,9 +8,9 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from poe2_mcp import combat_sim, datamine, db, feel_audit, guides, interactions, ledger, mechanic_sandbox, optimizer, profiles, saved_builds, web_guide
-from poe2_mcp.config import AGENT_PLAYBOOK_PATH
-from poe2_mcp.guide_schema import BuildGuideSpec
+from poe2_mcp import build_planner, combat_sim, datamine, db, feel_audit, guides, interactions, ledger, mechanic_sandbox, optimizer, profiles, saved_builds, web_guide
+from poe2_mcp.config import AGENT_PLAYBOOK_PATH, GUIDES_DIR
+from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import get_pob_client
 
 
@@ -667,6 +667,46 @@ def import_build_guide(
         client=get_pob_client() if load_stages_into_pob else None,
         load_stages_into_pob=load_stages_into_pob,
     )
+
+
+@mcp.tool()
+def save_in_game_build_file(
+    guide_slug_or_code: str,
+    stage_id: str | None = None,
+    install_to_game: bool = True,
+) -> dict[str, Any]:
+    """Export a Patch 1.0 native PoE2 BuildPlanner `.build` file for any saved guide slug, `.guide.json` path, or `POE2GUIDE1:`/`POE2VIEW1:` code, and optionally save it directly into `Documents/My Games/Path of Exile 2/BuildPlanner/`."""
+    import json
+    from pathlib import Path
+
+    raw = (guide_slug_or_code or "").strip()
+    if "POE2GUIDE1:" in raw or "POE2VIEW1:" in raw:
+        spec = decode_guide_share_code(raw)
+    else:
+        p = Path(raw)
+        if not p.exists():
+            p = GUIDES_DIR / f"{raw}.guide.json"
+        if not p.exists():
+            raise FileNotFoundError(f"Guide not found: {guide_slug_or_code}")
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        spec = BuildGuideSpec.model_validate(payload["spec"] if "spec" in payload else payload)
+
+    if stage_id:
+        idx = next((i for i, s in enumerate(spec.stages) if s.stage_id == stage_id), -1)
+        if idx < 0:
+            raise ValueError(f"Stage '{stage_id}' not found in guide '{spec.slug}'.")
+        return build_planner.save_poe2_build_file(spec, stage_index=idx, install_to_game=install_to_game)
+
+    results = [
+        build_planner.save_poe2_build_file(spec, stage_index=i, install_to_game=install_to_game)
+        for i in range(len(spec.stages))
+    ]
+    return {
+        "ok": True,
+        "slug": spec.slug,
+        "stages_exported": len(results),
+        "files": results,
+    }
 
 
 @mcp.tool()

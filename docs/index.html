@@ -1102,7 +1102,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
 <script>
 (function() {
-  const GUIDE_MARKUP_TEMPLATE = "<div class=\"outer\">\n  <div class=\"card hero-card\">\n    <div class=\"hero\">\n      <div>\n        <h1 class=\"title\">__TITLE_ESC__</h1>\n        <p class=\"subtitle\">__SUBTITLE_ESC__</p>\n        __HERO_MECHANIC_HTML__\n        <div class=\"badges\">\n          <span class=\"badge accent\">Patch __PATCH_ESC__</span>\n          <span class=\"badge\">__CLASS_ESC__ &rarr; __ASC_ESC__</span>\n          <span class=\"badge\">Budget: __BUDGET_ESC__</span>\n          __PIVOT_BADGE__\n          __TAGS_HTML__\n        </div>\n      </div>\n      <div class=\"grade-box\">\n        <div class=\"grade-letter\">__GRADE_ESC__</div>\n        <div class=\"grade-sub\">__OVERALL_SCORE__ / 10 Feel</div>\n      </div>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn primary\" id=\"btnCopyPob\" type=\"button\">Copy PoB2 Code</button>\n      <button class=\"btn\" id=\"btnCopyPublicUrl\" type=\"button\">Copy Public Link</button>\n      <button class=\"btn\" id=\"btnShareAgent\" type=\"button\">Share to Agent (Copy POE2GUIDE1)</button>\n      <button class=\"btn\" id=\"btnResetProgress\" type=\"button\">Reset Checklists</button>\n      <span class=\"toast\" id=\"toastMsg\"></span>\n    </div>\n    <div class=\"share-drawer\" id=\"shareDrawer\">\n      <div style=\"font-size:11px;color:var(--muted-foreground);margin-bottom:4px;\">Paste this into any PoE2-MCP agent (or send to a friend) to load the full guide &amp; live PoB2 stages:</div>\n      <textarea class=\"share-textarea\" id=\"shareBox\" readonly></textarea>\n    </div>\n  </div>\n\n  <div class=\"card\">\n    <div class=\"section-title\" id=\"mainSectionTitle\">__MAIN_SECTION_TITLE__</div>\n    <div class=\"tabs\" id=\"stageTabs\"></div>\n    <div class=\"sec-pills\" id=\"sectionPills\"></div>\n    <div id=\"stageBody\"></div>\n  </div>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Build Feel Scorecard &amp; Gates</span>\n      <span class=\"fold-summary-meta\">\n        <span class=\"badge accent\">__GRADE_ESC__ (__OVERALL_SCORE__/10)</span>\n        <span>Click to expand radar &amp; playability gates &#9662;</span>\n      </span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div class=\"score-grid\">\n        <div class=\"radar-wrap\">__RADAR_SVG__</div>\n        <div class=\"bars-wrap\">__BARS_HTML__</div>\n      </div>\n      <div style=\"margin-top:8px;font-size:12px;color:var(--muted-foreground);\">__VERDICT_ESC__</div>\n      <div class=\"gates\">__GATES_HTML__</div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Deep Dive: Mechanics, Pros &amp; Cons</span>\n      <span class=\"fold-summary-meta\">Optional math &amp; tradeoffs &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <p style=\"margin:0 0 10px 0;font-size:12.5px;color:#c9c2b2;\">__OVERVIEW_ESC__</p>\n      <div class=\"two-col\">\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Mechanic Proof</h4>\n          <ul class=\"clean\">__MECH_LI__</ul>\n        </div>\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Pros &amp; Cons</h4>\n          <ul class=\"clean\">\n            __PROS_LI__\n            __CONS_LI__\n          </ul>\n        </div>\n      </div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>2-Minute In-Game Verification Tracker</span>\n      <span class=\"fold-summary-meta\">Optional mechanic checks &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div id=\"verifyList\"></div>\n    </div>\n  </details>\n</div>";
+  const GUIDE_MARKUP_TEMPLATE = "<div class=\"outer\">\n  <div class=\"card hero-card\">\n    <div class=\"hero\">\n      <div>\n        <h1 class=\"title\">__TITLE_ESC__</h1>\n        <p class=\"subtitle\">__SUBTITLE_ESC__</p>\n        __HERO_MECHANIC_HTML__\n        <div class=\"badges\">\n          <span class=\"badge accent\">Patch __PATCH_ESC__</span>\n          <span class=\"badge\">__CLASS_ESC__ &rarr; __ASC_ESC__</span>\n          <span class=\"badge\">Budget: __BUDGET_ESC__</span>\n          __PIVOT_BADGE__\n          __TAGS_HTML__\n        </div>\n      </div>\n      <div class=\"grade-box\">\n        <div class=\"grade-letter\">__GRADE_ESC__</div>\n        <div class=\"grade-sub\">__OVERALL_SCORE__ / 10 Feel</div>\n      </div>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn primary\" id=\"btnCopyPob\" type=\"button\">Copy PoB2 Code</button>\n      <button class=\"btn primary\" id=\"btnDownloadBuild\" type=\"button\">Save In-Game .build</button>\n      <button class=\"btn\" id=\"btnCopyPublicUrl\" type=\"button\">Copy Public Link</button>\n      <button class=\"btn\" id=\"btnShareAgent\" type=\"button\">Share to Agent (Copy POE2GUIDE1)</button>\n      <button class=\"btn\" id=\"btnResetProgress\" type=\"button\">Reset Checklists</button>\n      <span class=\"toast\" id=\"toastMsg\"></span>\n    </div>\n    <div class=\"share-drawer\" id=\"shareDrawer\">\n      <div style=\"font-size:11px;color:var(--muted-foreground);margin-bottom:4px;\">Paste this into any PoE2-MCP agent (or send to a friend) to load the full guide &amp; live PoB2 stages:</div>\n      <textarea class=\"share-textarea\" id=\"shareBox\" readonly></textarea>\n    </div>\n  </div>\n\n  <div class=\"card\">\n    <div class=\"section-title\" id=\"mainSectionTitle\">__MAIN_SECTION_TITLE__</div>\n    <div class=\"tabs\" id=\"stageTabs\"></div>\n    <div class=\"sec-pills\" id=\"sectionPills\"></div>\n    <div id=\"stageBody\"></div>\n  </div>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Build Feel Scorecard &amp; Gates</span>\n      <span class=\"fold-summary-meta\">\n        <span class=\"badge accent\">__GRADE_ESC__ (__OVERALL_SCORE__/10)</span>\n        <span>Click to expand radar &amp; playability gates &#9662;</span>\n      </span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div class=\"score-grid\">\n        <div class=\"radar-wrap\">__RADAR_SVG__</div>\n        <div class=\"bars-wrap\">__BARS_HTML__</div>\n      </div>\n      <div style=\"margin-top:8px;font-size:12px;color:var(--muted-foreground);\">__VERDICT_ESC__</div>\n      <div class=\"gates\">__GATES_HTML__</div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Deep Dive: Mechanics, Pros &amp; Cons</span>\n      <span class=\"fold-summary-meta\">Optional math &amp; tradeoffs &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <p style=\"margin:0 0 10px 0;font-size:12.5px;color:#c9c2b2;\">__OVERVIEW_ESC__</p>\n      <div class=\"two-col\">\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Mechanic Proof</h4>\n          <ul class=\"clean\">__MECH_LI__</ul>\n        </div>\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Pros &amp; Cons</h4>\n          <ul class=\"clean\">\n            __PROS_LI__\n            __CONS_LI__\n          </ul>\n        </div>\n      </div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>2-Minute In-Game Verification Tracker</span>\n      <span class=\"fold-summary-meta\">Optional mechanic checks &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div id=\"verifyList\"></div>\n    </div>\n  </details>\n</div>";
   const PUBLIC_BASE_URL = "https://2kew.github.io/poe2-theorycraft-mcp/";
   const CODE_RE = /POE2(GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)/;
   const RADAR_AXES = [
@@ -1509,6 +1509,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       groupBgSprites: treeDb.groupBgSprites || {},
       spriteFrames: treeDb.spriteFrames || treeDb.frameSprites || {},
       spriteIcons: treeDb.spriteIcons || [],
+      nodeGameIds: treeDb.nodeGameIds || {},
       main: treeDb.main,
       ascendancies: ascOut,
       stages: stageOut
@@ -1638,6 +1639,127 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     } else {
       showToast("No public link available");
     }
+  });
+
+  function mapSlotToPoE2InvId(slotName) {
+    const s = String(slotName || "").toLowerCase();
+    if (!s || s.includes("jewel")) return null;
+    if (s.includes("flask")) return { id: "Flask1", x: (s.includes("mana") || s.includes("2")) ? 1 : 0, y: 0 };
+    if (s.includes("charm")) return { id: "Charm1", x: 0, y: 0 };
+    if (s.includes("helm")) return { id: "Helm1", x: 0, y: 0 };
+    if (s.includes("body") || s.includes("chest") || s.includes("armour")) return { id: "BodyArmour1", x: 0, y: 0 };
+    if (s.includes("glove")) return { id: "Gloves1", x: 0, y: 0 };
+    if (s.includes("boot")) return { id: "Boots1", x: 0, y: 0 };
+    if (s.includes("amulet")) return { id: "Amulet1", x: 0, y: 0 };
+    if (s.includes("belt")) return { id: "Belt1", x: 0, y: 0 };
+    if (s.includes("ring")) return { id: (s.includes("2") && !s.includes("x2")) ? "Ring2" : "Ring1", x: 0, y: 0, both: s.includes("x2") };
+    if (s.includes("offhand") || s.includes("weapon 2") || s.includes("shield") || s.includes("quiver") || s.includes("focus")) {
+      return { id: (s.includes("set 2") || s.includes("swap")) ? "Offhand2" : "Weapon2", x: 0, y: 0 };
+    }
+    if (s.includes("mainhand") || s.includes("weapon") || s.includes("dagger") || s.includes("bow") || s.includes("staff")) {
+      return { id: "Weapon1", x: 0, y: 0 };
+    }
+    return null;
+  }
+
+  function buildInGameBuildJson() {
+    const st = DATA.stages[activeIdx];
+    if (!st) return null;
+    const treeState = getActiveTreeState();
+    const gids = TREE.nodeGameIds || {};
+    const ascMeta = (treeState.ascName && TREE.ascendancies && TREE.ascendancies[treeState.ascName]) || {};
+    const ascInternal = ascMeta.internalId || "";
+
+    const passivesOut = [];
+    const seenP = new Set();
+    const orderedMain = treeState.isCustom ? Array.from(treeState.mainSet) : (treeState.order || Array.from(treeState.mainSet));
+    orderedMain.forEach(nid => {
+      if (nid === TREE.classStartId || !treeState.mainSet.has(nid)) return;
+      const pid = gids[String(nid)];
+      if (!pid) return;
+      const ws = treeState.ws1Set.has(nid) ? 1 : (treeState.ws2Set.has(nid) ? 2 : 0);
+      const k = pid + ":" + ws;
+      if (seenP.has(k)) return;
+      seenP.add(k);
+      const entry = { id: pid };
+      if (ws === 1 || ws === 2) entry.weapon_set = ws;
+      passivesOut.push(entry);
+    });
+    const orderedAsc = treeState.isCustom ? Array.from(treeState.ascSet) : ((treeState.ts && treeState.ts.ascOrder) || Array.from(treeState.ascSet));
+    orderedAsc.forEach(nid => {
+      if (nid === treeState.ascStartId || !treeState.ascSet.has(nid)) return;
+      const pid = gids[String(nid)];
+      if (!pid || seenP.has(pid + ":0")) return;
+      seenP.add(pid + ":0");
+      passivesOut.push({ id: pid });
+    });
+
+    const nums = String(st.level_range || "").match(/\d+/g) || [];
+    const lo = nums.length ? Math.max(1, Number(nums[0])) : 1;
+    const lvlInterval = [lo, 100];
+
+    const skillsOut = [];
+    (st.skills || []).forEach(sk => {
+      const gems = sk.gems || [];
+      if (!gems.length) return;
+      const am = GEM_META[gems[0]] || {};
+      if (!am.gameId) return;
+      const sups = [];
+      for (let i = 1; i < gems.length; i++) {
+        const sm = GEM_META[gems[i]] || {};
+        if (sm.gameId) sups.push({ id: sm.gameId });
+      }
+      const obj = { id: am.gameId, level_interval: lvlInterval };
+      if (sups.length) obj.support_skills = sups;
+      skillsOut.push(obj);
+    });
+
+    const invOut = [];
+    const seenInv = new Set();
+    (st.gear_priorities || []).forEach(g => {
+      const m = mapSlotToPoE2InvId(g.slot);
+      if (!m) return;
+      const targets = m.both ? [{ id: "Ring1", x: 0, y: 0 }, { id: "Ring2", x: 0, y: 0 }] : [m];
+      let head = g.unique_option || g.target_base || g.slot;
+      if (g.unique_option && g.target_base) head = g.unique_option + " (" + g.target_base + ")";
+      const lines = [head];
+      (g.priority_stats || []).forEach((ps, i) => lines.push((i + 1) + ". " + ps));
+      if (g.rune_or_soul_core) lines.push("Socket/Anoint: " + g.rune_or_soul_core);
+      const txt = lines.join("\n");
+      targets.forEach(t => {
+        const k = t.id + ":" + t.x + ":" + t.y;
+        if (seenInv.has(k)) return;
+        seenInv.add(k);
+        invOut.push({ inventory_id: t.id, slot_x: t.x, slot_y: t.y, level_interval: lvlInterval, additional_text: txt });
+      });
+    });
+
+    const title = DATA.stages.length > 1 ? (DATA.title + " - " + st.label) : DATA.title;
+    const doc = {
+      name: title,
+      author: "poe2-theorycraft",
+      link: DATA.shareUrl || "",
+      description: st.summary || "",
+      passives: passivesOut,
+      skills: skillsOut,
+      inventory_slots: invOut
+    };
+    if (ascInternal) doc.ascendancy = ascInternal;
+    return { doc, filename: (DATA.slug || "poe2-build") + "-" + (st.stage_id || "stage") + ".build" };
+  }
+
+  document.getElementById("btnDownloadBuild")?.addEventListener("click", () => {
+    const built = buildInGameBuildJson();
+    if (!built) { showToast("No build stage loaded"); return; }
+    const blob = new Blob([JSON.stringify(built.doc)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = built.filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 100);
+    showToast("Saved " + built.filename + " -> drop in Documents/My Games/Path of Exile 2/BuildPlanner/");
   });
 
   document.getElementById("btnCopyPob").addEventListener("click", () => {

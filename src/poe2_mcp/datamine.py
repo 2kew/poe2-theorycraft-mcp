@@ -1010,6 +1010,7 @@ def _build_snapshot(
                     )
             passives_out.append(
                 {
+                    "id": str(prow.get("Id") or "").strip(),
                     "name": pname,
                     "graph_id": graph_id,
                     "ascendancy": asc_name,

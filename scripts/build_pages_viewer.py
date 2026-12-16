@@ -56,6 +56,7 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
     frame_sprites: dict[str, list[int]] = layout.get("frame_sprites") or {}
 
     anoint_by_id: dict[int, list[str]] = {}
+    game_id_by_nid: dict[int, str] = {}
     if DB_PATH.exists():
         with sqlite3.connect(str(DB_PATH)) as conn:
             pcols = {r[1] for r in conn.execute("PRAGMA table_info(passives)").fetchall()}
@@ -66,6 +67,11 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
                     oils = json.loads(aj or "[]")
                     if oils:
                         anoint_by_id[int(pid)] = oils
+            if "game_id" in pcols:
+                for pid, gid in conn.execute(
+                    "SELECT id, game_id FROM passives WHERE game_id != ''"
+                ).fetchall():
+                    game_id_by_nid[int(pid)] = str(gid)
 
     sprite_icons: list[list[int]] = []
     icon_idx_map: dict[tuple[int, int, int, int], int] = {}
@@ -160,6 +166,7 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
                 asc_edges_out.append([nid, tid, orb])
         ascendancies[asc_name] = {
             "startId": asc_starts.get(asc_name),
+            "internalId": abg.get("internal_id") or "",
             "bgRect": abg.get("rect"),
             "nodes": asc_nodes_out,
             "edges": asc_edges_out,
@@ -174,6 +181,7 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
         "groupBgSprites": {k: bg_sprites[k] for k in ("BGTree", "BGTreeActive") if k in bg_sprites},
         "spriteFrames": frame_sprites,
         "spriteIcons": sprite_icons,
+        "nodeGameIds": {str(k): v for k, v in sorted(game_id_by_nid.items())},
         "main": {"nodes": main_nodes, "edges": main_edges},
         "ascendancies": ascendancies,
     }
@@ -192,7 +200,7 @@ def _export_gem_meta_json(docs_dir: Path) -> dict[str, Any]:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
-                SELECT name, gem_type, spirit_cost, mana_cost, tag_string, description,
+                SELECT name, game_id, gem_type, spirit_cost, mana_cost, tag_string, description,
                        icon_path, crafting_level, is_lineage, req_str, req_dex, req_int
                 FROM gems
                 WHERE COALESCE(availability, 'craftable') != 'retired_or_unavailable'
@@ -215,6 +223,7 @@ def _export_gem_meta_json(docs_dir: Path) -> dict[str, Any]:
                     "tags": str(r["tag_string"] or ""),
                     "desc": str(r["description"] or ""),
                     "matched": name,
+                    "gameId": str(r["game_id"] or ""),
                     "iconUrl": icon_url,
                     "tier": c_lvl,
                     "lineage": is_lin,
@@ -838,6 +847,7 @@ def _build_index_html(docs_dir: Path) -> Path:
       groupBgSprites: treeDb.groupBgSprites || {{}},
       spriteFrames: treeDb.spriteFrames || treeDb.frameSprites || {{}},
       spriteIcons: treeDb.spriteIcons || [],
+      nodeGameIds: treeDb.nodeGameIds || {{}},
       main: treeDb.main,
       ascendancies: ascOut,
       stages: stageOut

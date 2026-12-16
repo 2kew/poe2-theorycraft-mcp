@@ -142,7 +142,7 @@ def _lookup_gem_row(conn: sqlite3.Connection, raw_gem: str) -> sqlite3.Row | Non
 
     cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
     extra_cols = []
-    for c in ("icon_path", "crafting_level", "is_lineage", "mana_cost", "stats_text"):
+    for c in ("game_id", "icon_path", "crafting_level", "is_lineage", "mana_cost", "stats_text"):
         extra_cols.append(c if c in cols else f"'' AS {c}")
     sel = (
         "SELECT name, gem_type, spirit_cost, req_str, req_dex, req_int, tag_string, description, "
@@ -253,6 +253,7 @@ def _build_gem_meta_map(
                     "tags": str(row["tag_string"] or ""),
                     "desc": str(row["description"] or ""),
                     "matched": str(row["name"] or ""),
+                    "gameId": str(row["game_id"] or ""),
                     "iconUrl": icon_url,
                     "tier": c_lvl,
                     "lineage": is_lin,
@@ -271,6 +272,7 @@ def _build_gem_meta_map(
                         else ""
                     ),
                     "matched": "",
+                    "gameId": "",
                     "iconUrl": "",
                     "tier": 0,
                     "lineage": False,
@@ -1411,6 +1413,7 @@ __EXTRA_CSS__
     </div>
     <div class="toolbar">
       <button class="btn primary" id="btnCopyPob" type="button">Copy PoB2 Code</button>
+      <button class="btn primary" id="btnDownloadBuild" type="button">Save In-Game .build</button>
       <button class="btn" id="btnCopyPublicUrl" type="button">Copy Public Link</button>
       <button class="btn" id="btnShareAgent" type="button">Share to Agent (Copy POE2GUIDE1)</button>
       <button class="btn" id="btnResetProgress" type="button">Reset Checklists</button>
@@ -1581,6 +1584,127 @@ __EXTRA_CSS__
     } else {
       showToast("No public link available");
     }
+  });
+
+  function mapSlotToPoE2InvId(slotName) {
+    const s = String(slotName || "").toLowerCase();
+    if (!s || s.includes("jewel")) return null;
+    if (s.includes("flask")) return { id: "Flask1", x: (s.includes("mana") || s.includes("2")) ? 1 : 0, y: 0 };
+    if (s.includes("charm")) return { id: "Charm1", x: 0, y: 0 };
+    if (s.includes("helm")) return { id: "Helm1", x: 0, y: 0 };
+    if (s.includes("body") || s.includes("chest") || s.includes("armour")) return { id: "BodyArmour1", x: 0, y: 0 };
+    if (s.includes("glove")) return { id: "Gloves1", x: 0, y: 0 };
+    if (s.includes("boot")) return { id: "Boots1", x: 0, y: 0 };
+    if (s.includes("amulet")) return { id: "Amulet1", x: 0, y: 0 };
+    if (s.includes("belt")) return { id: "Belt1", x: 0, y: 0 };
+    if (s.includes("ring")) return { id: (s.includes("2") && !s.includes("x2")) ? "Ring2" : "Ring1", x: 0, y: 0, both: s.includes("x2") };
+    if (s.includes("offhand") || s.includes("weapon 2") || s.includes("shield") || s.includes("quiver") || s.includes("focus")) {
+      return { id: (s.includes("set 2") || s.includes("swap")) ? "Offhand2" : "Weapon2", x: 0, y: 0 };
+    }
+    if (s.includes("mainhand") || s.includes("weapon") || s.includes("dagger") || s.includes("bow") || s.includes("staff")) {
+      return { id: "Weapon1", x: 0, y: 0 };
+    }
+    return null;
+  }
+
+  function buildInGameBuildJson() {
+    const st = DATA.stages[activeIdx];
+    if (!st) return null;
+    const treeState = getActiveTreeState();
+    const gids = TREE.nodeGameIds || {};
+    const ascMeta = (treeState.ascName && TREE.ascendancies && TREE.ascendancies[treeState.ascName]) || {};
+    const ascInternal = ascMeta.internalId || "";
+
+    const passivesOut = [];
+    const seenP = new Set();
+    const orderedMain = treeState.isCustom ? Array.from(treeState.mainSet) : (treeState.order || Array.from(treeState.mainSet));
+    orderedMain.forEach(nid => {
+      if (nid === TREE.classStartId || !treeState.mainSet.has(nid)) return;
+      const pid = gids[String(nid)];
+      if (!pid) return;
+      const ws = treeState.ws1Set.has(nid) ? 1 : (treeState.ws2Set.has(nid) ? 2 : 0);
+      const k = pid + ":" + ws;
+      if (seenP.has(k)) return;
+      seenP.add(k);
+      const entry = { id: pid };
+      if (ws === 1 || ws === 2) entry.weapon_set = ws;
+      passivesOut.push(entry);
+    });
+    const orderedAsc = treeState.isCustom ? Array.from(treeState.ascSet) : ((treeState.ts && treeState.ts.ascOrder) || Array.from(treeState.ascSet));
+    orderedAsc.forEach(nid => {
+      if (nid === treeState.ascStartId || !treeState.ascSet.has(nid)) return;
+      const pid = gids[String(nid)];
+      if (!pid || seenP.has(pid + ":0")) return;
+      seenP.add(pid + ":0");
+      passivesOut.push({ id: pid });
+    });
+
+    const nums = String(st.level_range || "").match(/\\d+/g) || [];
+    const lo = nums.length ? Math.max(1, Number(nums[0])) : 1;
+    const lvlInterval = [lo, 100];
+
+    const skillsOut = [];
+    (st.skills || []).forEach(sk => {
+      const gems = sk.gems || [];
+      if (!gems.length) return;
+      const am = GEM_META[gems[0]] || {};
+      if (!am.gameId) return;
+      const sups = [];
+      for (let i = 1; i < gems.length; i++) {
+        const sm = GEM_META[gems[i]] || {};
+        if (sm.gameId) sups.push({ id: sm.gameId });
+      }
+      const obj = { id: am.gameId, level_interval: lvlInterval };
+      if (sups.length) obj.support_skills = sups;
+      skillsOut.push(obj);
+    });
+
+    const invOut = [];
+    const seenInv = new Set();
+    (st.gear_priorities || []).forEach(g => {
+      const m = mapSlotToPoE2InvId(g.slot);
+      if (!m) return;
+      const targets = m.both ? [{ id: "Ring1", x: 0, y: 0 }, { id: "Ring2", x: 0, y: 0 }] : [m];
+      let head = g.unique_option || g.target_base || g.slot;
+      if (g.unique_option && g.target_base) head = g.unique_option + " (" + g.target_base + ")";
+      const lines = [head];
+      (g.priority_stats || []).forEach((ps, i) => lines.push((i + 1) + ". " + ps));
+      if (g.rune_or_soul_core) lines.push("Socket/Anoint: " + g.rune_or_soul_core);
+      const txt = lines.join("\\n");
+      targets.forEach(t => {
+        const k = t.id + ":" + t.x + ":" + t.y;
+        if (seenInv.has(k)) return;
+        seenInv.add(k);
+        invOut.push({ inventory_id: t.id, slot_x: t.x, slot_y: t.y, level_interval: lvlInterval, additional_text: txt });
+      });
+    });
+
+    const title = DATA.stages.length > 1 ? (DATA.title + " - " + st.label) : DATA.title;
+    const doc = {
+      name: title,
+      author: "poe2-theorycraft",
+      link: DATA.shareUrl || "",
+      description: st.summary || "",
+      passives: passivesOut,
+      skills: skillsOut,
+      inventory_slots: invOut
+    };
+    if (ascInternal) doc.ascendancy = ascInternal;
+    return { doc, filename: (DATA.slug || "poe2-build") + "-" + (st.stage_id || "stage") + ".build" };
+  }
+
+  document.getElementById("btnDownloadBuild")?.addEventListener("click", () => {
+    const built = buildInGameBuildJson();
+    if (!built) { showToast("No build stage loaded"); return; }
+    const blob = new Blob([JSON.stringify(built.doc)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = built.filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 100);
+    showToast("Saved " + built.filename + " -> drop in Documents/My Games/Path of Exile 2/BuildPlanner/");
   });
 
   document.getElementById("btnCopyPob").addEventListener("click", () => {

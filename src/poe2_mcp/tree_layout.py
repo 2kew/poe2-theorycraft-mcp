@@ -140,6 +140,7 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
             if m_ascs:
                 for ach in m_ascs.group(1).split("\n\t\t\t\t[")[1:]:
                     m_an = re.search(r'\n\t\t\t\t\tname="([^"]+)"', ach)
+                    m_iid = re.search(r'\n\t\t\t\t\tinternalId="([^"]+)"', ach)
                     m_abg = re.search(r"\n\t\t\t\t\tbackground=\{(.*?)\n\t\t\t\t\t\}", ach, re.S)
                     if m_an and m_abg:
                         aname = m_an.group(1)
@@ -154,6 +155,7 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
                             "image": img_key,
                             "rect": bg_sprites.get(img_key),
                             "class": cname,
+                            "internal_id": m_iid.group(1) if m_iid else "",
                         }
 
     nodes: dict[int, dict[str, Any]] = {}
@@ -656,8 +658,9 @@ def build_guide_tree_payload(
                 near_alloc.add(v)
                 q.append((v, d + 1))
 
-    # Load live 1.0 anoint recipes from data/poe2.db if available
+    # Load live 1.0 anoint recipes and PassiveSkills.Id (game_id) from data/poe2.db if available
     anoint_by_id: dict[int, list[str]] = {}
+    game_id_by_nid: dict[int, str] = {}
     if DB_PATH.exists():
         try:
             with sqlite3.connect(str(DB_PATH)) as _conn:
@@ -669,6 +672,11 @@ def build_guide_tree_payload(
                         oils = json.loads(aj or "[]")
                         if oils:
                             anoint_by_id[int(pid)] = oils
+                if "game_id" in pcols:
+                    for pid, gid_str in _conn.execute(
+                        "SELECT id, game_id FROM passives WHERE game_id != ''"
+                    ).fetchall():
+                        game_id_by_nid[int(pid)] = str(gid_str)
         except Exception:
             pass
 
@@ -776,6 +784,7 @@ def build_guide_tree_payload(
                 asc_edges_out.append([nid, tid, orb])
         ascendancies_out[asc_name] = {
             "startId": asc_starts.get(asc_name),
+            "internalId": abg.get("internal_id") or "",
             "bgRect": abg.get("rect"),
             "nodes": asc_nodes_out,
             "edges": asc_edges_out,
@@ -894,6 +903,12 @@ def build_guide_tree_payload(
     all_frames = layout.get("frame_sprites") or {}
     sprite_frames_out = {k: all_frames[k] for k in wanted_frames if k in all_frames}
 
+    all_region_ids = set(region_ids)
+    for aobj in ascendancies_out.values():
+        for row_a in aobj["nodes"]:
+            all_region_ids.add(int(row_a[0]))
+    node_game_ids_out = {str(nid): game_id_by_nid[nid] for nid in sorted(all_region_ids) if nid in game_id_by_nid}
+
     return {
         "orbitRadii": orbit_radii,
         "baseClass": spec.base_class,
@@ -904,6 +919,7 @@ def build_guide_tree_payload(
         },
         "spriteFrames": sprite_frames_out,
         "spriteIcons": sprite_icons_list,
+        "nodeGameIds": node_game_ids_out,
         "main": {
             "nodes": main_nodes_out,
             "edges": main_edges_out,

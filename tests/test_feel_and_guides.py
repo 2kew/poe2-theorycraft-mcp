@@ -289,6 +289,53 @@ def test_allocation_order_is_always_connected_branch_by_branch() -> None:
     assert order[3:] == [10, 11, 12]
 
 
+def test_in_game_build_planner_export_schema(tmp_path: Path) -> None:
+    from poe2_mcp import build_planner
+
+    st = _sample_stats()
+    st["character"]["class_name"] = "Shadow"
+    st["character"]["ascendancy_name"] = "Infiltrator"
+    st["character"]["allocated_node_ids"] = [44683, 45406, 29322, 42151, 41601, 31755]
+    spec = BuildGuideSpec(
+        slug="test-in-game-export",
+        title="Test Infiltrator Build",
+        base_class="Shadow",
+        ascendancy="Infiltrator",
+        stages=[
+            ProgressionStageSpec(
+                stage_id="endgame",
+                label="Endgame",
+                level_range="Lv 85-95",
+                stage_type="endgame",
+                live_stats=st,
+                weapon_set_1=[31755],
+                weapon_set_2=[41601],
+                skills=[SkillGroupSpec(label="Main", gems=["Viper Strike", "Heavy Swing", "Concentrated Area"], role="Main")],
+                gear_priorities=[
+                    GearSlotPriority(slot="Helmet", target_base="Ancient Visor", unique_option="Decree of Acuity", priority_stats=["Reversed Blind"]),
+                    GearSlotPriority(slot="Rings (x2)", target_base="Amethyst Ring", priority_stats=["Flat Phys", "Chaos Res"]),
+                ],
+            )
+        ],
+    )
+    res = build_planner.save_poe2_build_file(spec, stage_index=0, install_to_game=False, out_dir=tmp_path)
+    assert res["ok"] is True
+    assert res["ascendancy"] == "Shadow2"
+    doc = __import__("json").loads(Path(res["local_build_path"]).read_text(encoding="utf-8"))
+    assert doc["name"] == "Test Infiltrator Build"
+    assert doc["ascendancy"] == "Shadow2"
+    passives_by_id = {p["id"]: p for p in doc["passives"]}
+    assert passives_by_id["shadow_impale2"]["weapon_set"] == 1
+    assert passives_by_id["shadow_poison3"]["weapon_set"] == 2
+    assert "AscendancyShadow2Notable1_" in passives_by_id
+    assert doc["skills"][0]["id"] == "Metadata/Items/Gems/SkillGemViperStrike"
+    sup_ids = [s["id"] for s in doc["skills"][0]["support_skills"]]
+    assert "Metadata/Items/Gems/SupportGemHeavySwing" in sup_ids
+    assert "Metadata/Items/Gems/SupportGemConcentratedEffect" in sup_ids
+    inv_ids = {s["inventory_id"] for s in doc["inventory_slots"]}
+    assert {"Helm1", "Ring1", "Ring2"}.issubset(inv_ids)
+
+
 def test_tree_layout_geometry_and_pob_overrides() -> None:
     layout = tree_layout.load_tree_layout()
     nodes = layout["nodes"]

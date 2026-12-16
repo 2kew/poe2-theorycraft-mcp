@@ -84,7 +84,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             neighbors_json TEXT NOT NULL,
             options_json TEXT,
             unlock_requires_json TEXT NOT NULL DEFAULT '[]',
-            anoint_recipe_json TEXT NOT NULL DEFAULT '[]'
+            anoint_recipe_json TEXT NOT NULL DEFAULT '[]',
+            game_id TEXT NOT NULL DEFAULT ''
         );
 
         CREATE VIRTUAL TABLE passives_fts USING fts5(
@@ -297,13 +298,21 @@ def _propagate_ascendancy_ownership(passives: list[dict[str, Any]]) -> dict[int,
 
 def _index_datamine_overlay(
     datamine_snapshot: dict[str, Any] | None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[int, list[str]]]:
-    """Build fast lookups from a live local client datamine snapshot for gems & anoint recipes."""
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[int, list[str]],
+    dict[int, str],
+    dict[str, str],
+]:
+    """Build fast lookups from a live local client datamine snapshot for gems, passives, & anoint recipes."""
     gem_by_ge: dict[str, dict[str, Any]] = {}
     gem_by_name: dict[str, dict[str, Any]] = {}
     anoint_by_id: dict[int, list[str]] = {}
+    passive_game_id_by_gid: dict[int, str] = {}
+    gem_base_id_by_name: dict[str, str] = {}
     if not isinstance(datamine_snapshot, dict):
-        return gem_by_ge, gem_by_name, anoint_by_id
+        return gem_by_ge, gem_by_name, anoint_by_id, passive_game_id_by_gid, gem_base_id_by_name
 
     for g in datamine_snapshot.get("gems") or []:
         if not isinstance(g, dict):
@@ -316,6 +325,25 @@ def _index_datamine_overlay(
             gem_by_ge[ge_id] = g
         if name and name not in gem_by_name:
             gem_by_name[name] = g
+
+    for p in datamine_snapshot.get("passives") or []:
+        if not isinstance(p, dict):
+            continue
+        gid = p.get("graph_id")
+        pid_str = str(p.get("id") or "").strip()
+        if gid is not None and pid_str:
+            try:
+                passive_game_id_by_gid.setdefault(int(gid), pid_str)
+            except (TypeError, ValueError):
+                pass
+
+    for b in datamine_snapshot.get("bases") or []:
+        if not isinstance(b, dict):
+            continue
+        bid = str(b.get("id") or "").strip()
+        bname = str(b.get("name") or "").strip().lower()
+        if bname and "/Gem" in bid and bname not in gem_base_id_by_name:
+            gem_base_id_by_name[bname] = bid
 
     recipes = datamine_snapshot.get("anoint_recipes") or {}
     if isinstance(recipes, dict):
@@ -330,7 +358,7 @@ def _index_datamine_overlay(
                 anoint_by_id[pid] = oils
             except (TypeError, ValueError):
                 continue
-    return gem_by_ge, gem_by_name, anoint_by_id
+    return gem_by_ge, gem_by_name, anoint_by_id, passive_game_id_by_gid, gem_base_id_by_name
 
 
 def populate_from_dump(
@@ -343,7 +371,7 @@ def populate_from_dump(
     init_schema(conn)
     cur = conn.cursor()
 
-    gem_by_ge, gem_by_name, anoint_by_id = _index_datamine_overlay(datamine_snapshot)
+    gem_by_ge, gem_by_name, anoint_by_id, passive_game_id_by_gid, gem_base_id_by_name = _index_datamine_overlay(datamine_snapshot)
 
     classes = dump.get("classes", [])
     for c in classes:
@@ -391,7 +419,7 @@ def populate_from_dump(
             if extra_stats:
                 fts_stats = "\n".join([s for s in [fts_stats, *extra_stats] if s])
         cur.execute(
-            "INSERT INTO passives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO passives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 nid,
                 p.get("name", ""),
@@ -408,6 +436,7 @@ def populate_from_dump(
                 json.dumps(opts) if opts else None,
                 json.dumps(unlock_reqs),
                 json.dumps(anoint_oils),
+                passive_game_id_by_gid.get(nid, ""),
             ),
         )
         cur.execute(
@@ -448,13 +477,14 @@ def populate_from_dump(
         icon_path = str(g.get("icon_path") or "").strip()
         if not icon_path and dm_rec is not None:
             icon_path = str(dm_rec.get("icon_path") or "").strip()
+        game_id_val = gem_base_id_by_name.get(gname_low) or str(g.get("game_id") or "")
         cur.execute(
             "INSERT INTO gems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 g["id"],
                 gname,
                 g.get("base_type", ""),
-                g.get("game_id", ""),
+                game_id_val,
                 g.get("variant_id", ""),
                 g.get("gem_type", ""),
                 g.get("tag_string", ""),
