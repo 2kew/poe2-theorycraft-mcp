@@ -254,6 +254,12 @@ def test_endgame_guide_hero_mechanic_and_no_leveling_clutter(tmp_path: Path) -> 
     assert "Passive Tree, Skill Links & Gear" in html_text
     assert "Easy Upgrades & Quick Wins" in md_text
     assert "Step-by-Step Leveling Walkthrough" not in md_text
+    assert "Copy Public Link" in html_text
+    assert pub["share_url"].startswith("https://2kew.github.io/poe2-theorycraft-mcp/#POE2VIEW1:")
+    decoded_url = decode_guide_share_code(pub["share_url"])
+    assert decoded_url.slug == spec.slug
+    assert decoded_url.core_mechanic == spec.core_mechanic
+    assert decoded_url.stages[0].easy_upgrades == spec.stages[0].easy_upgrades
 
 
 def test_tree_layout_geometry_and_pob_overrides() -> None:

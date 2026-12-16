@@ -23,6 +23,7 @@ from poe2_mcp.guide_schema import (
     decode_guide_share_code,
     encode_guide_share_code,
     format_agent_share_snippet,
+    format_guide_share_url,
 )
 from poe2_mcp.pob_client import PoB2Client, get_pob_client
 from poe2_mcp.pob_codec import decode_pob_code
@@ -1407,6 +1408,7 @@ __EXTRA_CSS__
     </div>
     <div class="toolbar">
       <button class="btn primary" id="btnCopyPob" type="button">Copy PoB2 Code</button>
+      <button class="btn" id="btnCopyPublicUrl" type="button">Copy Public Link</button>
       <button class="btn" id="btnShareAgent" type="button">Share to Agent (Copy POE2GUIDE1)</button>
       <button class="btn" id="btnResetProgress" type="button">Reset Checklists</button>
       <span class="toast" id="toastMsg"></span>
@@ -1567,6 +1569,14 @@ __EXTRA_CSS__
     copyText(DATA.agentSnippet, "agent share code");
   });
 
+  document.getElementById("btnCopyPublicUrl")?.addEventListener("click", () => {
+    if (DATA.shareUrl) {
+      copyText(DATA.shareUrl, "public web link");
+    } else {
+      showToast("No public link available");
+    }
+  });
+
   document.getElementById("btnCopyPob").addEventListener("click", () => {
     const st = DATA.stages[activeIdx];
     if (st && st.pob_code) {
@@ -1609,6 +1619,7 @@ __EXTRA_CSS__
     const copyBtn = document.getElementById("btnCopyPob");
     const cur = DATA.stages[activeIdx];
     if (copyBtn) {
+      copyBtn.style.display = (cur && cur.pob_code) ? "inline-flex" : "none";
       copyBtn.textContent = (DATA.stages.length > 1 && cur && cur.label)
         ? ("Copy " + cur.label + " PoB2 Code")
         : "Copy PoB2 Code";
@@ -2995,10 +3006,12 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "classBgDataUri": "" if (embed_mode or not cls_slug) else _inline_tree_asset_data_uri(f"background-{cls_slug}.webp"),
     }
 
+    share_url = format_guide_share_url(spec)
     payload = {
         "slug": spec.slug,
         "title": spec.title,
         "shareCode": share_code,
+        "shareUrl": share_url,
         "agentSnippet": agent_snippet,
         "stages": [_compact_stage_for_ui(st) for st in spec.stages],
         "verificationTests": [vt.model_dump() for vt in spec.verification_tests],
@@ -3268,6 +3281,7 @@ def publish_guide(
                 break
 
     share_code = encode_guide_share_code(spec)
+    share_url = format_guide_share_url(spec)
     agent_prompt = format_agent_share_snippet(spec, share_code)
 
     json_path = (out_dir / f"{safe_slug}.guide.json").resolve()
@@ -3277,7 +3291,7 @@ def publish_guide(
 
     _stage_tree_assets(out_dir, spec.base_class)
     json_path.write_text(
-        json.dumps({"share_code": share_code, "spec": spec.model_dump()}, indent=2),
+        json.dumps({"share_code": share_code, "share_url": share_url, "spec": spec.model_dump()}, indent=2),
         encoding="utf-8",
     )
     html_path.write_text(render_guide_html(spec, share_code, embed_mode=False), encoding="utf-8")
@@ -3290,6 +3304,7 @@ def publish_guide(
         "overall_grade": spec.scorecard.get("grade", "A"),
         "overall_score": spec.scorecard.get("overall_score", 0.0),
         "share_code": share_code,
+        "share_url": share_url,
         "agent_share_prompt": agent_prompt,
         "html_path": str(html_path),
         "embed_html_path": str(embed_path),
@@ -3305,9 +3320,9 @@ def import_guide(
     load_stages_into_pob: bool = True,
     guides_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Decode a POE2GUIDE1: code or .guide.json file, render locally, and optionally load stages into live PoB2."""
+    """Decode a POE2GUIDE1:/POE2VIEW1: code (or URL) or .guide.json file, render locally, and optionally load stages into live PoB2."""
     raw_in = (share_code_or_path or "").strip()
-    if "POE2GUIDE1:" in raw_in:
+    if "POE2GUIDE1:" in raw_in or "POE2VIEW1:" in raw_in:
         spec = decode_guide_share_code(raw_in)
     else:
         p = Path(raw_in)

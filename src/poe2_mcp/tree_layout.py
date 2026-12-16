@@ -492,7 +492,7 @@ def build_guide_tree_payload(
                 all_main_alloc.add(nid)
             else:
                 needed_ascs.add(nodes[nid]["asc"])
-        attr_map = extract_pob_attr_overrides(st.pob_code)
+        attr_map = extract_pob_attr_overrides(st.pob_code) or dict(getattr(st, "attr_overrides", None) or {})
         raw_stage_allocs.append((alloc_ids, asc_name, attr_map, list(st.allocation_order or [])))
 
     # Determine viewport bounding box around allocated main nodes (or class start)

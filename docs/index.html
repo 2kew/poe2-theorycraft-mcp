@@ -1,0 +1,3106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PoE2 Patch 1.0 Build Guide Viewer</title>
+<style>
+:root {
+  --background: #08090d;
+  --foreground: #ece6d8;
+  --muted: #10131c;
+  --muted-foreground: #969082;
+  --card: #12151f;
+  --popover: #171b27;
+  --secondary: #191d2b;
+  --border: #2c2820;
+  --border-gold: rgba(212, 168, 79, 0.38);
+  --ring: #d4a84f;
+  --primary: #d4a84f;
+  --primary-bright: #f2cf7e;
+  --primary-foreground: #0c0d11;
+  --accent: #56c2f0;
+  --accent-surface: rgba(86, 194, 240, 0.14);
+  --success: #34c769;
+  --warning: #e6a23c;
+  --warning-surface: rgba(230, 162, 60, 0.14);
+  --destructive: #e05252;
+  --destructive-surface: rgba(224, 82, 82, 0.14);
+  --info: #56c2f0;
+  --code-background: #090b10;
+  --chart-1: #d4a84f;
+  --chart-2: #56c2f0;
+  --chart-3: #34c769;
+  --chart-4: #b57bff;
+  --radius: 10px;
+  --font-display: Georgia, "Palatino Linotype", "Book Antiqua", serif;
+  --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", Consolas, monospace;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: radial-gradient(ellipse at 50% 0%, #151824 0%, #08090d 62%);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+}
+.outer {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 24px 18px 56px 18px;
+  box-sizing: border-box;
+}
+
+
+.card {
+  background: linear-gradient(180deg, rgba(22, 26, 38, 0.96) 0%, rgba(14, 16, 24, 0.98) 100%);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 rgba(242, 207, 126, 0.08), 0 10px 30px rgba(0, 0, 0, 0.42);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+.hero-card {
+  border-color: var(--border-gold);
+  background: radial-gradient(circle at 88% 15%, rgba(212, 168, 79, 0.12), transparent 46%),
+              linear-gradient(180deg, #171a26 0%, #0e1018 100%);
+}
+.hero {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+}
+.hero > div:first-child {
+  flex: 1 1 500px;
+  min-width: 260px;
+}
+.title {
+  font-family: var(--font-display);
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  margin: 0 0 5px 0;
+  color: var(--primary-bright, #f2cf7e);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+}
+.subtitle {
+  margin: 0 0 10px 0;
+  color: #b7b0a0;
+  font-size: 13px;
+  max-width: 740px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.hero-mechanic {
+  margin: 0 0 12px 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(212, 168, 79, 0.28);
+  border-left: 3px solid var(--primary);
+  background: rgba(10, 12, 18, 0.72);
+  color: #e4ddce;
+  font-size: 12.5px;
+  line-height: 1.48;
+  max-width: 760px;
+}
+.hero-mechanic-lbl {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--primary-bright, #f2cf7e);
+  margin-right: 7px;
+}
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.badge {
+  background: rgba(25, 29, 43, 0.9);
+  border: 1px solid #353129;
+  color: #dfd8c8;
+  border-radius: 6px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.badge.accent {
+  border-color: rgba(212, 168, 79, 0.65);
+  background: rgba(212, 168, 79, 0.12);
+  color: var(--primary-bright, #f2cf7e);
+}
+.grade-box {
+  background: radial-gradient(circle at 50% 25%, rgba(212, 168, 79, 0.18), rgba(14, 16, 24, 0.96));
+  border: 1.5px solid var(--primary);
+  border-radius: 10px;
+  padding: 10px 16px;
+  text-align: center;
+  min-width: 88px;
+  box-shadow: 0 0 22px rgba(212, 168, 79, 0.16);
+}
+.grade-letter {
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 800;
+  color: var(--primary-bright, #f2cf7e);
+  line-height: 1.05;
+}
+.grade-sub {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  margin-top: 2px;
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(212, 168, 79, 0.16);
+  align-items: center;
+}
+.btn {
+  background: linear-gradient(180deg, #212536 0%, #151824 100%);
+  color: #ece6d8;
+  border: 1px solid #3a352b;
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, transform 0.08s;
+}
+.btn.sm { padding: 4px 9px; font-size: 11px; border-radius: 6px; }
+.btn.primary {
+  background: linear-gradient(180deg, #e2ba64 0%, #b88732 100%);
+  color: #100e09;
+  border-color: #f2cf7e;
+  font-weight: 700;
+}
+.btn.active {
+  background: linear-gradient(180deg, rgba(212, 168, 79, 0.28), rgba(164, 120, 40, 0.18));
+  border-color: var(--primary);
+  color: var(--primary-bright, #f2cf7e);
+}
+.btn.planner-on {
+  background: linear-gradient(180deg, rgba(86, 194, 240, 0.25), rgba(30, 90, 130, 0.2));
+  border-color: var(--accent);
+  color: #b5e8ff;
+}
+.btn:hover { border-color: var(--primary); }
+.toast { font-size: 12px; color: var(--success); font-weight: 600; }
+.share-drawer {
+  margin-top: 10px;
+  background: var(--code-background);
+  border: 1px solid var(--border-gold);
+  border-radius: 8px;
+  padding: 10px;
+  display: none;
+}
+.share-drawer.open { display: block; }
+.share-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 68px;
+  background: transparent;
+  border: none;
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  resize: vertical;
+}
+.section-title {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  margin: 0 0 12px 0;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--primary-bright, #f2cf7e);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.section-title::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(212, 168, 79, 0.45), transparent);
+}
+.score-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+}
+.radar-wrap { flex: 0 0 290px; display: flex; justify-content: center; }
+.bars-wrap { flex: 1 1 300px; display: flex; flex-direction: column; gap: 8px; }
+.bar-row { display: flex; flex-direction: column; gap: 3px; }
+.bar-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+.bar-note { font-size: 11px; color: var(--muted-foreground); }
+.bar-track { height: 7px; background: var(--secondary); border-radius: 999px; overflow: hidden; }
+.bar-fill { height: 100%; background: linear-gradient(90deg, #b88732, #f2cf7e); border-radius: 999px; }
+.gates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.gate {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--secondary);
+}
+.gate.PASS { border-color: rgba(52, 199, 105, 0.55); color: var(--success); }
+.gate.WARN { border-color: rgba(230, 162, 60, 0.65); color: var(--warning); }
+.gate.FAIL { border-color: rgba(224, 82, 82, 0.7); color: var(--destructive); }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.tab {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  border: 1px solid #312d24;
+  border-radius: 7px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tab.active {
+  background: linear-gradient(180deg, #e2ba64 0%, #b88732 100%);
+  color: #100e09;
+  border-color: #f2cf7e;
+  font-weight: 700;
+}
+.sec-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.sec-pill {
+  background: rgba(16, 19, 28, 0.9);
+  color: #a69f90;
+  border: 1px solid #2b2923;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sec-pill.active {
+  background: rgba(212, 168, 79, 0.16);
+  border-color: var(--primary);
+  color: var(--primary-bright, #f2cf7e);
+}
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.stat-box {
+  background: linear-gradient(180deg, #171a26 0%, #10131c 100%);
+  border: 1px solid #2d2a22;
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+.stat-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-foreground); }
+.stat-v { font-size: 14.5px; font-weight: 700; color: var(--foreground); margin-top: 2px; }
+.subpanel {
+  background: rgba(11, 13, 20, 0.78);
+  border: 1px solid #292620;
+  border-radius: 9px;
+  padding: 14px 15px;
+  margin-bottom: 14px;
+}
+.subpanel h4 {
+  font-family: var(--font-display);
+  margin: 0 0 10px 0;
+  font-size: 13.5px;
+  color: var(--primary-bright, #f2cf7e);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px;
+}
+/* In-Game PoE2 Interactive Passive Skill Tree */
+.tree-panel {
+  border-color: var(--border-gold);
+  padding: 14px;
+  background: linear-gradient(180deg, #0d1018 0%, #07080d 100%);
+}
+.tree-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.tree-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tree-search {
+  background: #090b10;
+  color: var(--foreground);
+  border: 1px solid #3a3428;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  width: 175px;
+}
+.tree-search:focus { outline: none; border-color: var(--primary); }
+.tree-slider-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  background: rgba(18, 21, 31, 0.9);
+  border: 1px solid #2c2820;
+  border-radius: 7px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+}
+.tree-slider { flex: 1 1 160px; accent-color: var(--primary); cursor: pointer; }
+.tree-step-lbl { font-size: 12px; font-weight: 600; color: var(--primary-bright, #f2cf7e); min-width: 175px; }
+.tree-canvas-wrap {
+  position: relative;
+  border: 1.5px solid rgba(212, 168, 79, 0.42);
+  border-radius: 8px;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 48%, #131826 0%, #07090f 75%, #040509 100%);
+  box-shadow: inset 0 0 60px rgba(0, 0, 0, 0.78);
+}
+.tree-canvas-wrap.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+}
+.tree-canvas-wrap.is-fullscreen .tree-canvas {
+  flex: 1 1 auto;
+  height: 100%;
+}
+.tree-canvas { width: 100%; height: 540px; display: block; cursor: grab; touch-action: none; }
+.tree-canvas.dragging { cursor: grabbing; }
+.tree-canvas.clickable { cursor: pointer; }
+.tree-hud {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 12;
+}
+.tree-hud-pill {
+  background: rgba(8, 10, 15, 0.86);
+  border: 1px solid rgba(212, 168, 79, 0.42);
+  color: #efe5cf;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  backdrop-filter: blur(4px);
+}
+.tree-hud-pill strong { color: var(--primary-bright, #f2cf7e); }
+.tree-hud-right {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 5px;
+  z-index: 14;
+}
+.tree-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11px;
+  color: #a69f90;
+  padding: 7px 12px;
+  background: rgba(7, 9, 14, 0.92);
+  border-top: 1px solid rgba(212, 168, 79, 0.22);
+}
+.leg-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+/* Authentic PoE2 Obsidian + Gold-Filigree Hover Tooltip */
+.tree-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(14, 16, 23, 0.98) 0%, rgba(8, 9, 14, 0.98) 100%);
+  border: 1.5px solid #c99d49;
+  border-radius: 6px;
+  padding: 0;
+  font-size: 11.5px;
+  color: #c8d6f0;
+  min-width: 210px;
+  max-width: 310px;
+  z-index: 30;
+  display: none;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(0, 0, 0, 0.9);
+  overflow: hidden;
+}
+.tt-head {
+  background: linear-gradient(180deg, rgba(84, 62, 24, 0.72) 0%, rgba(36, 27, 12, 0.88) 100%);
+  border-bottom: 1px solid rgba(212, 168, 79, 0.55);
+  padding: 6px 10px;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: #f7de9c;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.tt-kind { font-family: var(--font-sans); font-size: 10px; font-weight: 700; text-transform: uppercase; color: #d4b982; opacity: 0.9; }
+.tt-body { padding: 7px 10px; display: flex; flex-direction: column; gap: 3px; }
+.tt-stat { color: #9ec0ff; line-height: 1.35; }
+.tt-anoint {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(212, 168, 79, 0.22);
+  font-size: 10.5px;
+  color: #e2c583;
+}
+.tt-req {
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: #f08a65;
+}
+.tt-hint {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10px;
+  color: #9e9788;
+}
+.tree-inspector {
+  margin-top: 8px;
+  background: #0a0c12;
+  border: 1px solid #2e2a21;
+  border-radius: 7px;
+  padding: 9px 12px;
+  font-size: 12px;
+}
+.notable-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+.notable-pill {
+  background: #171b27;
+  border: 1px solid #353027;
+  color: #e6dfc8;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.notable-pill.is-new { border-color: rgba(86, 194, 240, 0.65); color: #8ad8fa; }
+.notable-pill.is-asc { border-color: rgba(212, 168, 79, 0.72); color: #f2cf7e; }
+.notable-pill.selected { background: var(--primary); color: #100e09; border-color: var(--primary-bright); }
+/* In-Game PoE2 Gem Socket Links with Real Art */
+.spirit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  background: rgba(18, 21, 31, 0.92);
+  border: 1px solid #2e2a21;
+  border-radius: 7px;
+  padding: 8px 11px;
+  margin-bottom: 12px;
+}
+.skill-row {
+  background: linear-gradient(180deg, #151926 0%, #0e111a 100%);
+  border: 1px solid #2e2b24;
+  border-left: 3.5px solid var(--primary);
+  border-radius: 9px;
+  padding: 11px 13px;
+  margin-bottom: 10px;
+}
+.skill-row.role-Clear { border-left-color: #38bdf8; }
+.skill-row.role-Boss { border-left-color: #f97316; }
+.skill-row.role-Utility { border-left-color: #b57bff; }
+.skill-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 9px;
+}
+.role-tag {
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(212, 168, 79, 0.14);
+  border: 1px solid rgba(212, 168, 79, 0.45);
+  color: var(--primary-bright, #f2cf7e);
+}
+.skill-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+.gem-socket {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: linear-gradient(180deg, #1b2030 0%, #11141f 100%);
+  border: 1px solid #36332c;
+  border-radius: 8px;
+  padding: 4px 10px 4px 5px;
+  font-size: 12px;
+  color: #efe9dc;
+  cursor: pointer;
+  transition: border-color 0.14s, box-shadow 0.14s, transform 0.08s;
+}
+.gem-socket:hover {
+  border-color: var(--primary);
+  box-shadow: 0 0 12px rgba(212, 168, 79, 0.22);
+}
+.gem-socket.active-gem {
+  font-weight: 700;
+  border-width: 1.5px;
+  padding: 5px 12px 5px 6px;
+  background: linear-gradient(180deg, #22273a 0%, #141826 100%);
+}
+.gem-socket.selected {
+  box-shadow: 0 0 0 1.5px var(--primary-bright), 0 0 14px rgba(212, 168, 79, 0.35);
+}
+.gem-socket.c-str { border-color: rgba(224, 82, 82, 0.7); }
+.gem-socket.c-dex { border-color: rgba(52, 199, 105, 0.7); }
+.gem-socket.c-int { border-color: rgba(86, 194, 240, 0.72); }
+.gem-socket.c-spirit { border-color: rgba(212, 168, 79, 0.85); }
+.gem-socket.c-hyb { border-color: rgba(78, 214, 192, 0.7); }
+.gem-art-wrap {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  border-radius: 6px;
+  background: radial-gradient(circle, #222638 0%, #0b0d14 100%);
+  border: 1.5px solid #4c4637;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-shadow: inset 0 0 8px rgba(0, 0, 0, 0.7);
+}
+.gem-socket.active-gem .gem-art-wrap {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border-radius: 7px;
+}
+.gem-socket.sm-pick .gem-art-wrap {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: 5px;
+}
+.gem-art-wrap.c-str { border-color: #d94c4c; box-shadow: inset 0 0 8px rgba(217, 76, 76, 0.35); }
+.gem-art-wrap.c-dex { border-color: #34c769; box-shadow: inset 0 0 8px rgba(52, 199, 105, 0.35); }
+.gem-art-wrap.c-int { border-color: #4eb8f0; box-shadow: inset 0 0 8px rgba(78, 184, 240, 0.35); }
+.gem-art-wrap.c-spirit { border-color: #e6b84c; box-shadow: inset 0 0 10px rgba(230, 184, 76, 0.45); }
+.gem-art-wrap.c-hyb { border-color: #4cd4be; box-shadow: inset 0 0 8px rgba(76, 212, 190, 0.35); }
+.gem-art-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.gem-tier-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #b7ad9a;
+  background: rgba(8, 10, 16, 0.75);
+  border: 1px solid #353027;
+  border-radius: 4px;
+  padding: 0 4px;
+  margin-left: 2px;
+}
+.gem-tier-tag.lineage {
+  color: #d3a6ff;
+  border-color: rgba(181, 123, 255, 0.6);
+  background: rgba(108, 48, 180, 0.25);
+}
+.sock-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  flex: 0 0 10px;
+}
+.sock-dot.c-str { background: #ef4444; }
+.sock-dot.c-dex { background: #22c55e; }
+.sock-dot.c-int { background: #38bdf8; }
+.sock-dot.c-spirit { background: #f59e0b; }
+.sock-dot.c-hyb { background: #2dd4bf; }
+.link-bar {
+  display: inline-block;
+  width: 16px;
+  height: 4px;
+  background: linear-gradient(90deg, #75531d, #f2cf7e, #75531d);
+  border-top: 1px solid rgba(255, 240, 190, 0.55);
+  border-bottom: 1px solid rgba(30, 20, 8, 0.9);
+  border-radius: 2px;
+  box-shadow: 0 0 6px rgba(212, 168, 79, 0.4);
+}
+.gem-detail-box {
+  margin-top: 10px;
+  background: linear-gradient(180deg, #11141e 0%, #090b10 100%);
+  border: 1px solid var(--border-gold);
+  border-radius: 8px;
+  padding: 10px 13px;
+  font-size: 12px;
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.gem-detail-art {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  border-radius: 8px;
+  border: 1.5px solid var(--primary);
+  background: #0a0c12;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.skill-note { font-size: 11.5px; color: #a8a193; margin-top: 7px; }
+/* Checklist, Gear & Notes */
+.gem-chip {
+  display: inline-block;
+  background: var(--secondary);
+  border: 1px solid #353027;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  margin: 2px 4px 2px 0;
+}
+.gem-chip.main { border-color: var(--primary); color: var(--primary-bright); font-weight: 600; }
+.stat-pill {
+  display: inline-block;
+  background: #171a26;
+  border: 1px solid #2e2b24;
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 11px;
+  margin: 1px 3px 1px 0;
+}
+.chk-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid #23201b;
+  font-size: 12px;
+}
+.chk-item:last-child { border-bottom: none; }
+.chk-ready {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  margin-bottom: 8px;
+  background: var(--secondary);
+  border: 1px solid var(--border);
+}
+.chk-ready.ready { border-color: var(--success); color: var(--success); }
+.chk-ready.pending { border-color: var(--warning); color: var(--warning); }
+table.gear-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.gear-tbl th, table.gear-tbl td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid #25221d;
+  vertical-align: top;
+}
+table.gear-tbl th { color: #b8aa8b; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+ul.clean { margin: 0; padding-left: 18px; font-size: 12px; }
+ul.clean li { margin-bottom: 5px; }
+/* Step-by-Step Leveling Walkthrough */
+.lvl-progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--card);
+  border: 1px solid #2e2b24;
+  border-radius: 7px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.lvl-step {
+  background: linear-gradient(180deg, #141723 0%, #0e1119 100%);
+  border: 1px solid #2a2720;
+  border-left: 4px solid #595244;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 9px;
+}
+.lvl-step.next-up {
+  border-color: rgba(212, 168, 79, 0.55);
+  border-left-color: var(--primary);
+  box-shadow: 0 0 0 1px rgba(212, 168, 79, 0.16);
+}
+.lvl-step.done { opacity: 0.68; border-left-color: var(--success); }
+.lvl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.lvl-badge {
+  background: rgba(212, 168, 79, 0.14);
+  border: 1px solid var(--primary);
+  color: var(--primary-bright, #f2cf7e);
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 800;
+}
+.lvl-zone { font-size: 11px; color: var(--muted-foreground); }
+.lvl-next-pill {
+  background: rgba(212, 168, 79, 0.16);
+  border: 1px solid var(--primary);
+  color: var(--primary-bright, #f2cf7e);
+  border-radius: 4px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  margin-left: auto;
+}
+.lvl-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.lvl-picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.lvl-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 12px; }
+.lvl-lbl {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #9e9684;
+  min-width: 96px;
+}
+.lvl-chip {
+  display: inline-block;
+  background: var(--secondary);
+  border: 1px solid #343027;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.gem-order-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(212, 168, 79, 0.22);
+  border: 1px solid rgba(212, 168, 79, 0.72);
+  color: var(--primary-bright, #f2cf7e);
+  flex: 0 0 16px;
+}
+.skill-note-fold { margin-top: 6px; font-size: 11.5px; color: #a8a193; }
+.skill-note-fold summary { cursor: pointer; color: #9c9586; font-size: 11px; list-style: none; display: inline-block; }
+.skill-note-fold summary::-webkit-details-marker { display: none; }
+.skill-note-fold[open] summary { color: var(--primary-bright, #f2cf7e); margin-bottom: 3px; }
+/* Easy Upgrades + Gear Slot Cards */
+.easy-upg-box {
+  background: linear-gradient(90deg, rgba(212, 168, 79, 0.12) 0%, rgba(18, 21, 31, 0.92) 100%);
+  border: 1px solid rgba(212, 168, 79, 0.42);
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+}
+.easy-upg-title {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--primary-bright, #f2cf7e);
+  margin-bottom: 6px;
+}
+.easy-upg-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.easy-upg-pill {
+  background: rgba(12, 14, 22, 0.85);
+  border: 1px solid #3c3425;
+  color: #efe5cf;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.gear-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 9px;
+}
+.gear-card {
+  background: linear-gradient(180deg, #151824 0%, #0e111a 100%);
+  border: 1px solid #2d2922;
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gear-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.gear-slot-lbl {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--primary-bright, #f2cf7e);
+}
+.gear-base-lbl {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f0eadc;
+  text-align: right;
+}
+.gear-stats-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.gear-rune-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #b4aa96;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+/* Collapsible Deep-Dive Cards */
+details.fold-card {
+  background: linear-gradient(180deg, rgba(20, 23, 34, 0.92) 0%, rgba(12, 14, 21, 0.96) 100%);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 18px;
+  margin-bottom: 12px;
+}
+details.fold-card[open] { padding-bottom: 16px; }
+details.fold-card > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--primary-bright, #f2cf7e);
+}
+details.fold-card > summary::-webkit-details-marker { display: none; }
+.fold-summary-meta {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #a69f90;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.fold-inner { margin-top: 14px; }
+.lvl-toggle-btn {
+  margin-left: auto;
+  background: transparent;
+  border: 1px solid #353027;
+  color: #a8a090;
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.lvl-toggle-btn:hover { border-color: var(--primary); color: var(--primary-bright); }
+.lvl-step.collapsed .lvl-details { display: none; }
+.lvl-picks-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  margin-top: 6px;
+}
+.lvl-details {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.hidden { display: none !important; }
+
+
+.viewer-bar {
+  max-width: 1140px;
+  margin: 0 auto 12px auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-gold);
+  background: linear-gradient(180deg, rgba(23,26,38,0.96), rgba(12,14,22,0.96));
+}
+.viewer-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--primary-bright, #f2cf7e);
+  letter-spacing: 0.04em;
+  text-decoration: none;
+}
+.viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.landing-wrap {
+  max-width: 880px;
+  margin: 24px auto;
+}
+.paste-box {
+  width: 100%;
+  min-height: 112px;
+  background: #090b12;
+  color: var(--foreground);
+  border: 1px solid #353129;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  resize: vertical;
+  margin-bottom: 10px;
+}
+.paste-box:focus { outline: none; border-color: var(--primary); }
+.featured-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.feat-card {
+  display: block;
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px 14px;
+  background: linear-gradient(180deg, #151824, #0d0f18);
+  color: var(--foreground);
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+.feat-card:hover { border-color: var(--primary); transform: translateY(-1px); }
+.feat-title { font-family: var(--font-display); font-size: 15px; font-weight: 700; color: var(--primary-bright, #f2cf7e); margin-bottom: 4px; }
+.feat-sub { font-size: 12px; color: var(--muted-foreground); margin-bottom: 8px; line-height: 1.4; }
+.err-banner {
+  margin: 10px 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239,68,68,0.55);
+  background: rgba(239,68,68,0.12);
+  color: #fecaca;
+  font-size: 12.5px;
+  display: none;
+}
+.loading-banner {
+  max-width: 720px;
+  margin: 40px auto;
+  text-align: center;
+  padding: 24px;
+  border: 1px solid var(--border-gold);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--primary-bright, #f2cf7e);
+  font-size: 14px;
+}
+
+</style>
+</head>
+<body>
+<div class="viewer-bar" id="viewerBar">
+  <a class="viewer-brand" href="./" id="viewerHomeLink">POE2 PATCH 1.0 BUILD VIEWER</a>
+  <div class="viewer-actions">
+    <button type="button" class="btn sm" id="btnTogglePaste" style="display:none;">Load Another Guide</button>
+    <a class="btn sm" href="https://github.com/2kew/poe2-theorycraft-mcp" target="_blank" rel="noopener">GitHub / MCP</a>
+  </div>
+</div>
+
+<div id="loadingBox" class="loading-banner" style="display:none;">Loading Patch 1.0 passive tree &amp; build guide...</div>
+
+<div id="landingRoot" class="landing-wrap">
+  <div class="card hero-card">
+    <h1 class="title" style="margin-bottom:6px;">PoE2 Patch 1.0 Interactive Build Viewer</h1>
+    <p class="subtitle" style="margin-bottom:10px;max-width:100%;">
+      Zero-backend shareable viewer for <strong>poe2-theorycraft-mcp</strong>. Open any <code>#POE2VIEW1:</code> / <code>#POE2GUIDE1:</code> link or paste a code from Antigravity, Claude, ChatGPT, or Codex below.
+    </p>
+    <textarea id="pasteInput" class="paste-box" placeholder="Paste a POE2GUIDE1:... or POE2VIEW1:... code (or a full agent share message)..."></textarea>
+    <div id="errBanner" class="err-banner"></div>
+    <div class="toolbar">
+      <button type="button" class="btn primary" id="btnOpenPaste">Open Interactive Guide</button>
+      <button type="button" class="btn" id="btnMakeLink">Copy Shareable Public Link</button>
+      <span class="toast" id="landingToast"></span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="section-title">Featured Patch 1.0 Guides</div>
+    <div id="featuredGrid" class="featured-grid"></div>
+  </div>
+</div>
+
+<div id="guideMount" style="display:none;"></div>
+
+<script>
+(function() {
+  const GUIDE_MARKUP_TEMPLATE = "<div class=\"outer\">\n  <div class=\"card hero-card\">\n    <div class=\"hero\">\n      <div>\n        <h1 class=\"title\">__TITLE_ESC__</h1>\n        <p class=\"subtitle\">__SUBTITLE_ESC__</p>\n        __HERO_MECHANIC_HTML__\n        <div class=\"badges\">\n          <span class=\"badge accent\">Patch __PATCH_ESC__</span>\n          <span class=\"badge\">__CLASS_ESC__ &rarr; __ASC_ESC__</span>\n          <span class=\"badge\">Budget: __BUDGET_ESC__</span>\n          __PIVOT_BADGE__\n          __TAGS_HTML__\n        </div>\n      </div>\n      <div class=\"grade-box\">\n        <div class=\"grade-letter\">__GRADE_ESC__</div>\n        <div class=\"grade-sub\">__OVERALL_SCORE__ / 10 Feel</div>\n      </div>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn primary\" id=\"btnCopyPob\" type=\"button\">Copy PoB2 Code</button>\n      <button class=\"btn\" id=\"btnCopyPublicUrl\" type=\"button\">Copy Public Link</button>\n      <button class=\"btn\" id=\"btnShareAgent\" type=\"button\">Share to Agent (Copy POE2GUIDE1)</button>\n      <button class=\"btn\" id=\"btnResetProgress\" type=\"button\">Reset Checklists</button>\n      <span class=\"toast\" id=\"toastMsg\"></span>\n    </div>\n    <div class=\"share-drawer\" id=\"shareDrawer\">\n      <div style=\"font-size:11px;color:var(--muted-foreground);margin-bottom:4px;\">Paste this into any PoE2-MCP agent (or send to a friend) to load the full guide &amp; live PoB2 stages:</div>\n      <textarea class=\"share-textarea\" id=\"shareBox\" readonly></textarea>\n    </div>\n  </div>\n\n  <div class=\"card\">\n    <div class=\"section-title\" id=\"mainSectionTitle\">__MAIN_SECTION_TITLE__</div>\n    <div class=\"tabs\" id=\"stageTabs\"></div>\n    <div class=\"sec-pills\" id=\"sectionPills\"></div>\n    <div id=\"stageBody\"></div>\n  </div>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Build Feel Scorecard &amp; Gates</span>\n      <span class=\"fold-summary-meta\">\n        <span class=\"badge accent\">__GRADE_ESC__ (__OVERALL_SCORE__/10)</span>\n        <span>Click to expand radar &amp; playability gates &#9662;</span>\n      </span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div class=\"score-grid\">\n        <div class=\"radar-wrap\">__RADAR_SVG__</div>\n        <div class=\"bars-wrap\">__BARS_HTML__</div>\n      </div>\n      <div style=\"margin-top:8px;font-size:12px;color:var(--muted-foreground);\">__VERDICT_ESC__</div>\n      <div class=\"gates\">__GATES_HTML__</div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Deep Dive: Mechanics, Pros &amp; Cons</span>\n      <span class=\"fold-summary-meta\">Optional math &amp; tradeoffs &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <p style=\"margin:0 0 10px 0;font-size:12.5px;color:#c9c2b2;\">__OVERVIEW_ESC__</p>\n      <div class=\"two-col\">\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Mechanic Proof</h4>\n          <ul class=\"clean\">__MECH_LI__</ul>\n        </div>\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Pros &amp; Cons</h4>\n          <ul class=\"clean\">\n            __PROS_LI__\n            __CONS_LI__\n          </ul>\n        </div>\n      </div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>2-Minute In-Game Verification Tracker</span>\n      <span class=\"fold-summary-meta\">Optional mechanic checks &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div id=\"verifyList\"></div>\n    </div>\n  </details>\n</div>";
+  const PUBLIC_BASE_URL = "https://2kew.github.io/poe2-theorycraft-mcp/";
+  const CODE_RE = /POE2(GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)/;
+  const RADAR_AXES = [
+    ["clear_speed", "Clear"],
+    ["boss_dps", "Boss"],
+    ["survivability", "Defense"],
+    ["recovery_sustain", "Sustain"],
+    ["button_comfort", "Comfort"],
+    ["budget_accessibility", "Budget"]
+  ];
+
+  let cachedTree = null;
+  let cachedGems = null;
+
+  function escHtml(s) {
+    return String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function showErr(msg) {
+    const el = document.getElementById("errBanner");
+    if (!el) return;
+    if (!msg) { el.style.display = "none"; el.textContent = ""; return; }
+    el.textContent = msg;
+    el.style.display = "block";
+  }
+
+  function base64UrlToBytes(b64u) {
+    let b64 = b64u.replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  function bytesToBase64Url(bytes) {
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  async function zlibInflate(bytes) {
+    const tryFmt = async (fmt) => {
+      const ds = new DecompressionStream(fmt);
+      const writer = ds.writable.getWriter();
+      writer.write(bytes);
+      writer.close();
+      const buf = await new Response(ds.readable).arrayBuffer();
+      return new TextDecoder("utf-8").decode(buf);
+    };
+    try { return await tryFmt("deflate"); }
+    catch (e) { return await tryFmt("deflate-raw"); }
+  }
+
+  async function zlibDeflate(str) {
+    const bytes = new TextEncoder().encode(str);
+    const cs = new CompressionStream("deflate");
+    const writer = cs.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const buf = await new Response(cs.readable).arrayBuffer();
+    return new Uint8Array(buf);
+  }
+
+  async function decodeGuideToken(text) {
+    const m = CODE_RE.exec(String(text || "").trim());
+    if (!m) throw new Error("No valid POE2GUIDE1: or POE2VIEW1: code found.");
+    const rawBytes = base64UrlToBytes(m[2]);
+    const jsonStr = await zlibInflate(rawBytes);
+    const spec = JSON.parse(jsonStr);
+    return { kind: m[1], token: "POE2" + m[1] + "1:" + m[2], spec };
+  }
+
+  async function encodeCompactViewToken(spec) {
+    const clone = JSON.parse(JSON.stringify(spec));
+    (clone.stages || []).forEach(st => {
+      if (st.live_stats && typeof st.live_stats === "object") {
+        delete st.live_stats.skills;
+        delete st.live_stats.equipment;
+        delete st.live_stats.inferred_base_flags;
+      }
+      st.pob_code = "";
+    });
+    const deflated = await zlibDeflate(JSON.stringify(clone));
+    return "POE2VIEW1:" + bytesToBase64Url(deflated);
+  }
+
+  async function decodePobNodeAndAttr(pobCode) {
+    if (!pobCode || !String(pobCode).trim()) return { nodes: [], attrs: {} };
+    try {
+      const xml = await zlibInflate(base64UrlToBytes(String(pobCode).trim()));
+      const nodes = [];
+      const nm = /<Spec\b[^>]*\bnodes="([^"]*)"/i.exec(xml);
+      if (nm) {
+        nm[1].split(",").forEach(t => {
+          const s = t.trim();
+          if (/^\d+$/.test(s)) nodes.push(Number(s));
+        });
+      }
+      const attrs = {};
+      const am = /<AttributeOverride\b([^>]*)\/?>/i.exec(xml);
+      if (am) {
+        const cmap = { dexNodes: "D", intNodes: "I", strNodes: "S" };
+        const re = /(dexNodes|intNodes|strNodes)="([^"]*)"/g;
+        let pm;
+        while ((pm = re.exec(am[1])) !== null) {
+          const code = cmap[pm[1]];
+          pm[2].split(",").forEach(t => {
+            const s = t.trim();
+            if (/^\d+$/.test(s)) attrs[s] = code;
+          });
+        }
+      }
+      return { nodes, attrs };
+    } catch (e) {
+      return { nodes: [], attrs: {} };
+    }
+  }
+
+  async function ensureStaticData() {
+    const [t, g] = await Promise.all([
+      cachedTree ? Promise.resolve(cachedTree) : fetch("./data/tree_1_0.json").then(r => r.json()),
+      cachedGems ? Promise.resolve(cachedGems) : fetch("./data/gem_meta.json").then(r => r.json())
+    ]);
+    cachedTree = t;
+    cachedGems = g;
+    return { treeDb: t, gemDb: g };
+  }
+
+  function buildRadarSvg(scores) {
+    const cx = 160, cy = 110, r = 68, n = RADAR_AXES.length;
+    const rings = [0.25, 0.5, 0.75, 1.0].map(frac => {
+      const pts = [];
+      for (let i = 0; i < n; i++) {
+        const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+        pts.push((cx + r * frac * Math.cos(ang)).toFixed(1) + "," + (cy + r * frac * Math.sin(ang)).toFixed(1));
+      }
+      return '<polygon points="' + pts.join(" ") + '" fill="none" stroke="var(--border)" stroke-width="1" opacity="0.65"/>';
+    });
+    const spokes = [], labels = [], dataPts = [], dots = [];
+    RADAR_AXES.forEach(([key, label], i) => {
+      const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+      spokes.push('<line x1="' + cx + '" y1="' + cy + '" x2="' + (cx + r * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r * Math.sin(ang)).toFixed(1) + '" stroke="var(--border)" stroke-width="1" opacity="0.65"/>');
+      const val = Number((scores && scores[key] && scores[key].score) || 0);
+      const frac = Math.max(0.05, Math.min(1.0, val / 10.0));
+      const dx = (cx + r * frac * Math.cos(ang)).toFixed(1);
+      const dy = (cy + r * frac * Math.sin(ang)).toFixed(1);
+      dataPts.push(dx + "," + dy);
+      dots.push('<circle cx="' + dx + '" cy="' + dy + '" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>');
+      const lx = (cx + (r + 14) * Math.cos(ang)).toFixed(1);
+      const ly = (cy + (r + 16) * Math.sin(ang) + 4).toFixed(1);
+      const anchor = Math.cos(ang) > 0.35 ? "start" : (Math.cos(ang) < -0.35 ? "end" : "middle");
+      labels.push('<text x="' + lx + '" y="' + ly + '" text-anchor="' + anchor + '" fill="var(--foreground)" font-size="11" font-weight="600">' + escHtml(label) + ' ' + val.toFixed(1) + '</text>');
+    });
+    return '<svg viewBox="0 0 320 220" width="320" height="220" role="img" aria-label="Build feel radar">' +
+      rings.join("") + spokes.join("") +
+      '<polygon points="' + dataPts.join(" ") + '" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>' +
+      dots.join("") + labels.join("") + '</svg>';
+  }
+
+  async function buildTreePayloadForSpec(spec, treeDb) {
+    const mainNodesById = new Map();
+    (treeDb.main.nodes || []).forEach(r => mainNodesById.set(r[0], r));
+    const ascNodesById = new Map();
+    const nodeAscMap = new Map();
+    Object.entries(treeDb.ascendancies || {}).forEach(([aname, aobj]) => {
+      (aobj.nodes || []).forEach(r => {
+        ascNodesById.set(r[0], r);
+        nodeAscMap.set(r[0], aname);
+      });
+    });
+
+    const classStartId = (treeDb.classStarts || {})[spec.base_class] || null;
+    const neededAscs = new Set();
+    if (spec.ascendancy && spec.ascendancy !== "None") neededAscs.add(spec.ascendancy);
+    if (spec.endgame_pivot_ascendancy && spec.endgame_pivot_ascendancy !== "None") neededAscs.add(spec.endgame_pivot_ascendancy);
+
+    const stageOut = [];
+    let prevMainSet = new Set();
+
+    for (const st of (spec.stages || [])) {
+      const ch = (st.live_stats && st.live_stats.character) || {};
+      let alloc = (ch.allocated_node_ids || []).map(Number).filter(id => mainNodesById.has(id) || ascNodesById.has(id));
+      let attrMap = Object.assign({}, st.attr_overrides || {});
+      if ((!alloc.length || !Object.keys(attrMap).length) && st.pob_code) {
+        const dec = await decodePobNodeAndAttr(st.pob_code);
+        if (!alloc.length) alloc = dec.nodes.filter(id => mainNodesById.has(id) || ascNodesById.has(id));
+        if (!Object.keys(attrMap).length) attrMap = dec.attrs;
+      }
+      const mainAlloc = [];
+      const ascAlloc = [];
+      let ascName = (ch.ascendancy_name && ch.ascendancy_name !== "None") ? ch.ascendancy_name : "";
+      alloc.forEach(nid => {
+        if (nodeAscMap.has(nid)) {
+          ascAlloc.push(nid);
+          if (!ascName) ascName = nodeAscMap.get(nid);
+          neededAscs.add(nodeAscMap.get(nid));
+        } else if (mainNodesById.has(nid)) {
+          mainAlloc.push(nid);
+        }
+      });
+      if (ascName) neededAscs.add(ascName);
+
+      const newInStage = mainAlloc.filter(id => !prevMainSet.has(id));
+      const notables = [];
+      mainAlloc.forEach(nid => {
+        const r = mainNodesById.get(nid);
+        if (r && (r[3] === 2 || r[3] === 3 || r[3] === 4)) {
+          notables.push({ id: nid, name: r[4] || (r[3] === 4 ? "Jewel Socket" : ""), kind: r[3], asc: "", isNew: !prevMainSet.has(nid) });
+        }
+      });
+      ascAlloc.forEach(nid => {
+        const r = ascNodesById.get(nid);
+        if (r && (r[3] === 2 || r[3] === 3)) {
+          notables.push({ id: nid, name: r[4] || "", kind: r[3], asc: ascName, isNew: true });
+        }
+      });
+      mainAlloc.forEach(id => prevMainSet.add(id));
+
+      const mainPaid = mainAlloc.filter(id => id !== classStartId).length;
+      const ascStartId = ascName ? ((treeDb.ascStarts || {})[ascName] || null) : null;
+      const ascPaid = ascAlloc.filter(id => id !== ascStartId).length;
+
+      stageOut.push({
+        allocated: mainAlloc,
+        order: (st.allocation_order && st.allocation_order.length) ? st.allocation_order : mainAlloc,
+        newInStage,
+        paidCount: mainPaid,
+        ascName,
+        ascAllocated: ascAlloc,
+        ascOrder: ascAlloc,
+        ascPaidCount: ascPaid,
+        attrMap,
+        notables
+      });
+    }
+
+    const ascOut = {};
+    neededAscs.forEach(a => {
+      if (treeDb.ascendancies && treeDb.ascendancies[a]) ascOut[a] = treeDb.ascendancies[a];
+    });
+
+    return {
+      orbitRadii: treeDb.orbitRadii || [],
+      baseClass: spec.base_class || "Shadow",
+      classStartId,
+      frameSprites: treeDb.frameSprites || {},
+      spriteIcons: treeDb.spriteIcons || [],
+      main: treeDb.main,
+      ascendancies: ascOut,
+      stages: stageOut
+    };
+  }
+
+  function buildGemMetaForSpec(spec, gemDb) {
+    const out = {};
+    const normMap = new Map();
+    Object.keys(gemDb).forEach(k => normMap.set(k.toLowerCase(), k));
+    const addGem = (raw) => {
+      const g = String(raw || "").trim();
+      if (!g || out[g]) return;
+      if (gemDb[g]) { out[g] = gemDb[g]; return; }
+      const low = g.toLowerCase();
+      if (normMap.has(low)) { out[g] = gemDb[normMap.get(low)]; return; }
+      const clean = g.split(/\s*(?:->|\u2192)\s*/).pop().replace(/\s*\([^)]*\)\s*/g, "").trim();
+      if (gemDb[clean]) { out[g] = gemDb[clean]; out[clean] = gemDb[clean]; return; }
+      if (normMap.has(clean.toLowerCase())) {
+        const hit = gemDb[normMap.get(clean.toLowerCase())];
+        out[g] = hit; out[clean] = hit; return;
+      }
+      out[g] = { color: "hyb", type: "", spirit: 0, mana: 0, tags: "", desc: "", matched: "", iconUrl: "", tier: 0, lineage: false };
+    };
+    (spec.stages || []).forEach(st => {
+      (st.skills || []).forEach(sk => (sk.gems || []).forEach(addGem));
+      (st.leveling_steps || []).forEach(lv => (lv.uncut_picks || []).forEach(addGem));
+    });
+    return out;
+  }
+
+  function runGuideEngine(DATA) {
+    const TREE = DATA.tree || { orbitRadii: [], main: { nodes: [], edges: [] }, ascendancies: {}, stages: [] };
+  const GEM_META = DATA.gemMeta || {};
+  function isLevelingStage(st) {
+    if (!st) return false;
+    const t = String(st.stage_type || "").toLowerCase();
+    return /campaign|level|act/.test(t);
+  }
+  let activeIdx = 0;
+  let activeSection = "all";
+  let roleFilter = "all";
+  let selectedGemKey = null;
+  let expandedSteps = {};    // stepId -> bool
+  let expandAllSteps = false;
+
+  // Interactive Passive Tree state (with PoE2 sprite sheets + click-to-allocate planner)
+  let treeViewMode = "main"; // "main" | "asc:<Name>"
+  let treeStep = null;       // null = full stage order length
+  let treeSearch = "";
+  let selectedNodeId = null;
+  let hoveredNodeId = null;
+  let hoverPathIds = [];
+  let treeFullscreen = false;
+  let customTrees = {};      // key -> { activeSet: Set, attrMap: {} }
+  let cam = { x: 0, y: 0, zoom: 0.24 };
+  let nodeMap = new Map();
+  let adjMap = new Map();
+  let screenNodes = [];
+
+  // Load real PoE2 sprite sheets (frame.webp, skills.webp, class medallion)
+  const ASSETS = DATA.treeAssets || {};
+  const SPR = { frame: null, skills: null, classBg: null };
+  function loadSprite(url, key, fallbackUrl) {
+    if (!url && !fallbackUrl) return;
+    const img = new Image();
+    img.onload = () => { SPR[key] = img; drawTree(); };
+    img.onerror = () => {
+      if (fallbackUrl && img.src !== fallbackUrl) {
+        img.onerror = null;
+        img.src = fallbackUrl;
+      }
+    };
+    img.src = url || fallbackUrl;
+  }
+  loadSprite(ASSETS.frameDataUri || ASSETS.frameUrl, "frame", ASSETS.frameUrl);
+  loadSprite(ASSETS.skillsDataUri || ASSETS.skillsUrl, "skills", ASSETS.skillsUrl);
+  loadSprite(ASSETS.classBgDataUri || ASSETS.classBgUrl, "classBg", ASSETS.classBgUrl);
+
+  const tabsEl = document.getElementById("stageTabs");
+  const secEl = document.getElementById("sectionPills");
+  const bodyEl = document.getElementById("stageBody");
+  const verifyEl = document.getElementById("verifyList");
+  const toastEl = document.getElementById("toastMsg");
+  const shareDrawer = document.getElementById("shareDrawer");
+  const shareBox = document.getElementById("shareBox");
+  shareBox.value = DATA.agentSnippet;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    setTimeout(() => { if (toastEl.textContent === msg) toastEl.textContent = ""; }, 3000);
+  }
+
+  async function copyText(txt, label) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(txt);
+        showToast("Copied " + label + "!");
+        return true;
+      }
+    } catch (e) {}
+    shareDrawer.classList.add("open");
+    shareBox.value = txt;
+    shareBox.focus();
+    shareBox.select();
+    try {
+      document.execCommand("copy");
+      showToast("Copied " + label + "!");
+      return true;
+    } catch (e2) {
+      showToast("Opened text box below to copy " + label);
+      return false;
+    }
+  }
+
+  document.getElementById("btnShareAgent").addEventListener("click", () => {
+    shareDrawer.classList.toggle("open");
+    copyText(DATA.agentSnippet, "agent share code");
+  });
+
+  document.getElementById("btnCopyPublicUrl")?.addEventListener("click", () => {
+    if (DATA.shareUrl) {
+      copyText(DATA.shareUrl, "public web link");
+    } else {
+      showToast("No public link available");
+    }
+  });
+
+  document.getElementById("btnCopyPob").addEventListener("click", () => {
+    const st = DATA.stages[activeIdx];
+    if (st && st.pob_code) {
+      copyText(st.pob_code, st.label + " PoB2 code");
+    } else {
+      showToast("No PoB2 code on this stage");
+    }
+  });
+
+  document.getElementById("btnResetProgress").addEventListener("click", () => {
+    try {
+      Object.keys(localStorage).forEach(k => {
+        if (k.startsWith("poe2guide:" + DATA.slug + ":")) localStorage.removeItem(k);
+      });
+    } catch (e) {}
+    renderStage();
+    renderVerify();
+    showToast("Progress reset");
+  });
+
+  function lsGet(key) {
+    try { return localStorage.getItem(key) === "1"; } catch (e) { return false; }
+  }
+  function lsSet(key, val) {
+    try { localStorage.setItem(key, val ? "1" : "0"); } catch (e) {}
+  }
+  function fmtNum(n) {
+    if (n === undefined || n === null || isNaN(n)) return "0";
+    const num = Number(n);
+    if (num >= 1000000) return (num / 1000000).toFixed(2) + "M";
+    if (num >= 1000) return (num / 1000).toFixed(1) + "K";
+    return Math.round(num).toLocaleString();
+  }
+  function esc(s) {
+    return String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  function renderTabs() {
+    const copyBtn = document.getElementById("btnCopyPob");
+    const cur = DATA.stages[activeIdx];
+    if (copyBtn) {
+      copyBtn.style.display = (cur && cur.pob_code) ? "inline-flex" : "none";
+      copyBtn.textContent = (DATA.stages.length > 1 && cur && cur.label)
+        ? ("Copy " + cur.label + " PoB2 Code")
+        : "Copy PoB2 Code";
+    }
+    if (DATA.stages.length <= 1) {
+      tabsEl.innerHTML = "";
+      tabsEl.style.display = "none";
+      return;
+    }
+    tabsEl.style.display = "flex";
+    tabsEl.innerHTML = DATA.stages.map((st, idx) =>
+      '<button type="button" class="tab ' + (idx === activeIdx ? "active" : "") + '" data-idx="' + idx + '">' +
+      esc(st.label) + (st.level_range ? ' (' + esc(st.level_range) + ')' : '') + '</button>'
+    ).join("");
+    tabsEl.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeIdx = Number(btn.getAttribute("data-idx"));
+        treeStep = null;
+        selectedNodeId = null;
+        selectedGemKey = null;
+        const ts = TREE.stages[activeIdx];
+        if (treeViewMode.startsWith("asc:") && ts && ts.ascName && !TREE.ascendancies[treeViewMode.slice(4)]) {
+          treeViewMode = "main";
+        }
+        renderTabs();
+        renderSectionPills();
+        renderStage(true);
+      });
+    });
+  }
+
+  function renderSectionPills() {
+    const curStage = DATA.stages[activeIdx];
+    const hasSteps = !!(curStage && curStage.leveling_steps && curStage.leveling_steps.length);
+    const stepPillLabel = isLevelingStage(curStage) ? "Step-by-Step Leveling" : "Upgrade Roadmap";
+    if (!hasSteps && activeSection === "leveling") activeSection = "all";
+    const secs = [["all", "Quick Guide"]];
+    secs.push(
+      ["tree", "Passive Tree"],
+      ["skills", "Skills & Order"],
+      ["gear", "Equip & Upgrades"]
+    );
+    if (hasSteps) secs.push(["leveling", stepPillLabel]);
+    secs.push(["checklist", "Checklist"]);
+    secEl.innerHTML = secs.map(([k, lbl]) =>
+      '<button type="button" class="sec-pill ' + (activeSection === k ? "active" : "") + '" data-sec="' + k + '">' + esc(lbl) + '</button>'
+    ).join("");
+    secEl.querySelectorAll(".sec-pill").forEach(b => {
+      b.addEventListener("click", () => {
+        activeSection = b.getAttribute("data-sec");
+        renderSectionPills();
+        renderStage(true);
+      });
+    });
+  }
+
+  function buildActiveGraph() {
+    nodeMap = new Map();
+    adjMap = new Map();
+    let src = TREE.main || { nodes: [], edges: [] };
+    if (treeViewMode.startsWith("asc:")) {
+      const aname = treeViewMode.slice(4);
+      src = (TREE.ascendancies && TREE.ascendancies[aname]) || { nodes: [], edges: [] };
+    }
+    const iconTable = TREE.spriteIcons || [];
+    const nodes = (src.nodes || []).map(arr => {
+      const icIdx = (arr.length > 6 && typeof arr[6] === "number") ? arr[6] : -1;
+      const extra = (arr.length > 7 && arr[7] && typeof arr[7] === "object") ? arr[7] : null;
+      const obj = {
+        id: arr[0],
+        x: arr[1],
+        y: arr[2],
+        kind: arr[3],
+        name: arr[4] || "",
+        stats: arr[5] || [],
+        icRect: (icIdx >= 0 && icIdx < iconTable.length) ? iconTable[icIdx] : null,
+        anoint: extra && extra.anoint ? extra.anoint : null,
+        req: extra && extra.req ? extra.req : null,
+      };
+      nodeMap.set(obj.id, obj);
+      adjMap.set(obj.id, []);
+      return obj;
+    });
+    (src.edges || []).forEach(e => {
+      if (adjMap.has(e[0]) && adjMap.has(e[1])) {
+        adjMap.get(e[0]).push(e[1]);
+        adjMap.get(e[1]).push(e[0]);
+      }
+    });
+    return { nodes, edges: src.edges || [] };
+  }
+
+  function treeCustomKey() {
+    return activeIdx + ":" + treeViewMode;
+  }
+
+  function getActiveTreeState() {
+    const ts = (TREE.stages && TREE.stages[activeIdx]) || {
+      allocated: [], order: [], newInStage: [], ascName: "", ascAllocated: [], ascOrder: [], attrMap: {}, notables: []
+    };
+    const isAsc = treeViewMode.startsWith("asc:");
+    const fullOrder = isAsc
+      ? (ts.ascName === treeViewMode.slice(4) ? (ts.ascOrder || []) : [])
+      : (ts.order || []);
+    const ascMeta = isAsc ? (TREE.ascendancies && TREE.ascendancies[treeViewMode.slice(4)]) : null;
+    const freeStartId = isAsc ? (ascMeta ? ascMeta.startId : null) : TREE.classStartId;
+    const hasStart = (freeStartId != null) && (fullOrder.includes(freeStartId) || nodeMap.has(freeStartId));
+    const paidOrder = (freeStartId != null)
+      ? fullOrder.filter(id => id !== freeStartId)
+      : fullOrder.slice();
+    const maxStep = paidOrder.length;
+    const curStep = (treeStep === null || treeStep > maxStep) ? maxStep : Math.max(0, treeStep);
+    const guideActiveIds = (hasStart && freeStartId != null ? [freeStartId] : []).concat(paidOrder.slice(0, curStep));
+    const guideSet = new Set(guideActiveIds);
+
+    const cKey = treeCustomKey();
+    const custom = customTrees[cKey];
+    const isCustom = !!custom;
+    const activeSet = isCustom ? custom.activeSet : guideSet;
+    const attrMap = isCustom ? custom.attrMap : (ts.attrMap || {});
+    const newSet = new Set(isAsc ? (ts.ascAllocated || []) : (ts.newInStage || []));
+
+    // Compute live allocated paid point count + attribute choice counts
+    let paidUsed = 0;
+    let strAdd = 0, dexAdd = 0, intAdd = 0;
+    activeSet.forEach(nid => {
+      const nd = nodeMap.get(nid);
+      if (!nd || nd.kind === 5 || nd.kind === 6) return;
+      paidUsed++;
+      if (nd.kind === 1) {
+        const ac = attrMap[String(nid)];
+        if (ac === "S") strAdd += 5;
+        else if (ac === "D") dexAdd += 5;
+        else if (ac === "I") intAdd += 5;
+      }
+    });
+
+    return {
+      ts,
+      isAsc,
+      isCustom,
+      order: fullOrder,
+      paidOrder,
+      freeStartId,
+      hasStart,
+      maxStep,
+      curStep,
+      guideSet,
+      activeSet,
+      newSet,
+      attrMap,
+      paidUsed,
+      attrTotals: { S: strAdd, D: dexAdd, I: intAdd },
+    };
+  }
+
+  function ensureCustomTree() {
+    const cKey = treeCustomKey();
+    if (!customTrees[cKey]) {
+      const st = getActiveTreeState();
+      customTrees[cKey] = {
+        activeSet: new Set(st.activeSet),
+        attrMap: Object.assign({}, st.attrMap),
+      };
+    }
+    return customTrees[cKey];
+  }
+
+  function findShortestTreePath(targetId, activeSet, freeStartId) {
+    if (activeSet.has(targetId) || !nodeMap.has(targetId)) return [];
+    const seeds = activeSet.size ? Array.from(activeSet) : (freeStartId != null && nodeMap.has(freeStartId) ? [freeStartId] : []);
+    if (!seeds.length) return [];
+    const visited = new Set(seeds);
+    const parent = new Map();
+    const q = seeds.slice();
+    let qi = 0;
+    while (qi < q.length) {
+      const u = q[qi++];
+      if (u === targetId) break;
+      const nbs = adjMap.get(u) || [];
+      for (let i = 0; i < nbs.length; i++) {
+        const v = nbs[i];
+        if (visited.has(v)) continue;
+        const vn = nodeMap.get(v);
+        if (vn && vn.kind === 5 && v !== targetId) continue;
+        visited.add(v);
+        parent.set(v, u);
+        if (v === targetId) { qi = q.length; break; }
+        q.push(v);
+      }
+    }
+    if (!parent.has(targetId)) return [];
+    const path = [];
+    let cur = targetId;
+    while (cur !== undefined && !activeSet.has(cur)) {
+      path.push(cur);
+      cur = parent.get(cur);
+    }
+    path.reverse();
+    return path;
+  }
+
+  function canRefundNode(nid, activeSet, freeStartId) {
+    if (!activeSet.has(nid)) return false;
+    const nd = nodeMap.get(nid);
+    if (!nd || nd.kind === 5 || nd.kind === 6 || nid === freeStartId) return false;
+    if (activeSet.size <= 1) return true;
+    const remaining = new Set(activeSet);
+    remaining.delete(nid);
+    const root = (freeStartId != null && remaining.has(freeStartId)) ? freeStartId : remaining.values().next().value;
+    if (root == null) return true;
+    const seen = new Set([root]);
+    const q = [root];
+    let qi = 0;
+    while (qi < q.length) {
+      const u = q[qi++];
+      const nbs = adjMap.get(u) || [];
+      for (let i = 0; i < nbs.length; i++) {
+        const v = nbs[i];
+        if (remaining.has(v) && !seen.has(v)) {
+          seen.add(v);
+          q.push(v);
+        }
+      }
+    }
+    return seen.size === remaining.size;
+  }
+
+  function updateTreeHud() {
+    const hud = document.getElementById("treeHud");
+    const resetBtn = document.getElementById("btnTreeResetCustom");
+    if (!hud) return;
+    const st = getActiveTreeState();
+    const modeTag = st.isCustom
+      ? '<span class="tree-hud-pill" style="border-color:var(--accent);color:#8ad8fa;"><strong>Interactive Planner</strong> (Edited)</span>'
+      : '<span class="tree-hud-pill"><strong>Guide Route</strong> &bull; Click any node to customize</span>';
+    const ptsTag = '<span class="tree-hud-pill">Points: <strong>' + st.paidUsed + '</strong></span>';
+    const attrTag = (!st.isAsc && (st.attrTotals.S || st.attrTotals.D || st.attrTotals.I))
+      ? '<span class="tree-hud-pill">Choices: <span style="color:#f87171">+' + st.attrTotals.S + ' Str</span> / <span style="color:#4ade80">+' + st.attrTotals.D + ' Dex</span> / <span style="color:#56c2f0">+' + st.attrTotals.I + ' Int</span></span>'
+      : '';
+    hud.innerHTML = modeTag + ptsTag + attrTag;
+    if (resetBtn) resetBtn.style.display = st.isCustom ? "inline-block" : "none";
+  }
+
+  function fitTreeCamera() {
+    const canvas = document.getElementById("treeCanvas");
+    if (!canvas) return;
+    const W = canvas.clientWidth || 680;
+    const H = canvas.clientHeight || 430;
+    const graph = buildActiveGraph();
+    const state = getActiveTreeState();
+    let focusNodes = [];
+    if (state.isAsc) {
+      focusNodes = graph.nodes;
+    } else {
+      const ids = state.order.length ? state.order : (TREE.classStartId ? [TREE.classStartId] : []);
+      focusNodes = ids.map(id => nodeMap.get(id)).filter(Boolean);
+      if (!focusNodes.length) focusNodes = graph.nodes;
+    }
+    if (!focusNodes.length) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    focusNodes.forEach(n => {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    });
+    const pad = state.isAsc ? 260 : (focusNodes.length <= 25 ? 480 : 380);
+    const spanX = Math.max(600, (maxX - minX) + pad * 2);
+    const spanY = Math.max(480, (maxY - minY) + pad * 2);
+    cam.x = (minX + maxX) / 2;
+    cam.y = (minY + maxY) / 2;
+    cam.zoom = clamp(Math.min(W / spanX, H / spanY), 0.06, 0.52);
+  }
+
+  function drawNodeShape(ctx, n, sx, sy, r, fill, stroke, lineW) {
+    ctx.beginPath();
+    if (n.kind === 3 || n.kind === 4) {
+      // Keystone / Jewel diamond
+      const d = r * (n.kind === 3 ? 1.28 : 1.08);
+      ctx.moveTo(sx, sy - d);
+      ctx.lineTo(sx + d, sy);
+      ctx.lineTo(sx, sy + d);
+      ctx.lineTo(sx - d, sy);
+      ctx.closePath();
+    } else {
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.lineWidth = lineW;
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+  }
+
+  function getNodeTextDetails(n, attrMap) {
+    let title = n.name || (n.kind === 1 ? "Attribute" : ("Node #" + n.id));
+    let stats = Array.isArray(n.stats) ? n.stats.slice() : [];
+    const attrCode = attrMap[String(n.id)];
+    if (n.kind === 1 && attrCode) {
+      const fullAttr = attrCode === "D" ? "Dexterity" : (attrCode === "I" ? "Intelligence" : "Strength");
+      title = "Attribute -> " + fullAttr;
+      stats = ["+5 to " + fullAttr + " (PoB2 AttributeOverride)"];
+    }
+    return { title, stats };
+  }
+
+  function getNodeKindLabel(n, isAsc) {
+    if (n.kind === 5) return "Class Start";
+    if (n.kind === 6) return "Ascendancy Start";
+    if (n.kind === 3) return "Keystone";
+    if (n.kind === 4) return "Jewel Socket";
+    if (n.kind === 2) return isAsc ? "Ascendancy Notable" : "Notable";
+    if (n.kind === 1) return "Attribute";
+    return isAsc ? "Ascendancy Minor" : "Passive";
+  }
+
+  function getFrameKey(n, isAsc, isAct, isPreview) {
+    const suffix = isAct ? "Allocated" : (isPreview ? "CanAllocate" : "Unallocated");
+    if (isAsc) {
+      if (n.kind === 2 || n.kind === 3) return "AscendancyFrameNotable" + suffix;
+      return "AscendancyFrameNormal" + suffix;
+    }
+    if (n.kind === 3) return "KeystoneFrame" + suffix;
+    if (n.kind === 2) return "NotableFrame" + suffix;
+    if (n.kind === 4) return "JewelFrame" + suffix;
+    return isAct ? "PSSkillFrameActive" : (isPreview ? "PSSkillFrameHighlighted" : "PSSkillFrame");
+  }
+
+  function formatPoE2TooltipHtml(n, state, pathPreview) {
+    const { title, stats } = getNodeTextDetails(n, state.attrMap);
+    const kindLbl = getNodeKindLabel(n, state.isAsc);
+    const isAct = state.activeSet.has(n.id);
+    const statHtml = stats.length
+      ? stats.map(s => '<div class="tt-stat">' + esc(s) + '</div>').join("")
+      : '<div style="color:var(--muted-foreground);">Travel passive</div>';
+    const anointHtml = (n.anoint && n.anoint.length)
+      ? '<div class="tt-anoint"><strong>Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" &bull; ") + '</div>'
+      : '';
+    const reqHtml = (n.req && n.req.length)
+      ? '<div class="tt-req"><strong>Requires Unlock:</strong> ' + n.req.map(r => esc(r.name || r.id)).join(", ") + '</div>'
+      : '';
+    let hint = "";
+    if (n.kind === 5 || n.kind === 6) {
+      hint = "Starting origin";
+    } else if (isAct) {
+      if (n.kind === 1) hint = "Click to cycle Str / Dex / Int &bull; Right-click to refund";
+      else if (canRefundNode(n.id, state.activeSet, state.freeStartId)) hint = "Click or Right-click to refund (-1 pt)";
+      else hint = "Allocated (refund outer nodes first)";
+    } else if (pathPreview && pathPreview.length) {
+      hint = "Click to allocate (+" + pathPreview.length + (pathPreview.length === 1 ? " pt)" : " pts)");
+    } else {
+      hint = "Click to inspect";
+    }
+    return '<div class="tt-head"><span>' + esc(title) + '</span><span class="tt-kind">' + esc(kindLbl) + '</span></div>' +
+      '<div class="tt-body">' + statHtml + anointHtml + reqHtml + '<div class="tt-hint">' + hint + '</div></div>';
+  }
+
+  function drawTree() {
+    const canvas = document.getElementById("treeCanvas");
+    if (!canvas) return;
+    const W = canvas.clientWidth || 760;
+    const H = canvas.clientHeight || 540;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    const graph = buildActiveGraph();
+    const state = getActiveTreeState();
+    const radii = TREE.orbitRadii || [];
+    const frames = TREE.spriteFrames || {};
+    const hoverPathSet = new Set(hoverPathIds || []);
+    const qLower = treeSearch.trim().toLowerCase();
+    const matchSet = new Set();
+    if (qLower.length >= 2) {
+      graph.nodes.forEach(n => {
+        const hay = (n.name + " " + (n.stats || []).join(" ") + " " + (n.anoint || []).join(" ")).toLowerCase();
+        if (hay.includes(qLower)) matchSet.add(n.id);
+      });
+    }
+
+    // Step 1: World-space atmospheric class medallion + curved orbital connectors
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.x, -cam.y);
+
+    // Subtle PoE2 class medallion background anchored to start node
+    if (SPR.classBg && state.freeStartId != null && nodeMap.has(state.freeStartId)) {
+      const sn = nodeMap.get(state.freeStartId);
+      const medR = state.isAsc ? 880 : 1250;
+      ctx.save();
+      ctx.globalAlpha = state.isAsc ? 0.34 : 0.16;
+      ctx.beginPath();
+      ctx.arc(sn.x, sn.y, medR, 0, Math.PI * 2);
+      ctx.clip();
+      const sw = Math.min(SPR.classBg.naturalWidth || 1500, 1500);
+      const sh = Math.min(SPR.classBg.naturalHeight || 1500, 1500);
+      ctx.drawImage(SPR.classBg, 0, 0, sw, sh, sn.x - medR, sn.y - medR, medR * 2, medR * 2);
+      ctx.restore();
+      ctx.beginPath();
+      ctx.arc(sn.x, sn.y, medR, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(212, 168, 79, 0.20)";
+      ctx.lineWidth = 2 / cam.zoom;
+      ctx.stroke();
+    }
+
+    const strokeEdge = (uId, vId, orb, color, pxWidth) => {
+      const n1 = nodeMap.get(uId);
+      const n2 = nodeMap.get(vId);
+      if (!n1 || !n2) return;
+      ctx.beginPath();
+      if (orb !== 0 && Math.abs(orb) < radii.length) {
+        const r = radii[Math.abs(orb)];
+        const dx = n2.x - n1.x;
+        const dy = n2.y - n1.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0.5 && dist < r * 2) {
+          const perp = Math.sqrt(Math.max(0, r * r - (dist * dist) / 4)) * (orb > 0 ? 1 : -1);
+          const cx = n1.x + dx / 2 + perp * (dy / dist);
+          const cy = n1.y + dy / 2 - perp * (dx / dist);
+          const a1 = Math.atan2(n1.y - cy, n1.x - cx);
+          const a2 = Math.atan2(n2.y - cy, n2.x - cx);
+          let diff = a2 - a1;
+          while (diff <= -Math.PI) diff += Math.PI * 2;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          ctx.arc(cx, cy, r, a1, a1 + diff, diff < 0);
+        } else {
+          ctx.moveTo(n1.x, n1.y);
+          ctx.lineTo(n2.x, n2.y);
+        }
+      } else {
+        ctx.moveTo(n1.x, n1.y);
+        ctx.lineTo(n2.x, n2.y);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = pxWidth / cam.zoom;
+      ctx.lineCap = "round";
+      ctx.stroke();
+    };
+
+    const activeEdges = [];
+    const previewEdges = [];
+    graph.edges.forEach(e => {
+      const a1 = state.activeSet.has(e[0]);
+      const a2 = state.activeSet.has(e[1]);
+      const p1 = hoverPathSet.has(e[0]);
+      const p2 = hoverPathSet.has(e[1]);
+      if (a1 && a2) {
+        activeEdges.push(e);
+      } else if ((p1 && p2) || (p1 && a2) || (p2 && a1)) {
+        previewEdges.push(e);
+      } else if (a1 || a2) {
+        strokeEdge(e[0], e[1], e[2], "rgba(212, 168, 79, 0.34)", 1.9);
+      } else {
+        strokeEdge(e[0], e[1], e[2], "rgba(138, 130, 114, 0.22)", 1.25);
+      }
+    });
+    previewEdges.forEach(e => {
+      strokeEdge(e[0], e[1], e[2], "rgba(86, 194, 240, 0.42)", 7.0);
+      strokeEdge(e[0], e[1], e[2], "#7dd3fc", 2.8);
+    });
+    activeEdges.forEach(e => {
+      const isCustomEdge = state.isCustom && (!state.guideSet.has(e[0]) || !state.guideSet.has(e[1]));
+      const hasNew = !state.isCustom && (state.newSet.has(e[0]) || state.newSet.has(e[1]));
+      const glow = isCustomEdge ? "rgba(86, 194, 240, 0.40)" : (hasNew ? "rgba(86, 194, 240, 0.34)" : "rgba(212, 168, 79, 0.36)");
+      const core = isCustomEdge ? "#56c2f0" : (hasNew ? "#7dd3fc" : "#e5b85c");
+      strokeEdge(e[0], e[1], e[2], glow, 7.2);
+      strokeEdge(e[0], e[1], e[2], core, 3.0);
+    });
+    ctx.restore();
+
+    // Step 2: Project nodes & render authentic PoE2 skills.webp + frame.webp sprites
+    const drawList = graph.nodes.slice().sort((a, b) => {
+      const prio = k => (k === 5 || k === 6 ? 4 : k === 3 ? 3 : k === 2 || k === 4 ? 2 : 1);
+      const pa = prio(a.kind) + (state.activeSet.has(a.id) ? 5 : (hoverPathSet.has(a.id) ? 3 : 0));
+      const pb = prio(b.kind) + (state.activeSet.has(b.id) ? 5 : (hoverPathSet.has(b.id) ? 3 : 0));
+      return pa - pb;
+    });
+
+    screenNodes = [];
+    const scaleFactor = Math.pow(cam.zoom / 0.22, 0.62);
+    const placedLabels = [];
+    const labelCandidates = [];
+
+    drawList.forEach(n => {
+      const sx = (n.x - cam.x) * cam.zoom + W / 2;
+      const sy = (n.y - cam.y) * cam.zoom + H / 2;
+      if (sx < -42 || sx > W + 42 || sy < -42 || sy > H + 42) return;
+
+      const isAct = state.activeSet.has(n.id);
+      const isPrev = !isAct && hoverPathSet.has(n.id);
+      const isNew = isAct && !state.isCustom && state.newSet.has(n.id);
+      const isMatch = matchSet.has(n.id);
+      const isSel = (n.id === selectedNodeId || n.id === hoveredNodeId);
+      const attrCode = state.attrMap[String(n.id)];
+
+      let baseR = 6.2;
+      if (n.kind === 2 || n.kind === 4) baseR = 11.0;
+      else if (n.kind === 3) baseR = 14.2;
+      else if (n.kind === 5 || n.kind === 6) baseR = 15.0;
+      else if (n.kind === 1) baseR = 6.6;
+      const r = clamp(baseR * scaleFactor, n.kind >= 2 ? 8.0 : 4.6, 26.0);
+      screenNodes.push({ n, sx, sy, r: Math.max(r + 5, 11) });
+
+      // Search & selection halos
+      if (isMatch) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 6, 0, Math.PI * 2);
+        ctx.strokeStyle = "#fde047";
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+      }
+      if (isSel || isPrev) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isSel ? "#fff6d6" : "#7dd3fc";
+        ctx.lineWidth = 2.0;
+        ctx.stroke();
+      }
+
+      const fKey = getFrameKey(n, state.isAsc, isAct, isPrev);
+      const fRect = frames[fKey];
+      const hasFrameSpr = !!(SPR.frame && fRect);
+      const hasIconSpr = !!(SPR.skills && n.icRect && n.kind !== 5 && n.kind !== 6);
+
+      // Dark backing disc
+      ctx.beginPath();
+      ctx.arc(sx, sy, r * 0.92, 0, Math.PI * 2);
+      ctx.fillStyle = isAct ? "#17130a" : "#0b0d14";
+      ctx.fill();
+
+      // Draw real PoE2 passive skill art clipped inside circular medallion
+      if (hasIconSpr) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, r * 0.86, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.globalAlpha = isAct ? 1.0 : (isPrev ? 0.92 : 0.46);
+        const ir = n.icRect;
+        ctx.drawImage(SPR.skills, ir[0], ir[1], ir[2], ir[3], sx - r * 0.92, sy - r * 0.92, r * 1.84, r * 1.84);
+        ctx.restore();
+      }
+
+      // Draw real PoE2 gilded frame sprite around the icon (or crisp gilded fallback)
+      if (hasFrameSpr && n.kind !== 5 && n.kind !== 6) {
+        const frameScale = n.kind === 3 ? 2.55 : (n.kind === 2 || n.kind === 4 ? 2.45 : 2.32);
+        const fw = r * frameScale;
+        const fh = fw * (fRect[3] / fRect[2]);
+        ctx.save();
+        ctx.globalAlpha = isAct || isPrev ? 1.0 : 0.72;
+        ctx.drawImage(SPR.frame, fRect[0], fRect[1], fRect[2], fRect[3], sx - fw / 2, sy - fh / 2, fw, fh);
+        ctx.restore();
+      } else {
+        let fill = "#141824", stroke = "#5e5749", lw = 1.4;
+        if (isAct) {
+          if (n.kind === 5 || n.kind === 6) { fill = "#d4a84f"; stroke = "#fff2c2"; lw = 2.4; }
+          else if (n.kind === 1 && attrCode) {
+            fill = attrCode === "D" ? "#166534" : (attrCode === "I" ? "#075985" : "#7f1d1d");
+            stroke = attrCode === "D" ? "#4ade80" : (attrCode === "I" ? "#56c2f0" : "#f87171");
+            lw = 2.0;
+          } else {
+            fill = hasIconSpr ? "transparent" : (isNew ? "#0e7490" : "#8c611e");
+            stroke = isNew ? "#56c2f0" : "#f2cf7e";
+            lw = n.kind >= 2 ? 2.4 : 1.8;
+          }
+        } else if (isPrev) {
+          fill = hasIconSpr ? "transparent" : "#15324a";
+          stroke = "#7dd3fc";
+          lw = 2.0;
+        }
+        drawNodeShape(ctx, n, sx, sy, r, fill, stroke, lw);
+      }
+
+      // Attribute Choice gemstone badge (Str / Dex / Int)
+      if (n.kind === 1 && isAct && attrCode && r >= 5.2) {
+        const bCol = attrCode === "D" ? "#22c55e" : (attrCode === "I" ? "#38bdf8" : "#ef4444");
+        const br = clamp(r * 0.52, 4.5, 8.5);
+        ctx.beginPath();
+        ctx.arc(sx, sy, br, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = bCol;
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold " + Math.round(clamp(br * 1.45, 7, 11)) + "px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(attrCode, sx, sy + 0.5);
+      } else if (n.kind === 5 || n.kind === 6) {
+        ctx.fillStyle = "#100e09";
+        ctx.font = "bold " + Math.round(clamp(r * 0.85, 9, 13)) + "px Georgia, serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(n.kind === 6 ? "A" : (TREE.baseClass ? TREE.baseClass[0] : "S"), sx, sy + 0.5);
+      }
+
+      if ((isAct && (n.kind === 2 || n.kind === 3 || n.kind === 5 || n.kind === 6)) || isSel || isMatch) {
+        if (n.name) {
+          const pri = isSel ? 100 : (isNew ? 80 : (isAct ? 60 : 40));
+          labelCandidates.push({ n, sx, sy, r, isNew, isSel, pri });
+        }
+      }
+    });
+
+    // Step 3: Draw collision-avoided landmark nameplates
+    labelCandidates.sort((a, b) => b.pri - a.pri);
+    ctx.font = "600 11px Segoe UI, sans-serif";
+    ctx.textBaseline = "middle";
+    labelCandidates.forEach(c => {
+      const txt = c.n.name;
+      const tw = ctx.measureText(txt).width + 12;
+      const th = 18;
+      const lx = clamp(c.sx - tw / 2, 4, W - tw - 4);
+      const ly = clamp(c.sy - c.r - th - 5, 4, H - th - 4);
+      const collides = placedLabels.some(b =>
+        !(lx + tw + 2 < b.x || lx > b.x + b.w + 2 || ly + th + 2 < b.y || ly > b.y + b.h + 2)
+      );
+      if (collides && !c.isSel) return;
+      placedLabels.push({ x: lx, y: ly, w: tw, h: th });
+      ctx.fillStyle = "rgba(9, 11, 16, 0.92)";
+      ctx.strokeStyle = c.isSel ? "#fff6d6" : (c.isNew ? "#56c2f0" : "rgba(212, 168, 79, 0.85)");
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(lx, ly, tw, th, 4) : ctx.rect(lx, ly, tw, th);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#f4edd9";
+      ctx.textAlign = "left";
+      ctx.fillText(txt, lx + 6, ly + th / 2 + 0.5);
+    });
+
+    updateTreeHud();
+  }
+
+  function updateNodeInspector(nid) {
+    const inspEl = document.getElementById("treeInspector");
+    if (!inspEl) return;
+    const n = nodeMap.get(nid);
+    if (!n) {
+      inspEl.style.display = "none";
+      return;
+    }
+    inspEl.style.display = "block";
+    const state = getActiveTreeState();
+    const { title, stats } = getNodeTextDetails(n, state.attrMap);
+    const badge = state.activeSet.has(n.id)
+      ? (state.newSet.has(n.id) && !state.isCustom ? '<span class="badge accent">New This Stage</span>' : '<span class="badge accent">Allocated</span>')
+      : '<span class="badge">Unallocated</span>';
+    const anointSpan = (n.anoint && n.anoint.length)
+      ? '<div style="margin-top:4px;font-size:11px;color:#e2c583;"><strong>1.0 Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" + ") + '</div>'
+      : '';
+    const reqSpan = (n.req && n.req.length)
+      ? '<div style="margin-top:3px;font-size:11px;color:#f08a65;"><strong>Hidden until allocated:</strong> ' + n.req.map(r => esc(r.name || r.id)).join(", ") + '</div>'
+      : '';
+    inspEl.innerHTML =
+      '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">' +
+        '<div><strong style="color:var(--primary-bright);">' + esc(title) + '</strong> <span style="font-size:11px;color:var(--muted-foreground);">(ID ' + n.id + ')</span></div>' +
+        badge +
+      '</div>' +
+      (stats.length ? '<div style="margin-top:4px;color:#b8d0fa;font-size:11.5px;">' + stats.map(s => esc(s)).join(" &bull; ") + '</div>' : '') +
+      anointSpan + reqSpan;
+  }
+
+  function extractPickGem(rawPick) {
+    const s = String(rawPick || "").trim();
+    let after = s;
+    if (s.includes("->")) after = s.split("->").slice(1).join("->").trim();
+    else if (s.includes("\u2192")) after = s.split("\u2192").slice(1).join(" ").trim();
+    return after.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  }
+
+  function renderGemArtHtml(rawGem, gm) {
+    const clr = "c-" + ((gm && gm.color) || "hyb");
+    const url = (gm && gm.iconUrl) || "";
+    if (url) {
+      return '<span class="gem-art-wrap ' + clr + '">' +
+        '<img class="gem-art-img" src="' + esc(url) + '" alt="' + esc(rawGem) + '" onerror="this.style.display=String.fromCharCode(110,111,110,101);if(this.nextElementSibling)this.nextElementSibling.style.display=String.fromCharCode(105,110,108,105,110,101,45,98,108,111,99,107);">' +
+        '<span class="sock-dot ' + clr + '" style="display:none;"></span>' +
+      '</span>';
+    }
+    return '<span class="gem-art-wrap ' + clr + '"><span class="sock-dot ' + clr + '"></span></span>';
+  }
+
+  function updateGemDetail(rawGem) {
+    const boxes = [document.getElementById("gemDetailBox"), document.getElementById("lvlGemDetailBox")].filter(Boolean);
+    if (!boxes.length) return;
+    let htmlOut = '<span style="color:var(--muted-foreground);">Click or hover any gem socket above to inspect its PoE2 skill art, Spirit/Mana cost, tags, and Patch 1.0 description.</span>';
+    if (rawGem) {
+      const gm = GEM_META[rawGem] || {};
+      const pills = [
+        gm.type ? '<span class="badge">' + esc(gm.type) + '</span>' : '',
+        gm.lineage ? '<span class="badge" style="border-color:#b57bff;color:#d3a6ff;">Lineage Drop</span>' : (gm.tier > 0 && gm.type === "Support" ? '<span class="badge">Uncut Support T' + gm.tier + '</span>' : ''),
+        gm.spirit ? '<span class="badge accent">' + gm.spirit + ' Spirit</span>' : '',
+        gm.mana ? '<span class="badge">' + Math.round(gm.mana) + ' Mana</span>' : '',
+        gm.tags ? '<span class="badge">' + esc(gm.tags) + '</span>' : '',
+        gm.preview ? '<span class="badge accent">Launch 1.0 Reveal</span>' : '',
+      ].filter(Boolean).join(" ");
+      const artBox = '<div class="gem-detail-art">' +
+        (gm.iconUrl
+          ? '<img class="gem-art-img" src="' + esc(gm.iconUrl) + '" alt="' + esc(rawGem) + '" onerror="this.remove()">'
+          : '<span class="sock-dot c-' + (gm.color || "hyb") + '"></span>') +
+      '</div>';
+      htmlOut =
+        artBox +
+        '<div style="flex:1 1 auto;">' +
+          '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">' +
+            '<strong style="font-family:var(--font-display);font-size:14px;color:var(--primary-bright);">' + esc(rawGem) + (gm.matched && gm.matched !== rawGem ? ' <span style="font-family:var(--font-sans);font-size:11px;font-weight:400;color:var(--muted-foreground);">(' + esc(gm.matched) + ')</span>' : '') + '</strong>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:4px;">' + pills + '</div>' +
+          '</div>' +
+          (gm.desc ? '<div style="margin-top:5px;color:#c9c2b2;line-height:1.45;">' + esc(gm.desc) + '</div>' : '') +
+        '</div>';
+    }
+    boxes.forEach(b => { b.innerHTML = htmlOut; });
+  }
+
+  function wireTreeEvents() {
+    const canvas = document.getElementById("treeCanvas");
+    const tipEl = document.getElementById("treeTooltip");
+    const wrapEl = document.getElementById("treeCanvasWrap");
+    if (!canvas) return;
+
+    const hitTest = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      let best = null, bestD = Infinity;
+      for (let i = screenNodes.length - 1; i >= 0; i--) {
+        const sn = screenNodes[i];
+        const d = Math.hypot(sn.sx - x, sn.sy - y);
+        if (d <= sn.r && d < bestD) { best = sn.n; bestD = d; }
+      }
+      return { node: best, x, y };
+    };
+
+    const toggleNodeAllocation = (node, forceRefund) => {
+      if (!node || node.kind === 5 || node.kind === 6) return;
+      const state = getActiveTreeState();
+      if (state.activeSet.has(node.id)) {
+        // Click on allocated +5 Attribute cycles S -> D -> I (unless right-click forceRefund)
+        if (!forceRefund && node.kind === 1) {
+          const ct = ensureCustomTree();
+          const cur = ct.attrMap[String(node.id)] || "D";
+          const next = cur === "S" ? "D" : (cur === "D" ? "I" : "S");
+          ct.attrMap[String(node.id)] = next;
+          showToast("Attribute node -> " + (next === "D" ? "Dexterity" : (next === "I" ? "Intelligence" : "Strength")));
+        } else if (canRefundNode(node.id, state.activeSet, state.freeStartId)) {
+          const ct = ensureCustomTree();
+          ct.activeSet.delete(node.id);
+          delete ct.attrMap[String(node.id)];
+        } else {
+          showToast("Refund outer connected nodes first");
+        }
+      } else if (!forceRefund) {
+        const path = findShortestTreePath(node.id, state.activeSet, state.freeStartId);
+        if (path.length) {
+          const ct = ensureCustomTree();
+          path.forEach(pid => {
+            ct.activeSet.add(pid);
+            const pn = nodeMap.get(pid);
+            if (pn && pn.kind === 1 && !ct.attrMap[String(pid)]) ct.attrMap[String(pid)] = "D";
+          });
+        }
+      }
+      hoverPathIds = [];
+      selectedNodeId = node.id;
+      drawTree();
+      updateNodeInspector(node.id);
+    };
+
+    let drag = { active: false, moved: false, btn: 0, sx: 0, sy: 0, cx: 0, cy: 0 };
+    canvas.addEventListener("pointerdown", e => {
+      if (e.button === 2) return;
+      drag = { active: true, moved: false, btn: e.button, sx: e.clientX, sy: e.clientY, cx: cam.x, cy: cam.y };
+      canvas.classList.add("dragging");
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    canvas.addEventListener("contextmenu", e => {
+      e.preventDefault();
+      const { node } = hitTest(e.clientX, e.clientY);
+      if (node) toggleNodeAllocation(node, true);
+    });
+    canvas.addEventListener("pointermove", e => {
+      if (drag.active) {
+        const dx = e.clientX - drag.sx;
+        const dy = e.clientY - drag.sy;
+        if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+        cam.x = drag.cx - dx / cam.zoom;
+        cam.y = drag.cy - dy / cam.zoom;
+        if (tipEl) tipEl.style.display = "none";
+        drawTree();
+        return;
+      }
+      const { node, x, y } = hitTest(e.clientX, e.clientY);
+      const nextHover = node ? node.id : null;
+      canvas.classList.toggle("clickable", !!node);
+      if (nextHover !== hoveredNodeId) {
+        hoveredNodeId = nextHover;
+        const st = getActiveTreeState();
+        hoverPathIds = (node && !st.activeSet.has(node.id))
+          ? findShortestTreePath(node.id, st.activeSet, st.freeStartId)
+          : [];
+        drawTree();
+      }
+      if (node && tipEl) {
+        const st = getActiveTreeState();
+        tipEl.innerHTML = formatPoE2TooltipHtml(node, st, hoverPathIds);
+        const W = canvas.clientWidth || 760;
+        const H = canvas.clientHeight || 540;
+        tipEl.style.display = "block";
+        const tw = tipEl.offsetWidth || 260;
+        const th = tipEl.offsetHeight || 110;
+        tipEl.style.left = clamp(x + 16, 8, Math.max(8, W - tw - 8)) + "px";
+        tipEl.style.top = clamp(y + 14, 8, Math.max(8, H - th - 8)) + "px";
+      } else if (tipEl) {
+        tipEl.style.display = "none";
+      }
+    });
+    const endDrag = e => {
+      if (drag.active && !drag.moved) {
+        const { node } = hitTest(e.clientX, e.clientY);
+        if (node) {
+          toggleNodeAllocation(node, false);
+        } else {
+          selectedNodeId = null;
+          drawTree();
+          updateNodeInspector(null);
+        }
+        document.querySelectorAll(".notable-pill").forEach(p => {
+          p.classList.toggle("selected", Number(p.getAttribute("data-nid")) === selectedNodeId);
+        });
+      }
+      drag.active = false;
+      canvas.classList.remove("dragging");
+    };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointerleave", () => {
+      drag.active = false;
+      hoveredNodeId = null;
+      hoverPathIds = [];
+      canvas.classList.remove("dragging");
+      canvas.classList.remove("clickable");
+      if (tipEl) tipEl.style.display = "none";
+      drawTree();
+    });
+    canvas.addEventListener("wheel", e => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const W = canvas.clientWidth || 760;
+      const H = canvas.clientHeight || 540;
+      const wxBefore = (mx - W / 2) / cam.zoom + cam.x;
+      const wyBefore = (my - H / 2) / cam.zoom + cam.y;
+      const factor = e.deltaY < 0 ? 1.18 : 0.85;
+      cam.zoom = clamp(cam.zoom * factor, 0.05, 1.35);
+      cam.x = wxBefore - (mx - W / 2) / cam.zoom;
+      cam.y = wyBefore - (my - H / 2) / cam.zoom;
+      drawTree();
+    }, { passive: false });
+    canvas.addEventListener("dblclick", e => {
+      const { node } = hitTest(e.clientX, e.clientY);
+      if (node) { cam.x = node.x; cam.y = node.y; }
+      cam.zoom = clamp(cam.zoom * 1.35, 0.05, 1.35);
+      drawTree();
+    });
+
+    const zoomAt = mult => { cam.zoom = clamp(cam.zoom * mult, 0.05, 1.35); drawTree(); };
+    document.getElementById("btnTreeZoomIn")?.addEventListener("click", () => zoomAt(1.25));
+    document.getElementById("btnTreeZoomOut")?.addEventListener("click", () => zoomAt(0.8));
+    document.getElementById("btnTreeFit")?.addEventListener("click", () => { fitTreeCamera(); drawTree(); });
+    document.getElementById("btnTreeResetCustom")?.addEventListener("click", () => {
+      delete customTrees[treeCustomKey()];
+      hoverPathIds = [];
+      drawTree();
+      updateNodeInspector(selectedNodeId);
+      showToast("Reset tree to guide route");
+    });
+    const setFullscreen = on => {
+      treeFullscreen = !!on;
+      if (wrapEl) wrapEl.classList.toggle("is-fullscreen", treeFullscreen);
+      const fsBtn = document.getElementById("btnTreeFullscreen");
+      if (fsBtn) fsBtn.textContent = treeFullscreen ? "Exit Fullscreen (Esc)" : "Fullscreen";
+      setTimeout(() => { drawTree(); }, 20);
+    };
+    document.getElementById("btnTreeFullscreen")?.addEventListener("click", () => setFullscreen(!treeFullscreen));
+    if (!window._poe2TreeEscBound) {
+      window._poe2TreeEscBound = true;
+      window.addEventListener("keydown", ev => {
+        if (ev.key === "Escape" && treeFullscreen) {
+          const w = document.getElementById("treeCanvasWrap");
+          if (w) w.classList.remove("is-fullscreen");
+          treeFullscreen = false;
+          const b = document.getElementById("btnTreeFullscreen");
+          if (b) b.textContent = "Fullscreen";
+          drawTree();
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-tree-mode]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        treeViewMode = btn.getAttribute("data-tree-mode");
+        treeStep = null;
+        selectedNodeId = null;
+        hoverPathIds = [];
+        renderStage(true);
+      });
+    });
+
+    const slider = document.getElementById("treeStepSlider");
+    const stepLbl = document.getElementById("treeStepLbl");
+    const setStep = val => {
+      delete customTrees[treeCustomKey()];
+      const state = getActiveTreeState();
+      treeStep = clamp(Number(val), 0, state.maxStep);
+      if (slider) slider.value = String(treeStep);
+      const lastId = treeStep > 0 ? state.paidOrder[treeStep - 1] : state.freeStartId;
+      const lastNode = lastId ? nodeMap.get(lastId) : null;
+      const stepName = treeStep > 0
+        ? (lastNode ? getNodeTextDetails(lastNode, state.attrMap).title : "Point " + treeStep)
+        : "Start";
+      if (stepLbl) stepLbl.textContent = "Step " + treeStep + " / " + state.maxStep + ": " + stepName;
+      drawTree();
+      if (lastNode) updateNodeInspector(lastNode.id);
+    };
+    slider?.addEventListener("input", () => setStep(slider.value));
+    document.getElementById("btnStepPrev")?.addEventListener("click", () => setStep(getActiveTreeState().curStep - 1));
+    document.getElementById("btnStepNext")?.addEventListener("click", () => setStep(getActiveTreeState().curStep + 1));
+    document.getElementById("btnStepAll")?.addEventListener("click", () => setStep(getActiveTreeState().maxStep));
+
+    const searchInput = document.getElementById("treeSearchInput");
+    searchInput?.addEventListener("input", () => {
+      treeSearch = searchInput.value;
+      drawTree();
+    });
+
+    document.querySelectorAll(".notable-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const nid = Number(btn.getAttribute("data-nid"));
+        const asc = btn.getAttribute("data-asc") || "";
+        const targetMode = asc ? ("asc:" + asc) : "main";
+        selectedNodeId = nid;
+        if (treeViewMode !== targetMode) {
+          treeViewMode = targetMode;
+          treeStep = null;
+          renderStage(false);
+        } else {
+          buildActiveGraph();
+        }
+        const n = nodeMap.get(nid);
+        if (n) {
+          cam.x = n.x;
+          cam.y = n.y;
+          cam.zoom = Math.max(cam.zoom, asc ? 0.32 : 0.28);
+        }
+        drawTree();
+        updateNodeInspector(nid);
+        document.querySelectorAll(".notable-pill").forEach(p => {
+          p.classList.toggle("selected", Number(p.getAttribute("data-nid")) === selectedNodeId);
+        });
+      });
+    });
+  }
+
+  function renderStage(refitTree) {
+    const st = DATA.stages[activeIdx];
+    if (!st) return;
+    const ls = st.live_stats || {};
+    const off = ls.offense || {};
+    const dfn = ls.defense || {};
+    const fa = st.feel_audit || {};
+
+    const scen = st.scenarios || {};
+    const mapS = scen.mapping || null;
+    const bossS = scen.boss_sustained || null;
+    const ambS = scen.ambush_burst || null;
+    const dps = Math.max(off.combined_dps || 0, off.full_dps || 0, (off.total_dps || 0) + (off.total_dot_dps || 0));
+    const crit = off.crit_chance != null ? Number(off.crit_chance).toFixed(1) + "%" : "-";
+    const spd = off.speed ? Number(off.speed).toFixed(2) + "/s" : "-";
+    const pool = (dfn.life || 0) + (dfn.energy_shield || 0);
+    const spTot = dfn.spirit || 0;
+    const spUnres = dfn.spirit_unreserved != null ? dfn.spirit_unreserved : spTot;
+    const mh = Math.min(dfn.phys_max_hit || 0, dfn.fire_max_hit || 0, dfn.cold_max_hit || 0, dfn.lightning_max_hit || 0);
+    const chaosMh = dfn.chaos_max_hit || 0;
+    const resStr = Math.round(dfn.fire_res || 0) + " / " + Math.round(dfn.cold_res || 0) + " / " + Math.round(dfn.lightning_res || 0) + " / " + Math.round(dfn.chaos_res || 0);
+
+    let dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">Effective DPS</div><div class="stat-v">' + fmtNum(dps) + '</div></div>';
+    if (mapS || bossS) {
+      const clearDps = (mapS && mapS.combined_dps != null) ? mapS.combined_dps : (off.combined_dps || dps);
+      const fullTrig = (mapS && mapS.full_dps && mapS.full_dps > clearDps * 1.05) ? (' <span style="font-size:11px;color:var(--muted-foreground);">(' + fmtNum(mapS.full_dps) + ' full)</span>') : '';
+      const bossDps = (bossS && bossS.combined_dps != null) ? bossS.combined_dps : clearDps;
+      const ambTag = (ambS && ambS.combined_dps) ? (' <span style="font-size:11px;color:var(--accent);">(' + esc(ambS.stat_set_label || "Ambush") + ' ' + fmtNum(ambS.combined_dps) + ')</span>') : '';
+      const bossLbl = (bossS && bossS.enemy_is_boss && bossS.enemy_is_boss !== "None") ? bossS.enemy_is_boss : "Boss";
+      dpsBoxesHtml =
+        '<div class="stat-box"><div class="stat-k">Clear DPS (Normal)</div><div class="stat-v">' + fmtNum(clearDps) + fullTrig + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Boss DPS (' + esc(bossLbl) + ')</div><div class="stat-v">' + fmtNum(bossDps) + ambTag + '</div></div>';
+    }
+
+    const showSteps = activeSection === "all" || activeSection === "leveling";
+    const showTree = activeSection === "all" || activeSection === "tree";
+    const showSkills = activeSection === "all" || activeSection === "skills";
+    const showGear = activeSection === "all" || activeSection === "gear";
+    const showCheck = activeSection === "all" || activeSection === "checklist";
+
+    // Build Granular Step-by-Step Leveling Walkthrough (earliest campaign stages)
+    const stageSkills = st.skills || [];
+    let defaultDetailGem = selectedGemKey || (stageSkills.length && stageSkills[0].gems && stageSkills[0].gems.length ? stageSkills[0].gems[0] : null);
+    const rawSteps = st.leveling_steps || [];
+    let levelingSectionHtml = "";
+    if (showSteps && rawSteps.length) {
+      let stepsDone = 0;
+      let firstOpenIdx = -1;
+      rawSteps.forEach((lv, idx) => {
+        const done = lsGet("poe2guide:" + DATA.slug + ":" + st.stage_id + ":step:" + lv.id);
+        if (done) stepsDone++;
+        else if (firstOpenIdx === -1) firstOpenIdx = idx;
+      });
+      const stepCardsHtml = rawSteps.map((lv, idx) => {
+        const k = "poe2guide:" + DATA.slug + ":" + st.stage_id + ":step:" + lv.id;
+        const done = lsGet(k);
+        const isNext = !done && idx === firstOpenIdx;
+        const isOpen = expandAllSteps || (expandedSteps[lv.id] !== undefined ? expandedSteps[lv.id] : isNext);
+        const picksHtml = (lv.uncut_picks || []).map(pick => {
+          const gKey = extractPickGem(pick);
+          if (!defaultDetailGem && gKey) defaultDetailGem = gKey;
+          const gm = GEM_META[gKey] || { color: "hyb" };
+          const clr = "c-" + (gm.color || "hyb");
+          const isSel = selectedGemKey && gKey && selectedGemKey === gKey;
+          const shortPick = String(pick || "").replace(/\s*\([^)]{26,}\)/g, "").trim();
+          return '<button type="button" class="gem-socket sm-pick ' + clr + (isSel ? " selected" : "") + '" data-gem="' + esc(gKey) + '" title="' + esc(pick) + '">' +
+            renderGemArtHtml(gKey, gm) +
+            '<span>' + esc(shortPick || pick) + '</span>' +
+          '</button>';
+        }).join("");
+        const socketsHtml = (lv.socket_changes || []).map(sc => '<span class="lvl-chip">' + esc(sc) + '</span>').join("");
+        const hasDetails = !!(socketsHtml || lv.passive_tip || lv.gear_or_vendor_tip || lv.combat_tip);
+        return '<div class="lvl-step' + (done ? ' done' : (isNext ? ' next-up' : '')) + (isOpen ? '' : ' collapsed') + '" data-step-id="' + esc(lv.id) + '">' +
+          '<div class="lvl-head">' +
+            '<input type="checkbox" data-k="' + esc(k) + '" ' + (done ? 'checked' : '') + '>' +
+            '<span class="lvl-badge">' + esc(lv.level) + '</span>' +
+            '<strong style="cursor:pointer;" data-toggle-step="' + esc(lv.id) + '">' + esc(lv.headline) + '</strong>' +
+            (lv.zone_or_quest ? '<span class="lvl-zone">(' + esc(lv.zone_or_quest) + ')</span>' : '') +
+            (isNext ? '<span class="lvl-next-pill">Next</span>' : '') +
+            (hasDetails ? '<button type="button" class="lvl-toggle-btn" data-toggle-step="' + esc(lv.id) + '">' + (isOpen ? 'Hide' : 'Details') + '</button>' : '') +
+          '</div>' +
+          (picksHtml ? '<div class="lvl-picks-inline">' + picksHtml + '</div>' : '') +
+          (hasDetails ? (
+            '<div class="lvl-details">' +
+              (socketsHtml ? '<div class="lvl-row"><span class="lvl-lbl">Link</span><span>' + socketsHtml + '</span></div>' : '') +
+              (lv.gear_or_vendor_tip ? '<div class="lvl-row"><span class="lvl-lbl">Equip / Buy</span><span>' + esc(lv.gear_or_vendor_tip) + '</span></div>' : '') +
+              (lv.passive_tip ? '<div class="lvl-row"><span class="lvl-lbl">Passives</span><span>' + esc(lv.passive_tip) + '</span></div>' : '') +
+              (lv.combat_tip ? '<div class="lvl-row"><span class="lvl-lbl">Play</span><span>' + esc(lv.combat_tip) + '</span></div>' : '') +
+            '</div>'
+          ) : '') +
+        '</div>';
+      }).join("");
+      const stepsHeading = isLevelingStage(st) ? "Step-by-Step Leveling" : "Upgrade Roadmap";
+      levelingSectionHtml =
+        '<div class="subpanel">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
+            '<h4 style="margin:0;">' + stepsHeading + ' (' + stepsDone + '/' + rawSteps.length + ')</h4>' +
+            '<button type="button" class="btn sm" id="btnToggleAllSteps">' + (expandAllSteps ? 'Collapse Steps' : 'Expand All Steps') + '</button>' +
+          '</div>' +
+          stepCardsHtml +
+        '</div>';
+    }
+
+    // Build Passive Tree Panel HTML
+    const ts = (TREE.stages && TREE.stages[activeIdx]) || { allocated: [], order: [], ascName: "", ascAllocated: [], notables: [] };
+    const ascKeys = Object.keys(TREE.ascendancies || {});
+    const mainPts = (ts.paidCount != null) ? ts.paidCount : Math.max(0, (ts.allocated || []).length - (TREE.classStartId ? 1 : 0));
+    const treeModeButtons =
+      '<button type="button" class="btn sm ' + (treeViewMode === "main" ? "active" : "") + '" data-tree-mode="main">Main Tree (' + mainPts + ' pts)</button>' +
+      ascKeys.map(ak => {
+        const cnt = (ts.ascName === ak && ts.ascAllocated && ts.ascAllocated.length)
+          ? ((ts.ascPaidCount != null) ? ts.ascPaidCount : Math.max(0, ts.ascAllocated.length - 1))
+          : 0;
+        const m = "asc:" + ak;
+        return '<button type="button" class="btn sm ' + (treeViewMode === m ? "active" : "") + '" data-tree-mode="' + esc(m) + '">' + esc(ak) + (cnt ? " (" + cnt + " pts)" : "") + '</button>';
+      }).join("");
+
+    const statePreview = getActiveTreeState();
+    const notablePillsHtml = (ts.notables || []).map(nb => {
+      const cls = "notable-pill" + (nb.asc ? " is-asc" : (nb.isNew ? " is-new" : "")) + (nb.id === selectedNodeId ? " selected" : "");
+      return '<button type="button" class="' + cls + '" data-nid="' + nb.id + '" data-asc="' + esc(nb.asc || "") + '">' +
+        (nb.asc ? "Asc: " : "") + esc(nb.name) + (nb.isNew ? " +" : "") + '</button>';
+    }).join("");
+
+    const showTreeSlider = isLevelingStage(st) || (st.allocation_order && st.allocation_order.length > 0);
+    const treeSectionHtml = showTree ? (
+      '<div class="subpanel tree-panel">' +
+        '<h4>Interactive Passive Skill Tree (In-Game Patch 1.0)</h4>' +
+        '<div class="tree-toolbar">' +
+          '<div class="tree-group">' + treeModeButtons + '</div>' +
+          '<div class="tree-group">' +
+            '<input id="treeSearchInput" class="tree-search" type="search" placeholder="Search passive / anoint..." value="' + esc(treeSearch) + '">' +
+            '<button type="button" class="btn sm" id="btnTreeResetCustom" style="display:none;border-color:var(--accent);color:#8ad8fa;">Reset to Guide</button>' +
+            '<button type="button" class="btn sm" id="btnTreeZoomIn">+</button>' +
+            '<button type="button" class="btn sm" id="btnTreeZoomOut">&minus;</button>' +
+            '<button type="button" class="btn sm" id="btnTreeFit">Fit</button>' +
+            '<button type="button" class="btn sm" id="btnTreeFullscreen">Fullscreen</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="tree-slider-bar"' + (showTreeSlider ? '' : ' style="display:none;"') + '>' +
+          '<button type="button" class="btn sm" id="btnStepPrev">&#9664;</button>' +
+          '<input id="treeStepSlider" class="tree-slider" type="range" min="0" max="' + statePreview.maxStep + '" value="' + statePreview.curStep + '">' +
+          '<button type="button" class="btn sm" id="btnStepNext">&#9654;</button>' +
+          '<button type="button" class="btn sm" id="btnStepAll">Full</button>' +
+          '<span id="treeStepLbl" class="tree-step-lbl">Step ' + statePreview.curStep + ' / ' + statePreview.maxStep + '</span>' +
+        '</div>' +
+        '<div id="treeCanvasWrap" class="tree-canvas-wrap' + (treeFullscreen ? ' is-fullscreen' : '') + '">' +
+          '<div id="treeHud" class="tree-hud"></div>' +
+          '<canvas id="treeCanvas" class="tree-canvas"></canvas>' +
+          '<div id="treeTooltip" class="tree-tooltip"></div>' +
+          '<div class="tree-legend">' +
+            '<span><span class="leg-dot" style="background:#e5b85c;"></span>Allocated</span>' +
+            '<span><span class="leg-dot" style="background:#56c2f0;"></span>New / Hover Path</span>' +
+            '<span><span class="leg-dot" style="background:#4ade80;"></span>Dex / <span style="color:#56c2f0;">Int</span> / <span style="color:#f87171;">Str</span> Choice</span>' +
+            '<span>Click node to allocate &bull; Right-click to refund &bull; Scroll to zoom &bull; Drag to pan</span>' +
+          '</div>' +
+        '</div>' +
+        '<div id="treeInspector" class="tree-inspector"></div>' +
+        (notablePillsHtml ? '<div class="notable-pills">' + notablePillsHtml + '</div>' : '') +
+      '</div>'
+    ) : "";
+
+    // Build In-Game Linked Skill Rows
+    const totalSkillSpirit = stageSkills.reduce((acc, s) => acc + Number(s.spirit_cost || 0), 0);
+    const roles = ["all"].concat(Array.from(new Set(stageSkills.map(s => s.role || "Main"))));
+    const roleFilterHtml = roles.map(r =>
+      '<button type="button" class="btn sm ' + (roleFilter === r ? "active" : "") + '" data-role-filter="' + esc(r) + '">' + (r === "all" ? "All Roles" : esc(r)) + '</button>'
+    ).join("");
+
+    const filteredSkills = roleFilter === "all" ? stageSkills : stageSkills.filter(s => (s.role || "Main") === roleFilter);
+    const skillsRowsHtml = filteredSkills.map((sk, sIdx) => {
+      const gems = sk.gems || [];
+      if (!defaultDetailGem && gems.length) defaultDetailGem = gems[0];
+      const chainHtml = gems.map((g, gi) => {
+        const gm = GEM_META[g] || { color: "hyb" };
+        const clr = "c-" + (gm.color || "hyb");
+        const isFirst = gi === 0;
+        const isSel = selectedGemKey === g;
+        const orderPip = !isFirst ? '<span class="gem-order-num" title="Support Priority #' + gi + '">' + gi + '</span>' : '';
+        const tierBadge = !isFirst
+          ? (gm.lineage ? '<span class="gem-tier-tag lineage">Lineage</span>' : (gm.tier > 0 ? '<span class="gem-tier-tag">T' + gm.tier + '</span>' : ''))
+          : '';
+        return (gi > 0 ? '<span class="link-bar" title="Support Priority #' + gi + '"></span>' : '') +
+          '<button type="button" class="gem-socket ' + clr + (isFirst ? " active-gem" : "") + (isSel ? " selected" : "") + '" data-gem="' + esc(g) + '">' +
+            orderPip +
+            renderGemArtHtml(g, gm) +
+            '<span>' + esc(g) + '</span>' +
+            tierBadge +
+          '</button>';
+      }).join("");
+      const spCost = Number(sk.spirit_cost || 0);
+      const rawNote = (sk.notes || "").trim();
+      const noteHtml = !rawNote ? "" : (
+        rawNote.length <= 75
+          ? '<div class="skill-note">' + esc(rawNote) + '</div>'
+          : '<details class="skill-note-fold"><summary>Usage tip &#9662;</summary><div>' + esc(rawNote) + '</div></details>'
+      );
+      return '<div class="skill-row role-' + esc(sk.role || "Main") + '">' +
+        '<div class="skill-row-head">' +
+          '<div><span class="role-tag">' + esc(sk.role || "Main") + '</span> <strong style="margin-left:5px;">' + esc(sk.label) + '</strong></div>' +
+          (spCost > 0 ? '<span class="badge accent">' + spCost + ' Spirit</span>' : '') +
+        '</div>' +
+        '<div class="skill-chain">' + chainHtml + '</div>' +
+        noteHtml +
+      '</div>';
+    }).join("");
+
+    const skillsSectionHtml = showSkills ? (
+      '<div class="subpanel">' +
+        '<h4>Skill Links &amp; Support Priority Order</h4>' +
+        '<div class="spirit-bar">' +
+          '<div style="font-size:12px;"><strong>Spirit:</strong> <span style="color:var(--primary-bright);">' + totalSkillSpirit + ' / ' + Math.round(spTot) + '</span> <span style="color:var(--muted-foreground);">(' + Math.round(spUnres) + ' free) &bull; Supports numbered 1 &rarr; 4 in add order</span></div>' +
+          '<div class="tree-group">' + roleFilterHtml + '</div>' +
+        '</div>' +
+        skillsRowsHtml +
+        '<div id="gemDetailBox" class="gem-detail-box"></div>' +
+      '</div>'
+    ) : "";
+
+    // Build Scannable Gear Cards ("What to Equip + What to Look For + Easy Upgrades")
+    const gearList = st.gear_priorities || [];
+    let easyUpgrades = Array.isArray(st.easy_upgrades) && st.easy_upgrades.length ? st.easy_upgrades.slice() : [];
+    if (!easyUpgrades.length) {
+      gearList.forEach(g => {
+        if (g.unique_option) easyUpgrades.push(g.slot + ": " + g.unique_option);
+        else if (g.rune_or_soul_core && g.rune_or_soul_core !== "-" && easyUpgrades.length < 4) {
+          easyUpgrades.push(g.slot + " Rune: " + g.rune_or_soul_core);
+        }
+      });
+      (st.swap_checklist || []).filter(c => c.required).slice(0, 3).forEach(c => {
+        if (easyUpgrades.length < 6) easyUpgrades.push(c.label);
+      });
+    }
+    const easyUpgHtml = easyUpgrades.length ? (
+      '<div class="easy-upg-box">' +
+        '<div class="easy-upg-title">Easy Upgrades &amp; Quick Wins</div>' +
+        '<div class="easy-upg-list">' + easyUpgrades.map(u => '<span class="easy-upg-pill">' + esc(u) + '</span>').join("") + '</div>' +
+      '</div>'
+    ) : "";
+
+    const gearCardsHtml = gearList.map(g => {
+      const baseTxt = g.target_base && g.unique_option
+        ? (g.target_base + ' <span style="color:var(--primary-bright);font-weight:600;">(' + g.unique_option + ')</span>')
+        : esc(g.target_base || g.unique_option || "Rare");
+      const statsHtml = (g.priority_stats || []).map(s => '<span class="stat-pill">' + esc(s) + '</span>').join("");
+      const runeTxt = (g.rune_or_soul_core || "").trim();
+      return '<div class="gear-card">' +
+        '<div class="gear-card-head"><span class="gear-slot-lbl">' + esc(g.slot) + '</span><span class="gear-base-lbl">' + baseTxt + '</span></div>' +
+        (statsHtml ? '<div class="gear-stats-row"><span style="font-size:10px;color:#8e887a;text-transform:uppercase;margin-right:2px;">Look for:</span>' + statsHtml + '</div>' : '') +
+        (runeTxt && runeTxt !== "-" ? '<div class="gear-rune-row"><span>Socket:</span> <span class="gem-chip main" style="margin:0;">' + esc(runeTxt) + '</span></div>' : '') +
+      '</div>';
+    }).join("");
+
+    const gearSectionHtml = showGear ? (
+      '<div class="subpanel">' +
+        '<h4>What to Equip, Look For &amp; Easy Upgrades</h4>' +
+        easyUpgHtml +
+        '<div class="gear-grid">' + gearCardsHtml + '</div>' +
+      '</div>'
+    ) : "";
+
+    // Build Checklist + Passive/Ascendancy Notes
+    const passivesHtml = (st.passive_milestones || []).map(p => '<li>' + esc(p) + '</li>').join("");
+    const ascHtml = (st.ascendancy_order || []).map(a => '<div class="gem-chip main" style="display:block;margin-bottom:4px;">' + esc(a) + '</div>').join("");
+
+    const chks = st.swap_checklist || [];
+    let reqTotal = 0, reqDone = 0;
+    const chkHtml = chks.map(c => {
+      const k = "poe2guide:" + DATA.slug + ":" + st.stage_id + ":" + c.id;
+      const done = lsGet(k);
+      if (c.required) { reqTotal++; if (done) reqDone++; }
+      return '<label class="chk-item"><input type="checkbox" data-k="' + esc(k) + '" ' + (done ? "checked" : "") + '><span>' + (c.required ? "<strong>[REQ]</strong> " : "") + esc(c.label) + '</span></label>';
+    }).join("");
+    const isLvl = isLevelingStage(st);
+    const readyCls = (reqTotal > 0 && reqDone === reqTotal) ? "ready" : "pending";
+    const readyPrefix = isLvl ? "Swap Readiness: " : "Setup Readiness: ";
+    const readyTxt = reqTotal > 0 ? (readyPrefix + reqDone + " / " + reqTotal + " Required") : (isLvl ? "Stage Checklist" : "Build Checklist");
+    const chkTitle = isLvl ? "Swap Checklist &amp; Ascendancy Order" : "Build Checklist &amp; Ascendancy";
+
+    const checklistSectionHtml = (activeSection === "checklist") ? (
+      '<div class="two-col">' +
+        '<div class="subpanel" style="margin-bottom:0;"><h4>' + (isLvl ? 'Swap Checklist' : 'Build Checklist') + '</h4>' +
+          (chks.length ? '<div class="chk-ready ' + readyCls + '">' + readyTxt + '</div>' + chkHtml : '<div style="font-size:12px;color:var(--muted-foreground);">No prerequisites listed.</div>') +
+        '</div>' +
+        '<div class="subpanel" style="margin-bottom:0;"><h4>Ascendancy &amp; Milestones</h4>' +
+          (ascHtml ? '<div style="margin-bottom:8px;">' + ascHtml + '</div>' : '') +
+          '<ul class="clean">' + passivesHtml + '</ul>' +
+        '</div>' +
+      '</div>'
+    ) : (showCheck && (chks.length || ascHtml || passivesHtml) ? (
+      '<details class="fold-card" style="margin-top:8px;">' +
+        '<summary><span>' + chkTitle + '</span><span class="fold-summary-meta">' + esc(readyTxt) + ' &#9662;</span></summary>' +
+        '<div class="fold-inner two-col">' +
+          '<div>' + (chks.length ? chkHtml : '') + '</div>' +
+          '<div>' + (ascHtml ? '<div style="margin-bottom:8px;">' + ascHtml + '</div>' : '') + '<ul class="clean">' + passivesHtml + '</ul></div>' +
+        '</div>' +
+      '</details>'
+    ) : "");
+
+    bodyEl.innerHTML =
+      '<div class="stats-grid">' +
+        dpsBoxesHtml +
+        '<div class="stat-box"><div class="stat-k">Crit / Speed</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Life + ES</div><div class="stat-v">' + fmtNum(pool) + ' (' + fmtNum(dfn.life) + '/' + fmtNum(dfn.energy_shield) + ')</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Max Hit</div><div class="stat-v">' + fmtNum(mh) + (chaosMh ? ' <span style="font-size:11px;color:var(--muted-foreground);">(Ch ' + fmtNum(chaosMh) + ')</span>' : '') + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Res (F/C/L/Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
+      '</div>' +
+      treeSectionHtml +
+      skillsSectionHtml +
+      gearSectionHtml +
+      levelingSectionHtml +
+      checklistSectionHtml;
+
+    bodyEl.querySelectorAll('[data-toggle-step]').forEach(el => {
+      el.addEventListener("click", () => {
+        const sid = el.getAttribute("data-toggle-step");
+        const card = bodyEl.querySelector('.lvl-step[data-step-id="' + sid + '"]');
+        const currentlyOpen = card && !card.classList.contains("collapsed");
+        expandedSteps[sid] = !currentlyOpen;
+        renderStage(false);
+      });
+    });
+    document.getElementById("btnToggleAllSteps")?.addEventListener("click", () => {
+      expandAllSteps = !expandAllSteps;
+      expandedSteps = {};
+      renderStage(false);
+    });
+
+    bodyEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+      cb.addEventListener("change", () => {
+        lsSet(cb.getAttribute("data-k"), cb.checked);
+        renderStage(false);
+      });
+    });
+
+    bodyEl.querySelectorAll('[data-role-filter]').forEach(btn => {
+      btn.addEventListener("click", () => {
+        roleFilter = btn.getAttribute("data-role-filter");
+        renderStage(false);
+      });
+    });
+
+    bodyEl.querySelectorAll('.gem-socket').forEach(btn => {
+      const gName = btn.getAttribute("data-gem");
+      btn.addEventListener("click", () => {
+        selectedGemKey = gName;
+        updateGemDetail(gName);
+        bodyEl.querySelectorAll('.gem-socket').forEach(b => b.classList.toggle("selected", b.getAttribute("data-gem") === gName));
+      });
+      btn.addEventListener("mouseenter", () => updateGemDetail(gName));
+    });
+    if (showSkills || (showSteps && rawSteps.length)) updateGemDetail(defaultDetailGem);
+
+    if (showTree) {
+      if (refitTree !== false) fitTreeCamera();
+      else buildActiveGraph();
+      drawTree();
+      updateNodeInspector(selectedNodeId);
+      wireTreeEvents();
+    }
+  }
+
+  function renderVerify() {
+    const tests = DATA.verificationTests || [];
+    if (!tests.length) {
+      verifyEl.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">No server-side risks flagged.</div>';
+      return;
+    }
+    verifyEl.innerHTML = tests.map(vt => {
+      const k = "poe2guide:" + DATA.slug + ":verify:" + vt.id;
+      const done = lsGet(k);
+      return '<label class="chk-item"><input type="checkbox" data-vk="' + esc(k) + '" ' + (done ? "checked" : "") + '>' +
+        '<div><strong>' + esc(vt.title) + '</strong> <span class="badge">' + esc(vt.risk_level) + ' risk</span>' +
+        '<div style="color:var(--muted-foreground);margin-top:2px;">Test: ' + esc(vt.steps) + ' &rarr; Expected: ' + esc(vt.expected) + '</div></div></label>';
+    }).join("");
+    verifyEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+      cb.addEventListener("change", () => lsSet(cb.getAttribute("data-vk"), cb.checked));
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    if (document.getElementById("treeCanvas")) drawTree();
+  });
+
+  renderTabs();
+  renderSectionPills();
+  renderStage(true);
+  renderVerify();
+
+  }
+
+  async function mountGuide(spec, rawShareCode, explicitShareUrl) {
+    document.getElementById("loadingBox").style.display = "block";
+    document.getElementById("landingRoot").style.display = "none";
+    const mountEl = document.getElementById("guideMount");
+    mountEl.style.display = "none";
+    try {
+      const { treeDb, gemDb } = await ensureStaticData();
+      const treePayload = await buildTreePayloadForSpec(spec, treeDb);
+      const gemMeta = buildGemMetaForSpec(spec, gemDb);
+      const clsSlug = String(spec.base_class || "shadow").toLowerCase().replace(/[^a-z0-9]+/g, "");
+      const treeAssets = {
+        frameUrl: "./assets/tree/frame.webp",
+        skillsUrl: "./assets/tree/skills.webp",
+        classBgUrl: "./assets/tree/background-" + clsSlug + ".webp"
+      };
+      const viewToken = await encodeCompactViewToken(spec);
+      const shareUrl = explicitShareUrl || (PUBLIC_BASE_URL + "#" + viewToken);
+      const shareCode = rawShareCode || viewToken;
+      const agentSnippet = "Load this PoE2 " + (spec.patch || "1.0.0") + " build guide ('" + spec.title + "' - " + spec.base_class + "/" + spec.ascendancy + ") via `import_build_guide` so we can track, customize, or simulate it live:\n" + shareCode;
+
+      const scorecard = spec.scorecard || ((spec.stages && spec.stages.length) ? (spec.stages[spec.stages.length - 1].feel_audit || {}) : {});
+      const overallScore = Number(scorecard.overall_score || 0);
+      const grade = String(scorecard.grade || "A");
+      const scores = scorecard.scores || {};
+      const radarSvg = buildRadarSvg(scores);
+
+      const barsHtml = RADAR_AXES.map(([key, label]) => {
+        const entry = scores[key] || {};
+        const val = Number(entry.score || 0);
+        const pct = Math.max(0, Math.min(100, val * 10));
+        return '<div class="bar-row"><div class="bar-top"><span>' + escHtml(label) + '</span><span>' + val.toFixed(1) + '/10</span></div>' +
+          '<div class="bar-track"><div class="bar-fill" style="width:' + pct.toFixed(1) + '%;"></div></div>' +
+          '<div class="bar-note">' + escHtml(entry.note || "") + '</div></div>';
+      }).join("");
+
+      const gatesHtml = (scorecard.gates || []).map(g =>
+        '<span class="gate ' + escHtml(g.status || "PASS") + '">[' + escHtml(g.status || "PASS") + '] ' + escHtml(g.category || "") + ': ' + escHtml(g.message || "") + '</span>'
+      ).join("");
+
+      const tagsHtml = (spec.playstyle_tags || []).map(t => '<span class="badge">' + escHtml(t) + '</span>').join("");
+      const pivotBadge = spec.endgame_pivot_ascendancy ? '<span class="badge accent">Optional Pivot: ' + escHtml(spec.endgame_pivot_ascendancy) + '</span>' : "";
+      const heroMechText = String(spec.core_mechanic || spec.overview || "").trim();
+      const heroMechHtml = heroMechText ? '<div class="hero-mechanic"><span class="hero-mechanic-lbl">Core Mechanic</span>' + escHtml(heroMechText) + '</div>' : "";
+      const hasLvlStage = (spec.stages || []).some(st => /campaign|level|act/i.test(String(st.stage_type || "")));
+      const mainSecTitle = ((spec.stages || []).length <= 1)
+        ? "Passive Tree, Skill Links &amp; Gear"
+        : (hasLvlStage ? "Passive Skill Tree, Gem Links &amp; Progression" : "Endgame Setup, Passive Tree &amp; Gear");
+
+      const replacements = {
+        "__TITLE_ESC__": escHtml(spec.title || "PoE2 Build Guide"),
+        "__SUBTITLE_ESC__": escHtml(spec.subtitle || String(spec.overview || "").slice(0, 160)),
+        "__HERO_MECHANIC_HTML__": heroMechHtml,
+        "__MAIN_SECTION_TITLE__": mainSecTitle,
+        "__PATCH_ESC__": escHtml(spec.patch || "1.0.0"),
+        "__CLASS_ESC__": escHtml(spec.base_class || ""),
+        "__ASC_ESC__": escHtml(spec.ascendancy || ""),
+        "__BUDGET_ESC__": escHtml(spec.budget || "league_start"),
+        "__PIVOT_BADGE__": pivotBadge,
+        "__TAGS_HTML__": tagsHtml,
+        "__GRADE_ESC__": escHtml(grade),
+        "__OVERALL_SCORE__": overallScore.toFixed(1),
+        "__RADAR_SVG__": radarSvg,
+        "__BARS_HTML__": barsHtml,
+        "__VERDICT_ESC__": escHtml(scorecard.verdict || ""),
+        "__GATES_HTML__": gatesHtml,
+        "__OVERVIEW_ESC__": escHtml(spec.overview || ""),
+        "__MECH_LI__": (spec.mechanic_proof || []).map(m => "<li>" + escHtml(m) + "</li>").join(""),
+        "__PROS_LI__": (spec.pros || []).map(p => "<li>" + escHtml(p) + "</li>").join(""),
+        "__CONS_LI__": (spec.cons || []).map(c => "<li>" + escHtml(c) + "</li>").join("")
+      };
+
+      let markup = GUIDE_MARKUP_TEMPLATE;
+      Object.entries(replacements).forEach(([k, v]) => { markup = markup.split(k).join(v); });
+      mountEl.innerHTML = markup;
+      document.title = (spec.title || "Build Guide") + " — PoE2 1.0 Viewer";
+
+      const DATA = {
+        slug: spec.slug || "shared-build",
+        title: spec.title || "Shared Build",
+        shareCode,
+        shareUrl,
+        agentSnippet,
+        stages: spec.stages || [],
+        verificationTests: spec.verification_tests || [],
+        tree: treePayload,
+        treeAssets,
+        gemMeta
+      };
+
+      document.getElementById("loadingBox").style.display = "none";
+      mountEl.style.display = "block";
+      document.getElementById("btnTogglePaste").style.display = "inline-flex";
+      runGuideEngine(DATA);
+    } catch (err) {
+      document.getElementById("loadingBox").style.display = "none";
+      document.getElementById("landingRoot").style.display = "block";
+      showErr("Failed to open build guide: " + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function loadFeatured() {
+    const grid = document.getElementById("featuredGrid");
+    if (!grid) return;
+    try {
+      const list = await fetch("./guides/index.json").then(r => r.json());
+      if (!Array.isArray(list) || !list.length) {
+        grid.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">Paste any POE2GUIDE1: or POE2VIEW1: code above to open it.</div>';
+        return;
+      }
+      grid.innerHTML = list.map(g =>
+        '<button type="button" class="feat-card" data-slug="' + escHtml(g.slug) + '">' +
+          '<div class="feat-title">' + escHtml(g.title) + '</div>' +
+          '<div class="feat-sub">' + escHtml(g.subtitle) + '</div>' +
+          '<div class="badges">' +
+            '<span class="badge accent">' + escHtml(g.base_class) + ' &rarr; ' + escHtml(g.ascendancy) + '</span>' +
+            '<span class="badge">Feel ' + escHtml(g.grade) + ' (' + escHtml(g.score) + ')</span>' +
+            '<span class="badge">Patch ' + escHtml(g.patch) + '</span>' +
+          '</div>' +
+        '</button>'
+      ).join("");
+      grid.querySelectorAll(".feat-card").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const slug = btn.getAttribute("data-slug");
+          history.pushState(null, "", "?g=" + encodeURIComponent(slug));
+          bootFromLocation();
+        });
+      });
+    } catch (e) {
+      grid.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">Paste any POE2GUIDE1: or POE2VIEW1: code above.</div>';
+    }
+  }
+
+  async function bootFromLocation() {
+    showErr("");
+    const hash = window.location.hash || "";
+    if (CODE_RE.test(hash)) {
+      try {
+        const dec = await decodeGuideToken(hash);
+        await mountGuide(dec.spec, dec.token, window.location.href);
+        return;
+      } catch (e) {
+        showErr("Could not decode URL share code: " + (e && e.message ? e.message : String(e)));
+      }
+    }
+    const params = new URLSearchParams(window.location.search || "");
+    const slug = params.get("g");
+    if (slug && /^[a-z0-9_-]+$/i.test(slug)) {
+      document.getElementById("loadingBox").style.display = "block";
+      document.getElementById("landingRoot").style.display = "none";
+      try {
+        const payload = await fetch("./guides/" + slug + ".guide.json").then(r => {
+          if (!r.ok) throw new Error("Guide '" + slug + "' not found");
+          return r.json();
+        });
+        await mountGuide(payload.spec || payload, payload.share_code || "", payload.share_url || window.location.href);
+        return;
+      } catch (e) {
+        document.getElementById("loadingBox").style.display = "none";
+        document.getElementById("landingRoot").style.display = "block";
+        showErr(e && e.message ? e.message : String(e));
+      }
+    }
+    document.getElementById("guideMount").style.display = "none";
+    document.getElementById("landingRoot").style.display = "block";
+    document.getElementById("btnTogglePaste").style.display = "none";
+  }
+
+  document.getElementById("btnOpenPaste").addEventListener("click", async () => {
+    showErr("");
+    const raw = document.getElementById("pasteInput").value;
+    try {
+      const dec = await decodeGuideToken(raw);
+      const compact = await encodeCompactViewToken(dec.spec);
+      history.replaceState(null, "", "#" + compact);
+      await mountGuide(dec.spec, dec.token, PUBLIC_BASE_URL + "#" + compact);
+    } catch (e) {
+      showErr(e && e.message ? e.message : String(e));
+    }
+  });
+
+  document.getElementById("btnMakeLink").addEventListener("click", async () => {
+    showErr("");
+    const raw = document.getElementById("pasteInput").value;
+    try {
+      const dec = await decodeGuideToken(raw);
+      const compact = await encodeCompactViewToken(dec.spec);
+      const url = PUBLIC_BASE_URL + "#" + compact;
+      await navigator.clipboard.writeText(url);
+      const t = document.getElementById("landingToast");
+      t.textContent = "Copied public link (" + Math.round(url.length / 1024 * 10) / 10 + " KB)!";
+      setTimeout(() => { t.textContent = ""; }, 3000);
+    } catch (e) {
+      showErr(e && e.message ? e.message : String(e));
+    }
+  });
+
+  document.getElementById("btnTogglePaste").addEventListener("click", () => {
+    document.getElementById("guideMount").style.display = "none";
+    document.getElementById("landingRoot").style.display = "block";
+    document.getElementById("btnTogglePaste").style.display = "none";
+    history.pushState(null, "", "./");
+  });
+
+  document.getElementById("viewerHomeLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    document.getElementById("guideMount").style.display = "none";
+    document.getElementById("landingRoot").style.display = "block";
+    document.getElementById("btnTogglePaste").style.display = "none";
+    history.pushState(null, "", "./");
+  });
+
+  window.addEventListener("hashchange", bootFromLocation);
+  window.addEventListener("popstate", bootFromLocation);
+  loadFeatured();
+  bootFromLocation();
+})();
+</script>
+</body>
+</html>

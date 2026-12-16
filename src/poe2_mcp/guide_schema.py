@@ -10,7 +10,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
-_GUIDE_CODE_RE = re.compile(r"POE2GUIDE1:([A-Za-z0-9_-]+=*)")
+_GUIDE_CODE_RE = re.compile(r"POE2(?:GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)")
+PUBLIC_VIEWER_BASE_URL = "https://2kew.github.io/poe2-theorycraft-mcp/"
 
 
 class SkillGroupSpec(BaseModel):
@@ -63,6 +64,7 @@ class ProgressionStageSpec(BaseModel):
     leveling_steps: list[LevelingStep] = Field(default_factory=list)
     passive_milestones: list[str] = Field(default_factory=list)
     allocation_order: list[int] = Field(default_factory=list)
+    attr_overrides: dict[str, str] = Field(default_factory=dict)
     ascendancy_order: list[str] = Field(default_factory=list)
     gear_priorities: list[GearSlotPriority] = Field(default_factory=list)
     easy_upgrades: list[str] = Field(default_factory=list)
@@ -107,11 +109,51 @@ def encode_guide_share_code(spec: BuildGuideSpec) -> str:
     return f"POE2GUIDE1:{b64}"
 
 
+def encode_guide_view_code(spec: BuildGuideSpec) -> str:
+    """Encode a compact URL-safe POE2VIEW1: token (~4-9 KB) for the static GitHub Pages viewer.
+
+    Strips bulky raw PoB2 XML (`pob_code`) and redundant `live_stats.skills`/`equipment` while
+    preserving `allocated_node_ids`, `attr_overrides`, stats, skills, gear cards, and easy upgrades.
+    """
+    from poe2_mcp.tree_layout import extract_pob_allocated_ids, extract_pob_attr_overrides
+
+    data = spec.model_dump(exclude_none=True)
+    for st in data.get("stages", []):
+        pob_code = st.get("pob_code") or ""
+        ls = st.get("live_stats") or {}
+        if isinstance(ls, dict):
+            char = ls.get("character") if isinstance(ls.get("character"), dict) else {}
+            if pob_code and not char.get("allocated_node_ids"):
+                pob_nodes = extract_pob_allocated_ids(pob_code)
+                if pob_nodes:
+                    char["allocated_node_ids"] = pob_nodes
+            if pob_code and not st.get("attr_overrides"):
+                attrs = extract_pob_attr_overrides(pob_code)
+                if attrs:
+                    st["attr_overrides"] = attrs
+            for drop_k in ("skills", "equipment", "inferred_base_flags"):
+                ls.pop(drop_k, None)
+            if char:
+                ls["character"] = char
+            st["live_stats"] = ls
+        st["pob_code"] = ""
+    raw_json = __import__("json").dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    compressed = zlib.compress(raw_json, level=9)
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"POE2VIEW1:{b64}"
+
+
+def format_guide_share_url(spec: BuildGuideSpec, base_url: str = PUBLIC_VIEWER_BASE_URL) -> str:
+    """Build a clickable zero-backend GitHub Pages URL decoding the guide client-side."""
+    root = base_url.rstrip("/") + "/"
+    return f"{root}#{encode_guide_view_code(spec)}"
+
+
 def decode_guide_share_code(text: str) -> BuildGuideSpec:
-    """Extract and decode a POE2GUIDE1: token from raw code or surrounding chat text."""
+    """Extract and decode a POE2GUIDE1: or POE2VIEW1: token from raw code, URL, or chat text."""
     m = _GUIDE_CODE_RE.search((text or "").strip())
     if not m:
-        raise ValueError("No valid POE2GUIDE1: share code found in input.")
+        raise ValueError("No valid POE2GUIDE1: or POE2VIEW1: share code found in input.")
     token = m.group(1)
     pad = (-len(token)) % 4
     if pad:

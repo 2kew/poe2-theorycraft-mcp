@@ -1,0 +1,955 @@
+"""Build the zero-backend static GitHub Pages viewer in `docs/`.
+
+Generates:
+  - docs/.nojekyll
+  - docs/assets/tree/*.webp        (real PoE2 1.0 tree frames, passive icons, class backgrounds)
+  - docs/data/tree_1_0.json        (full Patch 1.0 tree geometry, edges, ascendancies, live anoints)
+  - docs/data/gem_meta.json        (live Patch 1.0 gem metadata + PoE2DB WebP icon URLs)
+  - docs/guides/index.json         (featured public example guides)
+  - docs/guides/<slug>.guide.json  (copied from public showcase guides)
+  - docs/index.html                (client-side #POE2VIEW1: / #POE2GUIDE1: / ?g=<slug> interactive viewer)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from poe2_mcp import tree_layout, web_guide
+from poe2_mcp.config import DB_PATH, GUIDES_DIR, POB2_DIR
+from poe2_mcp.guide_schema import BuildGuideSpec, PUBLIC_VIEWER_BASE_URL, format_guide_share_url
+
+DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+SHOWCASE_SLUGS = (
+    "shadow-dagger-day1-ascendancy1",
+    "shadow-assassin-poison-leveling",
+)
+
+
+def _copy_tree_assets(docs_dir: Path) -> list[str]:
+    src_dir = POB2_DIR / "src" / "TreeData" / "1_0"
+    dst_dir = docs_dir / "assets" / "tree"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for name in ("frame.webp", "skills.webp"):
+        src = src_dir / name
+        if src.exists():
+            shutil.copy2(src, dst_dir / name)
+            copied.append(name)
+    for src in sorted(src_dir.glob("background-*.webp")):
+        shutil.copy2(src, dst_dir / src.name)
+        copied.append(src.name)
+    return copied
+
+
+def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
+    """Export the full Patch 1.0 passive tree (main + all ascendancies + live anoints)."""
+    layout = tree_layout.load_tree_layout()
+    nodes: dict[int, dict[str, Any]] = layout.get("nodes") or {}
+    orbit_radii: list[float] = layout.get("orbit_radii") or []
+    class_starts: dict[str, int] = layout.get("class_starts") or {}
+    asc_starts: dict[str, int] = layout.get("asc_starts") or {}
+    frame_sprites: dict[str, list[int]] = layout.get("frame_sprites") or {}
+
+    anoint_by_id: dict[int, list[str]] = {}
+    if DB_PATH.exists():
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            pcols = {r[1] for r in conn.execute("PRAGMA table_info(passives)").fetchall()}
+            if "anoint_recipe_json" in pcols:
+                for pid, aj in conn.execute(
+                    "SELECT id, anoint_recipe_json FROM passives WHERE anoint_recipe_json != '[]'"
+                ).fetchall():
+                    oils = json.loads(aj or "[]")
+                    if oils:
+                        anoint_by_id[int(pid)] = oils
+
+    sprite_icons: list[list[int]] = []
+    icon_idx_map: dict[tuple[int, int, int, int], int] = {}
+
+    def _icon_idx(n_obj: dict[str, Any]) -> int:
+        rect = n_obj.get("icon_rect")
+        if not rect or len(rect) != 4:
+            return -1
+        key = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        idx = icon_idx_map.get(key)
+        if idx is None:
+            idx = len(sprite_icons)
+            icon_idx_map[key] = idx
+            sprite_icons.append(list(key))
+        return idx
+
+    def _extra_meta(nid_val: int, n_obj: dict[str, Any]) -> dict[str, Any] | None:
+        meta_obj: dict[str, Any] = {}
+        oils = anoint_by_id.get(nid_val)
+        if oils:
+            meta_obj["anoint"] = oils
+        reqs = n_obj.get("unlock_reqs") or []
+        if reqs:
+            meta_obj["req"] = [
+                {"id": int(u), "name": nodes[int(u)]["name"] if int(u) in nodes else str(u)}
+                for u in reqs
+            ]
+        return meta_obj or None
+
+    main_nodes: list[list[Any]] = []
+    main_ids: set[int] = set()
+    asc_buckets: dict[str, list[int]] = {}
+
+    for nid in sorted(nodes.keys()):
+        n = nodes[nid]
+        asc = n.get("asc") or ""
+        ic_idx = _icon_idx(n)
+        extra = _extra_meta(nid, n)
+        dname = str(n.get("name") or "")
+        dstats = list(n.get("stats") or [])
+        row: list[Any] = [nid, n["x"], n["y"], n["kind_code"], dname, dstats, ic_idx]
+        if extra:
+            row.append(extra)
+        if asc:
+            asc_buckets.setdefault(asc, []).append(nid)
+        else:
+            main_ids.add(nid)
+            main_nodes.append(row)
+
+    seen_main: set[tuple[int, int]] = set()
+    main_edges: list[list[int]] = []
+    for nid in sorted(main_ids):
+        for tid, orb in nodes[nid]["conns"]:
+            if tid not in main_ids:
+                continue
+            pair = (nid, tid) if nid < tid else (tid, nid)
+            if pair in seen_main:
+                continue
+            seen_main.add(pair)
+            main_edges.append([nid, tid, orb])
+
+    ascendancies: dict[str, dict[str, Any]] = {}
+    for asc_name, asc_ids in sorted(asc_buckets.items()):
+        asc_id_set = set(asc_ids)
+        asc_nodes_out: list[list[Any]] = []
+        for nid in sorted(asc_ids):
+            n = nodes[nid]
+            ic_idx = _icon_idx(n)
+            extra = _extra_meta(nid, n)
+            row = [nid, n["x"], n["y"], n["kind_code"], str(n.get("name") or ""), list(n.get("stats") or []), ic_idx]
+            if extra:
+                row.append(extra)
+            asc_nodes_out.append(row)
+        seen_a: set[tuple[int, int]] = set()
+        asc_edges_out: list[list[int]] = []
+        for nid in sorted(asc_ids):
+            for tid, orb in nodes[nid]["conns"]:
+                if tid not in asc_id_set:
+                    continue
+                pair = (nid, tid) if nid < tid else (tid, nid)
+                if pair in seen_a:
+                    continue
+                seen_a.add(pair)
+                asc_edges_out.append([nid, tid, orb])
+        ascendancies[asc_name] = {
+            "startId": asc_starts.get(asc_name),
+            "nodes": asc_nodes_out,
+            "edges": asc_edges_out,
+        }
+
+    out = {
+        "treeVersion": "1_0",
+        "orbitRadii": orbit_radii,
+        "classStarts": class_starts,
+        "ascStarts": asc_starts,
+        "frameSprites": frame_sprites,
+        "spriteIcons": sprite_icons,
+        "main": {"nodes": main_nodes, "edges": main_edges},
+        "ascendancies": ascendancies,
+    }
+    data_dir = docs_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    out_path = data_dir / "tree_1_0.json"
+    out_path.write_text(json.dumps(out, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    return {"path": str(out_path), "kb": round(out_path.stat().st_size / 1024, 1), "nodes": len(main_nodes), "ascendancies": len(ascendancies)}
+
+
+def _export_gem_meta_json(docs_dir: Path) -> dict[str, Any]:
+    """Export all live Patch 1.0 gem metadata + CDN icon URLs."""
+    meta: dict[str, dict[str, Any]] = {}
+    if DB_PATH.exists():
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT name, gem_type, spirit_cost, mana_cost, tag_string, description,
+                       icon_path, crafting_level, is_lineage, req_str, req_dex, req_int
+                FROM gems
+                WHERE COALESCE(availability, 'craftable') != 'retired_or_unavailable'
+                ORDER BY name
+                """
+            ).fetchall()
+            for r in rows:
+                name = str(r["name"] or "").strip()
+                if not name:
+                    continue
+                raw_icon = str(r["icon_path"] or "")
+                icon_url = web_guide._icon_path_to_cdn_url(raw_icon) if raw_icon else ""
+                c_lvl = int(r["crafting_level"] or 0) if str(r["crafting_level"] or "").isdigit() else 0
+                is_lin = bool(int(r["is_lineage"] or 0)) if str(r["is_lineage"] or "").isdigit() else False
+                meta[name] = {
+                    "color": web_guide._classify_gem_color(name, r),
+                    "type": str(r["gem_type"] or ""),
+                    "spirit": float(r["spirit_cost"] or 0.0),
+                    "mana": float(r["mana_cost"] or 0.0) if r["mana_cost"] not in (None, "") else 0.0,
+                    "tags": str(r["tag_string"] or ""),
+                    "desc": str(r["description"] or ""),
+                    "matched": name,
+                    "iconUrl": icon_url,
+                    "tier": c_lvl,
+                    "lineage": is_lin,
+                }
+    out_path = docs_dir / "data" / "gem_meta.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(meta, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    return {"path": str(out_path), "kb": round(out_path.stat().st_size / 1024, 1), "count": len(meta)}
+
+
+def _export_showcase_guides(docs_dir: Path) -> list[dict[str, Any]]:
+    """Copy public showcase guides (no personal characters) into docs/guides/."""
+    g_dir = docs_dir / "guides"
+    g_dir.mkdir(parents=True, exist_ok=True)
+    featured: list[dict[str, Any]] = []
+    for slug in SHOWCASE_SLUGS:
+        src = GUIDES_DIR / f"{slug}.guide.json"
+        if not src.exists():
+            continue
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        spec_dict = raw.get("spec") or raw
+        spec = BuildGuideSpec.model_validate(spec_dict)
+        share_url = format_guide_share_url(spec)
+        # Keep showcase JSON lean (strip bloated live_stats.skills/equipment)
+        for st in spec_dict.get("stages", []):
+            ls = st.get("live_stats") or {}
+            if isinstance(ls, dict):
+                for drop_k in ("skills", "equipment", "inferred_base_flags"):
+                    ls.pop(drop_k, None)
+        (g_dir / f"{slug}.guide.json").write_text(
+            json.dumps({"share_code": raw.get("share_code", ""), "share_url": share_url, "spec": spec_dict}, separators=(",", ":"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        sc = spec.scorecard or (spec.stages[-1].feel_audit if spec.stages else {})
+        featured.append(
+            {
+                "slug": spec.slug,
+                "title": spec.title,
+                "subtitle": spec.subtitle or spec.overview[:140],
+                "base_class": spec.base_class,
+                "ascendancy": spec.ascendancy,
+                "patch": spec.patch,
+                "budget": spec.budget,
+                "grade": sc.get("grade", "A"),
+                "score": round(float(sc.get("overall_score", 0.0) or 0.0), 1),
+                "stages": len(spec.stages),
+            }
+        )
+    (g_dir / "index.json").write_text(json.dumps(featured, indent=2), encoding="utf-8")
+    return featured
+
+
+def _extract_guide_engine_js() -> str:
+    """Extract the live guide script body from web_guide._HTML_TEMPLATE so docs/index.html shares 100% of the renderer."""
+    tpl = web_guide._HTML_TEMPLATE
+    m = re.search(r"<script>\s*\(function\(\)\s*\{\s*const DATA = __DATA_JSON__;\s*(.*)\}\)\(\);\s*</script>", tpl, re.S)
+    if not m:
+        raise RuntimeError("Could not extract guide script engine from web_guide._HTML_TEMPLATE")
+    return m.group(1)
+
+
+def _extract_guide_markup_html() -> str:
+    """Extract the inner `<div class='outer'>...</div>` template from web_guide._HTML_TEMPLATE."""
+    tpl = web_guide._HTML_TEMPLATE
+    m = re.search(r"<body>\s*(<div class=\"outer\">.*?)\s*<script>", tpl, re.S)
+    if not m:
+        raise RuntimeError("Could not extract guide markup from web_guide._HTML_TEMPLATE")
+    return m.group(1)
+
+
+def _build_index_html(docs_dir: Path) -> Path:
+    theme_css = web_guide._THEME_CSS
+    shell_css = web_guide._SHELL_FULL_CSS
+    extra_css = web_guide._EXTRA_CSS
+    guide_markup = _extract_guide_markup_html()
+    engine_js = _extract_guide_engine_js()
+
+    viewer_css = """
+.viewer-bar {
+  max-width: 1140px;
+  margin: 0 auto 12px auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-gold);
+  background: linear-gradient(180deg, rgba(23,26,38,0.96), rgba(12,14,22,0.96));
+}
+.viewer-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--primary-bright, #f2cf7e);
+  letter-spacing: 0.04em;
+  text-decoration: none;
+}
+.viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.landing-wrap {
+  max-width: 880px;
+  margin: 24px auto;
+}
+.paste-box {
+  width: 100%;
+  min-height: 112px;
+  background: #090b12;
+  color: var(--foreground);
+  border: 1px solid #353129;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  resize: vertical;
+  margin-bottom: 10px;
+}
+.paste-box:focus { outline: none; border-color: var(--primary); }
+.featured-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.feat-card {
+  display: block;
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px 14px;
+  background: linear-gradient(180deg, #151824, #0d0f18);
+  color: var(--foreground);
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+.feat-card:hover { border-color: var(--primary); transform: translateY(-1px); }
+.feat-title { font-family: var(--font-display); font-size: 15px; font-weight: 700; color: var(--primary-bright, #f2cf7e); margin-bottom: 4px; }
+.feat-sub { font-size: 12px; color: var(--muted-foreground); margin-bottom: 8px; line-height: 1.4; }
+.err-banner {
+  margin: 10px 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239,68,68,0.55);
+  background: rgba(239,68,68,0.12);
+  color: #fecaca;
+  font-size: 12.5px;
+  display: none;
+}
+.loading-banner {
+  max-width: 720px;
+  margin: 40px auto;
+  text-align: center;
+  padding: 24px;
+  border: 1px solid var(--border-gold);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--primary-bright, #f2cf7e);
+  font-size: 14px;
+}
+"""
+
+    guide_markup_json = json.dumps(guide_markup)
+    base_url_json = json.dumps(PUBLIC_VIEWER_BASE_URL)
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PoE2 Patch 1.0 Build Guide Viewer</title>
+<style>
+{theme_css}
+{shell_css}
+{extra_css}
+{viewer_css}
+</style>
+</head>
+<body>
+<div class="viewer-bar" id="viewerBar">
+  <a class="viewer-brand" href="./" id="viewerHomeLink">POE2 PATCH 1.0 BUILD VIEWER</a>
+  <div class="viewer-actions">
+    <button type="button" class="btn sm" id="btnTogglePaste" style="display:none;">Load Another Guide</button>
+    <a class="btn sm" href="https://github.com/2kew/poe2-theorycraft-mcp" target="_blank" rel="noopener">GitHub / MCP</a>
+  </div>
+</div>
+
+<div id="loadingBox" class="loading-banner" style="display:none;">Loading Patch 1.0 passive tree &amp; build guide...</div>
+
+<div id="landingRoot" class="landing-wrap">
+  <div class="card hero-card">
+    <h1 class="title" style="margin-bottom:6px;">PoE2 Patch 1.0 Interactive Build Viewer</h1>
+    <p class="subtitle" style="margin-bottom:10px;max-width:100%;">
+      Zero-backend shareable viewer for <strong>poe2-theorycraft-mcp</strong>. Open any <code>#POE2VIEW1:</code> / <code>#POE2GUIDE1:</code> link or paste a code from Antigravity, Claude, ChatGPT, or Codex below.
+    </p>
+    <textarea id="pasteInput" class="paste-box" placeholder="Paste a POE2GUIDE1:... or POE2VIEW1:... code (or a full agent share message)..."></textarea>
+    <div id="errBanner" class="err-banner"></div>
+    <div class="toolbar">
+      <button type="button" class="btn primary" id="btnOpenPaste">Open Interactive Guide</button>
+      <button type="button" class="btn" id="btnMakeLink">Copy Shareable Public Link</button>
+      <span class="toast" id="landingToast"></span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="section-title">Featured Patch 1.0 Guides</div>
+    <div id="featuredGrid" class="featured-grid"></div>
+  </div>
+</div>
+
+<div id="guideMount" style="display:none;"></div>
+
+<script>
+(function() {{
+  const GUIDE_MARKUP_TEMPLATE = {guide_markup_json};
+  const PUBLIC_BASE_URL = {base_url_json};
+  const CODE_RE = /POE2(GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)/;
+  const RADAR_AXES = [
+    ["clear_speed", "Clear"],
+    ["boss_dps", "Boss"],
+    ["survivability", "Defense"],
+    ["recovery_sustain", "Sustain"],
+    ["button_comfort", "Comfort"],
+    ["budget_accessibility", "Budget"]
+  ];
+
+  let cachedTree = null;
+  let cachedGems = null;
+
+  function escHtml(s) {{
+    return String(s || "").replace(/[&<>"]/g, c => ({{ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }}[c]));
+  }}
+
+  function showErr(msg) {{
+    const el = document.getElementById("errBanner");
+    if (!el) return;
+    if (!msg) {{ el.style.display = "none"; el.textContent = ""; return; }}
+    el.textContent = msg;
+    el.style.display = "block";
+  }}
+
+  function base64UrlToBytes(b64u) {{
+    let b64 = b64u.replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }}
+
+  function bytesToBase64Url(bytes) {{
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }}
+    return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+  }}
+
+  async function zlibInflate(bytes) {{
+    const tryFmt = async (fmt) => {{
+      const ds = new DecompressionStream(fmt);
+      const writer = ds.writable.getWriter();
+      writer.write(bytes);
+      writer.close();
+      const buf = await new Response(ds.readable).arrayBuffer();
+      return new TextDecoder("utf-8").decode(buf);
+    }};
+    try {{ return await tryFmt("deflate"); }}
+    catch (e) {{ return await tryFmt("deflate-raw"); }}
+  }}
+
+  async function zlibDeflate(str) {{
+    const bytes = new TextEncoder().encode(str);
+    const cs = new CompressionStream("deflate");
+    const writer = cs.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const buf = await new Response(cs.readable).arrayBuffer();
+    return new Uint8Array(buf);
+  }}
+
+  async function decodeGuideToken(text) {{
+    const m = CODE_RE.exec(String(text || "").trim());
+    if (!m) throw new Error("No valid POE2GUIDE1: or POE2VIEW1: code found.");
+    const rawBytes = base64UrlToBytes(m[2]);
+    const jsonStr = await zlibInflate(rawBytes);
+    const spec = JSON.parse(jsonStr);
+    return {{ kind: m[1], token: "POE2" + m[1] + "1:" + m[2], spec }};
+  }}
+
+  async function encodeCompactViewToken(spec) {{
+    const clone = JSON.parse(JSON.stringify(spec));
+    (clone.stages || []).forEach(st => {{
+      if (st.live_stats && typeof st.live_stats === "object") {{
+        delete st.live_stats.skills;
+        delete st.live_stats.equipment;
+        delete st.live_stats.inferred_base_flags;
+      }}
+      st.pob_code = "";
+    }});
+    const deflated = await zlibDeflate(JSON.stringify(clone));
+    return "POE2VIEW1:" + bytesToBase64Url(deflated);
+  }}
+
+  async function decodePobNodeAndAttr(pobCode) {{
+    if (!pobCode || !String(pobCode).trim()) return {{ nodes: [], attrs: {{}} }};
+    try {{
+      const xml = await zlibInflate(base64UrlToBytes(String(pobCode).trim()));
+      const nodes = [];
+      const nm = /<Spec\\b[^>]*\\bnodes="([^"]*)"/i.exec(xml);
+      if (nm) {{
+        nm[1].split(",").forEach(t => {{
+          const s = t.trim();
+          if (/^\\d+$/.test(s)) nodes.push(Number(s));
+        }});
+      }}
+      const attrs = {{}};
+      const am = /<AttributeOverride\\b([^>]*)\\/?>/i.exec(xml);
+      if (am) {{
+        const cmap = {{ dexNodes: "D", intNodes: "I", strNodes: "S" }};
+        const re = /(dexNodes|intNodes|strNodes)="([^"]*)"/g;
+        let pm;
+        while ((pm = re.exec(am[1])) !== null) {{
+          const code = cmap[pm[1]];
+          pm[2].split(",").forEach(t => {{
+            const s = t.trim();
+            if (/^\\d+$/.test(s)) attrs[s] = code;
+          }});
+        }}
+      }}
+      return {{ nodes, attrs }};
+    }} catch (e) {{
+      return {{ nodes: [], attrs: {{}} }};
+    }}
+  }}
+
+  async function ensureStaticData() {{
+    const [t, g] = await Promise.all([
+      cachedTree ? Promise.resolve(cachedTree) : fetch("./data/tree_1_0.json").then(r => r.json()),
+      cachedGems ? Promise.resolve(cachedGems) : fetch("./data/gem_meta.json").then(r => r.json())
+    ]);
+    cachedTree = t;
+    cachedGems = g;
+    return {{ treeDb: t, gemDb: g }};
+  }}
+
+  function buildRadarSvg(scores) {{
+    const cx = 160, cy = 110, r = 68, n = RADAR_AXES.length;
+    const rings = [0.25, 0.5, 0.75, 1.0].map(frac => {{
+      const pts = [];
+      for (let i = 0; i < n; i++) {{
+        const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+        pts.push((cx + r * frac * Math.cos(ang)).toFixed(1) + "," + (cy + r * frac * Math.sin(ang)).toFixed(1));
+      }}
+      return '<polygon points="' + pts.join(" ") + '" fill="none" stroke="var(--border)" stroke-width="1" opacity="0.65"/>';
+    }});
+    const spokes = [], labels = [], dataPts = [], dots = [];
+    RADAR_AXES.forEach(([key, label], i) => {{
+      const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+      spokes.push('<line x1="' + cx + '" y1="' + cy + '" x2="' + (cx + r * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r * Math.sin(ang)).toFixed(1) + '" stroke="var(--border)" stroke-width="1" opacity="0.65"/>');
+      const val = Number((scores && scores[key] && scores[key].score) || 0);
+      const frac = Math.max(0.05, Math.min(1.0, val / 10.0));
+      const dx = (cx + r * frac * Math.cos(ang)).toFixed(1);
+      const dy = (cy + r * frac * Math.sin(ang)).toFixed(1);
+      dataPts.push(dx + "," + dy);
+      dots.push('<circle cx="' + dx + '" cy="' + dy + '" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>');
+      const lx = (cx + (r + 14) * Math.cos(ang)).toFixed(1);
+      const ly = (cy + (r + 16) * Math.sin(ang) + 4).toFixed(1);
+      const anchor = Math.cos(ang) > 0.35 ? "start" : (Math.cos(ang) < -0.35 ? "end" : "middle");
+      labels.push('<text x="' + lx + '" y="' + ly + '" text-anchor="' + anchor + '" fill="var(--foreground)" font-size="11" font-weight="600">' + escHtml(label) + ' ' + val.toFixed(1) + '</text>');
+    }});
+    return '<svg viewBox="0 0 320 220" width="320" height="220" role="img" aria-label="Build feel radar">' +
+      rings.join("") + spokes.join("") +
+      '<polygon points="' + dataPts.join(" ") + '" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>' +
+      dots.join("") + labels.join("") + '</svg>';
+  }}
+
+  async function buildTreePayloadForSpec(spec, treeDb) {{
+    const mainNodesById = new Map();
+    (treeDb.main.nodes || []).forEach(r => mainNodesById.set(r[0], r));
+    const ascNodesById = new Map();
+    const nodeAscMap = new Map();
+    Object.entries(treeDb.ascendancies || {{}}).forEach(([aname, aobj]) => {{
+      (aobj.nodes || []).forEach(r => {{
+        ascNodesById.set(r[0], r);
+        nodeAscMap.set(r[0], aname);
+      }});
+    }});
+
+    const classStartId = (treeDb.classStarts || {{}})[spec.base_class] || null;
+    const neededAscs = new Set();
+    if (spec.ascendancy && spec.ascendancy !== "None") neededAscs.add(spec.ascendancy);
+    if (spec.endgame_pivot_ascendancy && spec.endgame_pivot_ascendancy !== "None") neededAscs.add(spec.endgame_pivot_ascendancy);
+
+    const stageOut = [];
+    let prevMainSet = new Set();
+
+    for (const st of (spec.stages || [])) {{
+      const ch = (st.live_stats && st.live_stats.character) || {{}};
+      let alloc = (ch.allocated_node_ids || []).map(Number).filter(id => mainNodesById.has(id) || ascNodesById.has(id));
+      let attrMap = Object.assign({{}}, st.attr_overrides || {{}});
+      if ((!alloc.length || !Object.keys(attrMap).length) && st.pob_code) {{
+        const dec = await decodePobNodeAndAttr(st.pob_code);
+        if (!alloc.length) alloc = dec.nodes.filter(id => mainNodesById.has(id) || ascNodesById.has(id));
+        if (!Object.keys(attrMap).length) attrMap = dec.attrs;
+      }}
+      const mainAlloc = [];
+      const ascAlloc = [];
+      let ascName = (ch.ascendancy_name && ch.ascendancy_name !== "None") ? ch.ascendancy_name : "";
+      alloc.forEach(nid => {{
+        if (nodeAscMap.has(nid)) {{
+          ascAlloc.push(nid);
+          if (!ascName) ascName = nodeAscMap.get(nid);
+          neededAscs.add(nodeAscMap.get(nid));
+        }} else if (mainNodesById.has(nid)) {{
+          mainAlloc.push(nid);
+        }}
+      }});
+      if (ascName) neededAscs.add(ascName);
+
+      const newInStage = mainAlloc.filter(id => !prevMainSet.has(id));
+      const notables = [];
+      mainAlloc.forEach(nid => {{
+        const r = mainNodesById.get(nid);
+        if (r && (r[3] === 2 || r[3] === 3 || r[3] === 4)) {{
+          notables.push({{ id: nid, name: r[4] || (r[3] === 4 ? "Jewel Socket" : ""), kind: r[3], asc: "", isNew: !prevMainSet.has(nid) }});
+        }}
+      }});
+      ascAlloc.forEach(nid => {{
+        const r = ascNodesById.get(nid);
+        if (r && (r[3] === 2 || r[3] === 3)) {{
+          notables.push({{ id: nid, name: r[4] || "", kind: r[3], asc: ascName, isNew: true }});
+        }}
+      }});
+      mainAlloc.forEach(id => prevMainSet.add(id));
+
+      const mainPaid = mainAlloc.filter(id => id !== classStartId).length;
+      const ascStartId = ascName ? ((treeDb.ascStarts || {{}})[ascName] || null) : null;
+      const ascPaid = ascAlloc.filter(id => id !== ascStartId).length;
+
+      stageOut.push({{
+        allocated: mainAlloc,
+        order: (st.allocation_order && st.allocation_order.length) ? st.allocation_order : mainAlloc,
+        newInStage,
+        paidCount: mainPaid,
+        ascName,
+        ascAllocated: ascAlloc,
+        ascOrder: ascAlloc,
+        ascPaidCount: ascPaid,
+        attrMap,
+        notables
+      }});
+    }}
+
+    const ascOut = {{}};
+    neededAscs.forEach(a => {{
+      if (treeDb.ascendancies && treeDb.ascendancies[a]) ascOut[a] = treeDb.ascendancies[a];
+    }});
+
+    return {{
+      orbitRadii: treeDb.orbitRadii || [],
+      baseClass: spec.base_class || "Shadow",
+      classStartId,
+      frameSprites: treeDb.frameSprites || {{}},
+      spriteIcons: treeDb.spriteIcons || [],
+      main: treeDb.main,
+      ascendancies: ascOut,
+      stages: stageOut
+    }};
+  }}
+
+  function buildGemMetaForSpec(spec, gemDb) {{
+    const out = {{}};
+    const normMap = new Map();
+    Object.keys(gemDb).forEach(k => normMap.set(k.toLowerCase(), k));
+    const addGem = (raw) => {{
+      const g = String(raw || "").trim();
+      if (!g || out[g]) return;
+      if (gemDb[g]) {{ out[g] = gemDb[g]; return; }}
+      const low = g.toLowerCase();
+      if (normMap.has(low)) {{ out[g] = gemDb[normMap.get(low)]; return; }}
+      const clean = g.split(/\\s*(?:->|\\u2192)\\s*/).pop().replace(/\\s*\\([^)]*\\)\\s*/g, "").trim();
+      if (gemDb[clean]) {{ out[g] = gemDb[clean]; out[clean] = gemDb[clean]; return; }}
+      if (normMap.has(clean.toLowerCase())) {{
+        const hit = gemDb[normMap.get(clean.toLowerCase())];
+        out[g] = hit; out[clean] = hit; return;
+      }}
+      out[g] = {{ color: "hyb", type: "", spirit: 0, mana: 0, tags: "", desc: "", matched: "", iconUrl: "", tier: 0, lineage: false }};
+    }};
+    (spec.stages || []).forEach(st => {{
+      (st.skills || []).forEach(sk => (sk.gems || []).forEach(addGem));
+      (st.leveling_steps || []).forEach(lv => (lv.uncut_picks || []).forEach(addGem));
+    }});
+    return out;
+  }}
+
+  function runGuideEngine(DATA) {{
+    {engine_js}
+  }}
+
+  async function mountGuide(spec, rawShareCode, explicitShareUrl) {{
+    document.getElementById("loadingBox").style.display = "block";
+    document.getElementById("landingRoot").style.display = "none";
+    const mountEl = document.getElementById("guideMount");
+    mountEl.style.display = "none";
+    try {{
+      const {{ treeDb, gemDb }} = await ensureStaticData();
+      const treePayload = await buildTreePayloadForSpec(spec, treeDb);
+      const gemMeta = buildGemMetaForSpec(spec, gemDb);
+      const clsSlug = String(spec.base_class || "shadow").toLowerCase().replace(/[^a-z0-9]+/g, "");
+      const treeAssets = {{
+        frameUrl: "./assets/tree/frame.webp",
+        skillsUrl: "./assets/tree/skills.webp",
+        classBgUrl: "./assets/tree/background-" + clsSlug + ".webp"
+      }};
+      const viewToken = await encodeCompactViewToken(spec);
+      const shareUrl = explicitShareUrl || (PUBLIC_BASE_URL + "#" + viewToken);
+      const shareCode = rawShareCode || viewToken;
+      const agentSnippet = "Load this PoE2 " + (spec.patch || "1.0.0") + " build guide ('" + spec.title + "' - " + spec.base_class + "/" + spec.ascendancy + ") via `import_build_guide` so we can track, customize, or simulate it live:\\n" + shareCode;
+
+      const scorecard = spec.scorecard || ((spec.stages && spec.stages.length) ? (spec.stages[spec.stages.length - 1].feel_audit || {{}}) : {{}});
+      const overallScore = Number(scorecard.overall_score || 0);
+      const grade = String(scorecard.grade || "A");
+      const scores = scorecard.scores || {{}};
+      const radarSvg = buildRadarSvg(scores);
+
+      const barsHtml = RADAR_AXES.map(([key, label]) => {{
+        const entry = scores[key] || {{}};
+        const val = Number(entry.score || 0);
+        const pct = Math.max(0, Math.min(100, val * 10));
+        return '<div class="bar-row"><div class="bar-top"><span>' + escHtml(label) + '</span><span>' + val.toFixed(1) + '/10</span></div>' +
+          '<div class="bar-track"><div class="bar-fill" style="width:' + pct.toFixed(1) + '%;"></div></div>' +
+          '<div class="bar-note">' + escHtml(entry.note || "") + '</div></div>';
+      }}).join("");
+
+      const gatesHtml = (scorecard.gates || []).map(g =>
+        '<span class="gate ' + escHtml(g.status || "PASS") + '">[' + escHtml(g.status || "PASS") + '] ' + escHtml(g.category || "") + ': ' + escHtml(g.message || "") + '</span>'
+      ).join("");
+
+      const tagsHtml = (spec.playstyle_tags || []).map(t => '<span class="badge">' + escHtml(t) + '</span>').join("");
+      const pivotBadge = spec.endgame_pivot_ascendancy ? '<span class="badge accent">Optional Pivot: ' + escHtml(spec.endgame_pivot_ascendancy) + '</span>' : "";
+      const heroMechText = String(spec.core_mechanic || spec.overview || "").trim();
+      const heroMechHtml = heroMechText ? '<div class="hero-mechanic"><span class="hero-mechanic-lbl">Core Mechanic</span>' + escHtml(heroMechText) + '</div>' : "";
+      const hasLvlStage = (spec.stages || []).some(st => /campaign|level|act/i.test(String(st.stage_type || "")));
+      const mainSecTitle = ((spec.stages || []).length <= 1)
+        ? "Passive Tree, Skill Links &amp; Gear"
+        : (hasLvlStage ? "Passive Skill Tree, Gem Links &amp; Progression" : "Endgame Setup, Passive Tree &amp; Gear");
+
+      const replacements = {{
+        "__TITLE_ESC__": escHtml(spec.title || "PoE2 Build Guide"),
+        "__SUBTITLE_ESC__": escHtml(spec.subtitle || String(spec.overview || "").slice(0, 160)),
+        "__HERO_MECHANIC_HTML__": heroMechHtml,
+        "__MAIN_SECTION_TITLE__": mainSecTitle,
+        "__PATCH_ESC__": escHtml(spec.patch || "1.0.0"),
+        "__CLASS_ESC__": escHtml(spec.base_class || ""),
+        "__ASC_ESC__": escHtml(spec.ascendancy || ""),
+        "__BUDGET_ESC__": escHtml(spec.budget || "league_start"),
+        "__PIVOT_BADGE__": pivotBadge,
+        "__TAGS_HTML__": tagsHtml,
+        "__GRADE_ESC__": escHtml(grade),
+        "__OVERALL_SCORE__": overallScore.toFixed(1),
+        "__RADAR_SVG__": radarSvg,
+        "__BARS_HTML__": barsHtml,
+        "__VERDICT_ESC__": escHtml(scorecard.verdict || ""),
+        "__GATES_HTML__": gatesHtml,
+        "__OVERVIEW_ESC__": escHtml(spec.overview || ""),
+        "__MECH_LI__": (spec.mechanic_proof || []).map(m => "<li>" + escHtml(m) + "</li>").join(""),
+        "__PROS_LI__": (spec.pros || []).map(p => "<li>" + escHtml(p) + "</li>").join(""),
+        "__CONS_LI__": (spec.cons || []).map(c => "<li>" + escHtml(c) + "</li>").join("")
+      }};
+
+      let markup = GUIDE_MARKUP_TEMPLATE;
+      Object.entries(replacements).forEach(([k, v]) => {{ markup = markup.split(k).join(v); }});
+      mountEl.innerHTML = markup;
+      document.title = (spec.title || "Build Guide") + " — PoE2 1.0 Viewer";
+
+      const DATA = {{
+        slug: spec.slug || "shared-build",
+        title: spec.title || "Shared Build",
+        shareCode,
+        shareUrl,
+        agentSnippet,
+        stages: spec.stages || [],
+        verificationTests: spec.verification_tests || [],
+        tree: treePayload,
+        treeAssets,
+        gemMeta
+      }};
+
+      document.getElementById("loadingBox").style.display = "none";
+      mountEl.style.display = "block";
+      document.getElementById("btnTogglePaste").style.display = "inline-flex";
+      runGuideEngine(DATA);
+    }} catch (err) {{
+      document.getElementById("loadingBox").style.display = "none";
+      document.getElementById("landingRoot").style.display = "block";
+      showErr("Failed to open build guide: " + (err && err.message ? err.message : String(err)));
+    }}
+  }}
+
+  async function loadFeatured() {{
+    const grid = document.getElementById("featuredGrid");
+    if (!grid) return;
+    try {{
+      const list = await fetch("./guides/index.json").then(r => r.json());
+      if (!Array.isArray(list) || !list.length) {{
+        grid.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">Paste any POE2GUIDE1: or POE2VIEW1: code above to open it.</div>';
+        return;
+      }}
+      grid.innerHTML = list.map(g =>
+        '<button type="button" class="feat-card" data-slug="' + escHtml(g.slug) + '">' +
+          '<div class="feat-title">' + escHtml(g.title) + '</div>' +
+          '<div class="feat-sub">' + escHtml(g.subtitle) + '</div>' +
+          '<div class="badges">' +
+            '<span class="badge accent">' + escHtml(g.base_class) + ' &rarr; ' + escHtml(g.ascendancy) + '</span>' +
+            '<span class="badge">Feel ' + escHtml(g.grade) + ' (' + escHtml(g.score) + ')</span>' +
+            '<span class="badge">Patch ' + escHtml(g.patch) + '</span>' +
+          '</div>' +
+        '</button>'
+      ).join("");
+      grid.querySelectorAll(".feat-card").forEach(btn => {{
+        btn.addEventListener("click", () => {{
+          const slug = btn.getAttribute("data-slug");
+          history.pushState(null, "", "?g=" + encodeURIComponent(slug));
+          bootFromLocation();
+        }});
+      }});
+    }} catch (e) {{
+      grid.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">Paste any POE2GUIDE1: or POE2VIEW1: code above.</div>';
+    }}
+  }}
+
+  async function bootFromLocation() {{
+    showErr("");
+    const hash = window.location.hash || "";
+    if (CODE_RE.test(hash)) {{
+      try {{
+        const dec = await decodeGuideToken(hash);
+        await mountGuide(dec.spec, dec.token, window.location.href);
+        return;
+      }} catch (e) {{
+        showErr("Could not decode URL share code: " + (e && e.message ? e.message : String(e)));
+      }}
+    }}
+    const params = new URLSearchParams(window.location.search || "");
+    const slug = params.get("g");
+    if (slug && /^[a-z0-9_-]+$/i.test(slug)) {{
+      document.getElementById("loadingBox").style.display = "block";
+      document.getElementById("landingRoot").style.display = "none";
+      try {{
+        const payload = await fetch("./guides/" + slug + ".guide.json").then(r => {{
+          if (!r.ok) throw new Error("Guide '" + slug + "' not found");
+          return r.json();
+        }});
+        await mountGuide(payload.spec || payload, payload.share_code || "", payload.share_url || window.location.href);
+        return;
+      }} catch (e) {{
+        document.getElementById("loadingBox").style.display = "none";
+        document.getElementById("landingRoot").style.display = "block";
+        showErr(e && e.message ? e.message : String(e));
+      }}
+    }}
+    document.getElementById("guideMount").style.display = "none";
+    document.getElementById("landingRoot").style.display = "block";
+    document.getElementById("btnTogglePaste").style.display = "none";
+  }}
+
+  document.getElementById("btnOpenPaste").addEventListener("click", async () => {{
+    showErr("");
+    const raw = document.getElementById("pasteInput").value;
+    try {{
+      const dec = await decodeGuideToken(raw);
+      const compact = await encodeCompactViewToken(dec.spec);
+      history.replaceState(null, "", "#" + compact);
+      await mountGuide(dec.spec, dec.token, PUBLIC_BASE_URL + "#" + compact);
+    }} catch (e) {{
+      showErr(e && e.message ? e.message : String(e));
+    }}
+  }});
+
+  document.getElementById("btnMakeLink").addEventListener("click", async () => {{
+    showErr("");
+    const raw = document.getElementById("pasteInput").value;
+    try {{
+      const dec = await decodeGuideToken(raw);
+      const compact = await encodeCompactViewToken(dec.spec);
+      const url = PUBLIC_BASE_URL + "#" + compact;
+      await navigator.clipboard.writeText(url);
+      const t = document.getElementById("landingToast");
+      t.textContent = "Copied public link (" + Math.round(url.length / 1024 * 10) / 10 + " KB)!";
+      setTimeout(() => {{ t.textContent = ""; }}, 3000);
+    }} catch (e) {{
+      showErr(e && e.message ? e.message : String(e));
+    }}
+  }});
+
+  document.getElementById("btnTogglePaste").addEventListener("click", () => {{
+    document.getElementById("guideMount").style.display = "none";
+    document.getElementById("landingRoot").style.display = "block";
+    document.getElementById("btnTogglePaste").style.display = "none";
+    history.pushState(null, "", "./");
+  }});
+
+  document.getElementById("viewerHomeLink").addEventListener("click", (e) => {{
+    e.preventDefault();
+    document.getElementById("guideMount").style.display = "none";
+    document.getElementById("landingRoot").style.display = "block";
+    document.getElementById("btnTogglePaste").style.display = "none";
+    history.pushState(null, "", "./");
+  }});
+
+  window.addEventListener("hashchange", bootFromLocation);
+  window.addEventListener("popstate", bootFromLocation);
+  loadFeatured();
+  bootFromLocation();
+}})();
+</script>
+</body>
+</html>
+"""
+    out_path = docs_dir / "index.html"
+    out_path.write_text(html_doc, encoding="utf-8")
+    return out_path
+
+
+def build_pages_viewer(docs_dir: Path = DOCS_DIR) -> dict[str, Any]:
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    (docs_dir / ".nojekyll").write_text("", encoding="utf-8")
+    copied_assets = _copy_tree_assets(docs_dir)
+    tree_info = _export_full_tree_json(docs_dir)
+    gem_info = _export_gem_meta_json(docs_dir)
+    featured = _export_showcase_guides(docs_dir)
+    index_path = _build_index_html(docs_dir)
+    return {
+        "index_html": str(index_path),
+        "index_kb": round(index_path.stat().st_size / 1024, 1),
+        "tree_assets_count": len(copied_assets),
+        "tree_json": tree_info,
+        "gem_meta_json": gem_info,
+        "featured_guides": len(featured),
+    }
+
+
+if __name__ == "__main__":
+    res = build_pages_viewer()
+    print(json.dumps(res, indent=2))
