@@ -465,3 +465,55 @@ Implicits: 0
     assert '"decree of acuity"' in embed_text.lower()
     assert '"hexed blade"' in embed_text.lower()
     assert "vh" not in embed_text.split("<script>")[0]
+
+
+def test_how_to_play_auditor_flags_aura_fluff_and_missing_enablers() -> None:
+    st = _sample_stats()
+    base_skills = [
+        SkillGroupSpec(label="Map Clear (Set 1)", gems=["Whirling Blades", "Fork"], role="Clear", weapon_set="Set 1"),
+        SkillGroupSpec(label="Pack Explosions", gems=["Herald of Blood"], spirit_cost=30, role="Aura", weapon_set="Both"),
+        SkillGroupSpec(label="Mapping & Boss Enabler (Set 1)", gems=["Blood Sacrifice", "Prolonged Duration II"], role="Utility", weapon_set="Set 1"),
+    ]
+    bad_spec = BuildGuideSpec(
+        slug="test-rot-bad",
+        title="Bad Rotation Guide",
+        base_class="Shadow",
+        ascendancy="Infiltrator",
+        how_to_play={
+            "mapping": [
+                {"skill": "Herald of Blood", "weapon_set": "Both", "detail": "Toggle on Herald of Blood at the start of the map."},
+                {"skill": "Whirling Blades", "weapon_set": "Set 1", "detail": "Dash through packs."},
+            ],
+            "bossing": [
+                {"skill": "Blood Sacrifice", "weapon_set": "Set 1", "detail": "Pop before boss."},
+            ],
+        },
+        stages=[
+            ProgressionStageSpec(
+                stage_id="endgame",
+                label="Endgame",
+                level_range="Lv 90",
+                stage_type="endgame",
+                live_stats=st,
+                skills=base_skills,
+            )
+        ],
+    )
+    warns = web_guide.audit_how_to_play(bad_spec)
+    assert any("Herald of Blood" in w and "Persistent Spirit aura" in w for w in warns), warns
+    assert any("Blood Sacrifice" in w and "how_to_play.mapping" in w for w in warns), warns
+
+    good_spec = bad_spec.model_copy(
+        update={
+            "how_to_play": {
+                "mapping": [
+                    {"skill": "Blood Sacrifice", "weapon_set": "Set 1", "detail": "Keep Blood Sacrament up 100% of the time while mapping so bleed-chains & Herald of Blood pops never drop."},
+                    {"skill": "Whirling Blades", "weapon_set": "Set 1", "detail": "Dash through packs on Set 1."},
+                ],
+                "bossing": [
+                    {"skill": "Blood Sacrifice", "weapon_set": "Set 1", "detail": "Refresh Blood Sacrament before burst."},
+                ],
+            }
+        }
+    )
+    assert web_guide.audit_how_to_play(good_spec) == []

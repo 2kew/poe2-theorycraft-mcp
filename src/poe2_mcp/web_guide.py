@@ -4122,22 +4122,53 @@ __EXTRA_CSS__
     const tips = (htp && Array.isArray(htp.tips)) ? htp.tips : [];
 
     // Smart auto-fallback if a guide did not explicitly author `how_to_play`
+    // Rule: NEVER waste a rotation step on persistent Spirit auras; surface active 0-Spirit upkeep/enabler buffs FIRST!
     if (!mapSteps.length && !bossSteps.length) {
       const sks = st.skills || [];
-      const auras = sks.filter(s => s.role === "Aura");
-      const clears = sks.filter(s => s.role === "Clear" || detectSkillWeaponSet(s) === 1);
-      const mains = sks.filter(s => s.role === "Main" || s.role === "Boss" || detectSkillWeaponSet(s) === 2);
-      const utils = sks.filter(s => s.role === "Utility");
-      if (auras.length) {
-        mapSteps.push({ skill: auras[0].gems[0], weapon_set: "Both", detail: "Keep persistent Spirit buffs active (" + auras.map(a => a.gems[0]).join(" + ") + ")." });
-      }
+      const isPersistentAura = (s) => {
+        if (s.role === "Aura" || Number(s.spirit_cost || 0) > 0) return true;
+        const g0 = (s.gems || [])[0] || "";
+        const gm = GEM_META[g0] || {};
+        return Number(gm.spirit || 0) > 0;
+      };
+      const isActiveUpkeepBuff = (s) => {
+        if (isPersistentAura(s)) return false;
+        const g0 = (s.gems || [])[0] || "";
+        const gm = GEM_META[g0] || {};
+        const tags = String(gm.tags || "").toLowerCase();
+        const desc = String(gm.desc || "").toLowerCase();
+        const hasDurSup = (s.gems || []).slice(1).some(g => /duration|persistence/i.test(String(g)));
+        return (
+          (gm.type === "Buff" && !gm.spirit)
+          || (tags.includes("buff") && tags.includes("duration"))
+          || (hasDurSup && (tags.includes("buff") || /gain |always inflict|while active|offering|warcry|stealth/.test(desc)))
+        );
+      };
+      const upkeepBuffs = sks.filter(isActiveUpkeepBuff);
+      const clears = sks.filter(s => !isPersistentAura(s) && !isActiveUpkeepBuff(s) && (s.role === "Clear" || detectSkillWeaponSet(s) === 1));
+      const mains = sks.filter(s => !isPersistentAura(s) && !isActiveUpkeepBuff(s) && (s.role === "Main" || s.role === "Boss" || detectSkillWeaponSet(s) === 2));
+      const utils = sks.filter(s => !isPersistentAura(s) && !isActiveUpkeepBuff(s) && s.role === "Utility");
+
+      upkeepBuffs.forEach(b => {
+        const ws = detectSkillWeaponSet(b);
+        mapSteps.push({
+          skill: b.gems[0],
+          weapon_set: ws === 1 ? "Set 1" : (ws === 2 ? "Set 2" : "Both"),
+          detail: b.notes || ("Keep " + b.gems[0] + " active while mapping to sustain your clear enabler buff.")
+        });
+      });
       if (clears.length) {
         mapSteps.push({ skill: clears[0].gems[0], weapon_set: "Set 1", detail: clears[0].notes || ("Spam " + clears[0].gems[0] + " to clear packs fast.") });
       } else if (mains.length) {
         mapSteps.push({ skill: mains[0].gems[0], weapon_set: "Set 1", detail: mains[0].notes || ("Clear packs with " + mains[0].gems[0] + ".") });
       }
+      upkeepBuffs.slice(0, 1).forEach(b => {
+        const ws = detectSkillWeaponSet(b);
+        bossSteps.push({ skill: b.gems[0], weapon_set: ws === 1 ? "Set 1" : (ws === 2 ? "Set 2" : "Both"), detail: b.notes || ("Refresh " + b.gems[0] + " before your boss burst window.") });
+      });
       utils.slice(0, 2).forEach(u => {
-        bossSteps.push({ skill: u.gems[0], weapon_set: detectSkillWeaponSet(u) === 1 ? "Set 1" : (detectSkillWeaponSet(u) === 2 ? "Set 2" : "Both"), detail: u.notes || ("Apply " + u.gems[0] + " before burst window.") });
+        const ws = detectSkillWeaponSet(u);
+        bossSteps.push({ skill: u.gems[0], weapon_set: ws === 1 ? "Set 1" : (ws === 2 ? "Set 2" : "Both"), detail: u.notes || ("Apply " + u.gems[0] + " before burst window.") });
       });
       if (mains.length) {
         bossSteps.push({ skill: mains[0].gems[0], weapon_set: detectSkillWeaponSet(mains[0]) === 2 ? "Set 2" : "Set 1", detail: mains[0].notes || ("Execute boss damage with " + mains[0].gems[0] + ".") });
@@ -5088,6 +5119,34 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     for m in spec.mechanic_proof:
         lines.append(f"- {m}")
 
+    htp = getattr(spec, "how_to_play", None) or {}
+    if isinstance(htp, dict) and (htp.get("mapping") or htp.get("bossing")):
+        lines.extend(["", "## How to Play (Mapping & Bossing Rotations)"])
+        if htp.get("mapping"):
+            lines.append("### Mapping Rotation")
+            for idx, step in enumerate(htp["mapping"], 1):
+                if isinstance(step, dict):
+                    sk = step.get("skill") or ""
+                    ws = f" [{step['weapon_set']}]" if step.get("weapon_set") else ""
+                    head = f"**{sk}**{ws}: " if sk else ""
+                    lines.append(f"{idx}. {head}{step.get('detail', '')}")
+                else:
+                    lines.append(f"{idx}. {step}")
+        if htp.get("bossing"):
+            lines.append("### Boss Damage Rotation")
+            for idx, step in enumerate(htp["bossing"], 1):
+                if isinstance(step, dict):
+                    sk = step.get("skill") or ""
+                    ws = f" [{step['weapon_set']}]" if step.get("weapon_set") else ""
+                    head = f"**{sk}**{ws}: " if sk else ""
+                    lines.append(f"{idx}. {head}{step.get('detail', '')}")
+                else:
+                    lines.append(f"{idx}. {step}")
+        if htp.get("tips"):
+            lines.append("### Key Rotation Tips")
+            for tip in htp["tips"]:
+                lines.append(f"- {tip}")
+
     for st in spec.stages:
         ls = st.live_stats or {}
         off = ls.get("offense", {})
@@ -5185,6 +5244,116 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     return "\n".join(lines)
 
 
+def audit_how_to_play(spec: BuildGuideSpec, db_path: Path | None = None) -> list[str]:
+    """Audit `spec.how_to_play` against live PoE2 skill metadata so guides never waste steps on persistent auras or miss active mapping-enabler buffs."""
+    warnings: list[str] = []
+    htp = getattr(spec, "how_to_play", None) or {}
+    mapping_steps = htp.get("mapping") if isinstance(htp, dict) else None
+    bossing_steps = htp.get("bossing") if isinstance(htp, dict) else None
+    if not mapping_steps and not bossing_steps:
+        warnings.append(
+            "Guide has no authored `how_to_play` (`mapping` & `bossing` rotations). Author explicit rotations covering active upkeep buffs and combo sequencing instead of relying on auto-fallback."
+        )
+        return warnings
+
+    # Inspect all skills across stages via data/poe2.db
+    target_db = Path(db_path or DB_PATH)
+    conn: sqlite3.Connection | None = None
+    if target_db.exists():
+        try:
+            conn = sqlite3.connect(str(target_db))
+            conn.row_factory = sqlite3.Row
+        except Exception:
+            conn = None
+
+    persistent_auras: set[str] = set()
+    active_enablers: dict[str, str] = {}
+    try:
+        for st in spec.stages:
+            for sk in st.skills:
+                if not sk.gems:
+                    continue
+                active_name = str(sk.gems[0]).strip()
+                if not active_name:
+                    continue
+                alow = active_name.lower()
+                row = _lookup_gem_row(conn, active_name) if conn is not None else None
+                db_spirit = float(row["spirit_cost"] or 0.0) if row is not None else 0.0
+                db_type = str(row["gem_type"] or "") if row is not None else ""
+                db_tags = str(row["tag_string"] or "").lower() if row is not None else ""
+                db_desc = str(row["description"] or "").lower() if row is not None else ""
+
+                if sk.role == "Aura" or float(sk.spirit_cost or 0.0) > 0.0 or db_spirit > 0.0:
+                    persistent_auras.add(alow)
+                    continue
+
+                # Active 0-Spirit upkeep / mapping-enabler buff detection
+                has_dur_support = any(
+                    re.search(r"duration|persistence", str(g), re.I) for g in sk.gems[1:]
+                )
+                is_enabler_buff = (
+                    (db_type == "Buff" and db_spirit <= 0.0)
+                    or ("buff" in db_tags and "duration" in db_tags)
+                    or (
+                        has_dur_support
+                        and (
+                            "buff" in db_tags
+                            or any(
+                                kw in db_desc
+                                for kw in (
+                                    "always inflict",
+                                    "gain ",
+                                    "while active",
+                                    "in your presence",
+                                    "offering",
+                                    "warcry",
+                                    "enter stealth",
+                                )
+                            )
+                        )
+                    )
+                )
+                if is_enabler_buff and alow not in active_enablers:
+                    active_enablers[alow] = active_name
+    finally:
+        if conn is not None:
+            conn.close()
+
+    def _step_blob(steps: list[Any] | None) -> str:
+        parts: list[str] = []
+        for s in steps or []:
+            if isinstance(s, dict):
+                parts.append(f"{s.get('skill', '')} {s.get('detail', '')}")
+            else:
+                parts.append(str(s))
+        return " ".join(parts).lower()
+
+    map_blob = _step_blob(mapping_steps)
+    all_steps = list(mapping_steps or []) + list(bossing_steps or [])
+
+    # 1. Flag persistent Spirit auras listed as active rotation steps
+    for s in all_steps:
+        if not isinstance(s, dict):
+            continue
+        sk_name = str(s.get("skill") or "").strip()
+        detail = str(s.get("detail") or "").lower()
+        if sk_name.lower() in persistent_auras and any(
+            kw in detail for kw in ("toggle", "turn on", "activate at the start", "keep persistent", "start of the map")
+        ):
+            warnings.append(
+                f"Persistent Spirit aura '{sk_name}' should not occupy a How-to-Play rotation step (persistent reservations are assumed on). Replace with active gameplay / enabler upkeep."
+            )
+
+    # 2. Flag active 0-Spirit upkeep/enabler buffs missing from the Mapping Rotation!
+    for alow, orig_name in active_enablers.items():
+        if alow not in map_blob:
+            warnings.append(
+                f"Active 0-Spirit enabler/upkeep buff '{orig_name}' is equipped in the build but missing from `how_to_play.mapping` — verify whether it must be maintained while mapping and document why it enables clear."
+            )
+
+    return warnings
+
+
 def publish_guide(
     spec: BuildGuideSpec,
     client: PoB2Client | None = None,
@@ -5266,6 +5435,7 @@ def publish_guide(
     embed_path.write_text(render_guide_html(spec, share_code, embed_mode=True), encoding="utf-8")
     md_path.write_text(render_guide_markdown(spec, share_code), encoding="utf-8")
 
+    rotation_warnings = audit_how_to_play(spec)
     return {
         "slug": safe_slug,
         "title": spec.title,
@@ -5274,6 +5444,7 @@ def publish_guide(
         "share_code": share_code,
         "share_url": share_url,
         "agent_share_prompt": agent_prompt,
+        "rotation_warnings": rotation_warnings,
         "html_path": str(html_path),
         "embed_html_path": str(embed_path),
         "json_path": str(json_path),

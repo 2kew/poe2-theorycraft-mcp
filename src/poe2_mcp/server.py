@@ -647,7 +647,7 @@ def publish_build_guide(
     guide_spec: dict[str, Any],
     save_xml_to_pob2: bool = False,
 ) -> dict[str, Any]:
-    """Validate a standardized BuildGuideSpec, hydrate live PoB2 stats & feel scores for any stage with build_id, and emit HTML tracker + Markdown + POE2GUIDE1 share code."""
+    """Validate a BuildGuideSpec, hydrate live PoB2 stats/feel scores, audit `how_to_play` rotations (flagging persistent-aura fluff or omitted active 0-Spirit mapping enabler buffs like Blood Sacrifice/Offerings/Warcry), and emit HTML + Markdown + POE2GUIDE1. Populate `how_to_play: {mapping, bossing, tips}` and `weapon_set` ('Set 1'|'Set 2'|'Both') on skills."""
     spec = BuildGuideSpec.model_validate(guide_spec)
     return web_guide.publish_guide(
         spec,
