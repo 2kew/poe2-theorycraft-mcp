@@ -250,6 +250,21 @@ html, body {
 .bar-track { height: 7px; background: var(--secondary); border-radius: 999px; overflow: hidden; }
 .bar-fill { height: 100%; background: linear-gradient(90deg, #b88732, #f2cf7e); border-radius: 999px; }
 .gates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.notice {
+  border: 1px solid rgba(230, 162, 60, 0.65);
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.notice.is-error { border-color: rgba(224, 82, 82, 0.7); }
+.notice summary { cursor: pointer; font-weight: 600; }
+.notice ul { margin: 8px 0 0 0; padding-left: 18px; }
+.notice li { margin-bottom: 4px; overflow-wrap: anywhere; }
+.dmg-row { padding: 8px 0; border-top: 1px solid #292620; font-size: 12.5px; line-height: 1.5; }
+.dmg-row:first-of-type { border-top: 0; }
+.dmg-meta { color: var(--muted-foreground); }
 .gate {
   font-size: 11px;
   padding: 3px 8px;
@@ -1680,14 +1695,20 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
   async function encodeCompactViewToken(spec) {
     const clone = JSON.parse(JSON.stringify(spec));
-    (clone.stages || []).forEach(st => {
+    for (const st of (clone.stages || [])) {
+      if (st.pob_code) {
+        const { itemDb } = await ensureStaticData();
+        const bases = Object.keys(itemDb || {}).filter(k => itemDb[k]?.rarity !== "unique").sort((a,b) => b.length-a.length);
+        st.live_stats = st.live_stats || {};
+        st.live_stats.view_gear = await decodePobEquippedJs(st.pob_code, bases);
+      }
       if (st.live_stats && typeof st.live_stats === "object") {
         delete st.live_stats.skills;
         delete st.live_stats.equipment;
         delete st.live_stats.inferred_base_flags;
       }
       st.pob_code = "";
-    });
+    }
     const deflated = await zlibDeflate(JSON.stringify(clone));
     return "POE2VIEW1:" + bytesToBase64Url(deflated);
   }
@@ -2015,6 +2036,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       });
     });
 
+    for (const graph of [mainAdjMap, ascAdjMap]) graph.forEach(ids => ids.sort((a,b) => a-b));
     const classStartId = (treeDb.classStarts || {})[spec.base_class] || null;
     const neededAscs = new Set();
     if (spec.ascendancy && spec.ascendancy !== "None") neededAscs.add(spec.ascendancy);
@@ -2142,8 +2164,92 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return out;
   }
 
+
+  function plainText(v) {
+    if (v === null || v === undefined || typeof v === "boolean") return "";
+    if (Array.isArray(v)) return v.map(plainText).filter(Boolean).join("; ");
+    if (typeof v === "object") return Object.entries(v).map(([k, x]) => k + ": " + plainText(x)).join("; ");
+    return String(v).trim();
+  }
+
+  // The stored scorecard calls its input "effective DPS", but it can be a different PoB2 metric from the stage panel.
+  function alignDpsLabel(text) {
+    return plainText(text).replace(/\beffective DPS\b/gi, "PoB2 scorecard DPS");
+  }
+
+  // Rotations may be one string, a list of strings, or a list of objects limited to certain stages.
+  function normalizeHowToPlay(raw, stages) {
+    const htp = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+    const labels = {};
+    (stages || []).filter(Boolean).forEach(st => { labels[String(st.stage_id)] = plainText(st.label) || String(st.stage_id); });
+    const toSteps = (v) => (Array.isArray(v) ? v : [v]).map(step => {
+      if (!step || typeof step !== "object" || Array.isArray(step)) return plainText(step);
+      const scope = [].concat(step.stages || step.stage || []).map(s => labels[String(s)] || plainText(s)).filter(Boolean);
+      const prefix = (scope.length ? "[" + scope.join(", ") + " only] " : "") + (step.optional === true ? "[Optional] " : "");
+      return { skill: plainText(step.skill), weapon_set: plainText(step.weapon_set), detail: prefix + plainText(step.detail) };
+    }).filter(step => typeof step === "string" ? step : (step.skill || step.detail));
+    return {
+      mapping: toSteps(htp.mapping),
+      bossing: toSteps(htp.bossing),
+      tips: (Array.isArray(htp.tips) ? htp.tips : [htp.tips]).map(plainText).filter(Boolean)
+    };
+  }
+
+  // Shared codes can hold any JSON. Coerce the damage, upkeep and check fields to the shapes the guide engine prints,
+  // so an unknown figure stays unknown and a malformed entry cannot break the page.
+  function normalizeStage(raw) {
+    const st = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+    const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+    const profiles = {};
+    ["ordinary", "buffed", "rotation"].forEach(key => {
+      const p = isObj(st.damage_profiles) ? st.damage_profiles[key] : null;
+      if (!isObj(p)) return;
+      profiles[key] = {
+        dps: (typeof p.dps === "number" && isFinite(p.dps) && p.dps > 0) ? p.dps : null,
+        skill: plainText(p.skill),
+        variant: plainText(p.variant),
+        enemy: plainText(p.enemy),
+        assumptions: (Array.isArray(p.assumptions) ? p.assumptions : [p.assumptions]).map(plainText).filter(Boolean),
+        method: plainText(p.method)
+      };
+    });
+    const upkeep = (Array.isArray(st.mechanic_upkeep) ? st.mechanic_upkeep : []).filter(isObj).map(u => ({
+      mechanic: plainText(u.mechanic) || "Unnamed mechanic",
+      source: plainText(u.source),
+      action: plainText(u.action) || "action not stated",
+      when: plainText(u.when)
+    }));
+    return Object.assign({}, st, { damage_profiles: profiles, mechanic_upkeep: upkeep, simulation_only: st.simulation_only === true });
+  }
+
+  function normalizeFindings(raw) {
+    if (raw == null) return [{
+      severity: "warning", path: "guide", message: "This older guide has no validation report. Check gem levels, gear rolls and passive point budgets before following it."
+    }];
+    return (Array.isArray(raw) ? raw : []).filter(f => f && typeof f === "object" && plainText(f.message)).map(f => ({
+      severity: f.severity === "error" ? "error" : "warning",
+      code: plainText(f.code),
+      path: plainText(f.path),
+      message: plainText(f.message)
+    }));
+  }
+
   function runGuideEngine(DATA) {
-    const TREE = DATA.tree || { orbitRadii: [], main: { nodes: [], edges: [] }, ascendancies: {}, stages: [] };
+    if (DATA.shareUrlPrefix) DATA.shareUrl = DATA.shareUrlPrefix + DATA.shareCode;
+  if (DATA.tree?.main?.geometry) {
+    const main = DATA.tree.main;
+    const bytes = Uint8Array.from(atob(main.geometry), c => c.charCodeAt(0));
+    const view = new DataView(bytes.buffer);
+    let i = 0;
+    for (const node of main.nodes) {
+      node.unshift(view.getUint16(i), view.getInt16(i+2), view.getInt16(i+4));
+      i += 6;
+    }
+    main.edges = [];
+    for (; i < bytes.length; i += 5)
+      main.edges.push([view.getUint16(i), view.getUint16(i+2), view.getInt8(i+4)]);
+  }
+  const TREE = DATA.tree || { orbitRadii: [], main: { nodes: [], edges: [] }, ascendancies: {}, stages: [] };
   const GEM_META = DATA.gemMeta || {};
   const ITEM_META = DATA.itemMeta || {};
   const EQUIPPED_BY_STAGE = DATA.equippedByStage || [];
@@ -2423,7 +2529,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     tabsEl.style.display = "flex";
     tabsEl.innerHTML = DATA.stages.map((st, idx) =>
       '<button type="button" class="tab ' + (idx === activeIdx ? "active" : "") + '" data-idx="' + idx + '">' +
-      esc(st.label) + (st.level_range ? ' (' + esc(st.level_range) + ')' : '') + '</button>'
+      esc(st.label) + (st.level_range ? ' (' + esc(st.level_range) + ')' : '') + (st.simulation_only ? ' &bull; Simulation only' : '') + '</button>'
     ).join("");
     tabsEl.querySelectorAll(".tab").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -3854,6 +3960,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const renderStepList = (arr) => arr.map((step, i) => {
       const sObj = (typeof step === "string") ? { detail: step } : (step || {});
       const gName = sObj.skill || "";
+      const scope = [].concat(sObj.stages || sObj.stage || []).map(s => ((DATA.stages || []).find(x => x.stage_id === s) || {}).label || String(s));
+      const stepNote = (scope.length ? "[" + scope.join(", ") + " only] " : "") + (sObj.optional === true ? "[Optional] " : "");
       const gm = gName ? (GEM_META[gName] || { color: "hyb" }) : null;
       const wsRaw = String(sObj.weapon_set || "").toLowerCase();
       const wsBadge = /1/.test(wsRaw)
@@ -3866,7 +3974,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         '<span class="htp-num">' + (i + 1) + '</span>' +
         '<div class="htp-step-body">' +
           ((gemBtn || wsBadge) ? '<div class="htp-step-top">' + gemBtn + wsBadge + '</div>' : '') +
-          '<div class="htp-step-txt">' + esc(sObj.detail || "") + '</div>' +
+          '<div class="htp-step-txt">' + esc(stepNote + (sObj.detail || "")) + '</div>' +
         '</div>' +
       '</div>';
     }).join("");
@@ -4017,6 +4125,61 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return '<div class="pd-slot ' + extraCls + ' ' + rCls + '" data-item-tip="' + esc(regKey) + '">' + artHtml + runeHtml + tradeHtml + priHtml + '</div>';
   }
 
+  function asList(v) {
+    return (Array.isArray(v) ? v : (v == null || v === "" ? [] : [v])).map(x => String(x));
+  }
+  function hasDps(n) { return typeof n === "number" && isFinite(n) && n > 0; }
+  function fmtDps(n) { return hasDps(n) ? fmtNum(n) : "Not modeled"; }
+  const DMG_KEYS = [["ordinary", "Ordinary"], ["buffed", "Buffed"], ["rotation", "Rotation"]];
+
+  function getDamageProfiles(st) {
+    const all = st.damage_profiles || {};
+    return DMG_KEYS.filter(([k]) => all[k] && typeof all[k] === "object").map(([k, label]) => ({ label, p: all[k] }));
+  }
+
+  function renderDamageProfilesHtml(st) {
+    const rows = getDamageProfiles(st);
+    if (!rows.length) return "";
+    return '<div class="subpanel"><h4>Damage Estimates</h4>' + rows.map(({ label, p }) => {
+      const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
+      return '<div class="dmg-row"><strong>' + label + ': ' + fmtDps(p.dps) + (hasDps(p.dps) ? ' DPS' : '') + '</strong>' +
+        (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
+        '<div class="dmg-meta">Assumes: ' + esc(asList(p.assumptions).join("; ") || "not stated") + '</div>' +
+        '<div class="dmg-meta">Method: ' + esc(p.method || "not stated") + '</div></div>';
+    }).join("") + '</div>';
+  }
+
+  function renderUpkeepHtml(st) {
+    const rows = Array.isArray(st.mechanic_upkeep) ? st.mechanic_upkeep : [];
+    if (!rows.length) return "";
+    return '<div class="subpanel"><h4>Keep These Active</h4>' + rows.map(u =>
+      '<div class="dmg-row"><strong>' + esc(u.mechanic) + '</strong>: ' + esc(u.action) + (u.when ? ' (' + esc(u.when) + ')' : '') +
+      '<div class="dmg-meta">Source: ' + esc(u.source || "not stated") + '</div></div>'
+    ).join("") + '</div>';
+  }
+
+  function renderNoticesHtml(st) {
+    let out = "";
+    if (st.simulation_only) {
+      out += '<div class="notice"><strong>Simulation only.</strong> This stage uses hypothetical gear. Do not treat it as a shopping list.</div>';
+    }
+    // Findings that name another stage are shown on that stage instead.
+    const mine = (Array.isArray(DATA.validationFindings) ? DATA.validationFindings : []).filter(f => {
+      const m = /^stages\[(\d+)\]/.exec(String(f.path || ""));
+      return !m || Number(m[1]) === activeIdx;
+    });
+    if (mine.length) {
+      const errs = mine.filter(f => f.severity === "error").length;
+      const head = errs
+        ? errs + (errs === 1 ? ' problem' : ' problems') + ' and ' + (mine.length - errs) + ' warnings from guide checks'
+        : mine.length + (mine.length === 1 ? ' warning' : ' warnings') + ' from guide checks';
+      out += '<details class="notice' + (errs ? ' is-error' : '') + '"' + (errs ? ' open' : '') + '><summary>' + head + '</summary><ul>' +
+        mine.map(f => '<li>' + (f.severity === "error" ? '<strong>Problem:</strong> ' : '') + esc(f.message) +
+          ' <span class="dmg-meta">(' + esc(f.path) + ')</span></li>').join("") + '</ul></details>';
+    }
+    return out;
+  }
+
   function renderStage(refitTree) {
     const st = DATA.stages[activeIdx];
     if (!st) return;
@@ -4029,7 +4192,6 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const mapS = scen.mapping || null;
     const bossS = scen.boss_sustained || null;
     const ambS = scen.ambush_burst || null;
-    const dps = Math.max(off.combined_dps || 0, off.full_dps || 0, (off.total_dps || 0) + (off.total_dot_dps || 0));
     const crit = off.crit_chance != null ? Number(off.crit_chance).toFixed(1) + "%" : "-";
     const spd = off.speed ? Number(off.speed).toFixed(2) + "/s" : "-";
     const pool = (dfn.life || 0) + (dfn.energy_shield || 0);
@@ -4039,16 +4201,25 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const chaosMh = dfn.chaos_max_hit || 0;
     const resStr = Math.round(dfn.fire_res || 0) + " / " + Math.round(dfn.cold_res || 0) + " / " + Math.round(dfn.lightning_res || 0) + " / " + Math.round(dfn.chaos_res || 0);
 
-    let dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">Effective DPS</div><div class="stat-v">' + fmtNum(dps) + '</div></div>';
-    if (mapS || bossS) {
-      const clearDps = (mapS && mapS.combined_dps != null) ? mapS.combined_dps : (off.combined_dps || dps);
+    // Name the PoB2 metric that is shown; never blend several metrics into one number.
+    const pobMetric = [["combined_dps", "PoB Combined DPS"], ["full_dps", "PoB Full DPS"], ["total_dps", "PoB Hit DPS"], ["total_dot_dps", "PoB DoT DPS"]]
+      .find(([k]) => hasDps(off[k]));
+    const dps = pobMetric ? off[pobMetric[0]] : 0;
+    const dmgProfiles = getDamageProfiles(st);
+    let dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">' + (pobMetric ? pobMetric[1] : 'DPS') + '</div><div class="stat-v">' + fmtDps(dps) + '</div></div>';
+    if (dmgProfiles.length) {
+      dpsBoxesHtml = dmgProfiles.map(({ label, p }) =>
+        '<div class="stat-box"><div class="stat-k">' + label + ' DPS</div><div class="stat-v">' + fmtDps(p.dps) + '</div></div>'
+      ).join("");
+    } else if (mapS || bossS) {
+      const clearDps = mapS ? mapS.combined_dps : null;
       const fullTrig = (mapS && mapS.full_dps && mapS.full_dps > clearDps * 1.05) ? (' <span style="font-size:11px;color:var(--muted-foreground);">(' + fmtNum(mapS.full_dps) + ' full)</span>') : '';
-      const bossDps = (bossS && bossS.combined_dps != null) ? bossS.combined_dps : clearDps;
+      const bossDps = bossS ? bossS.combined_dps : null;
       const ambTag = (ambS && ambS.combined_dps) ? (' <span style="font-size:11px;color:var(--accent);">(' + esc(ambS.stat_set_label || "Ambush") + ' ' + fmtNum(ambS.combined_dps) + ')</span>') : '';
       const bossLbl = (bossS && bossS.enemy_is_boss && bossS.enemy_is_boss !== "None") ? bossS.enemy_is_boss : "Boss";
       dpsBoxesHtml =
-        '<div class="stat-box"><div class="stat-k">Clear DPS (Normal)</div><div class="stat-v">' + fmtNum(clearDps) + fullTrig + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Boss DPS (' + esc(bossLbl) + ')</div><div class="stat-v">' + fmtNum(bossDps) + ambTag + '</div></div>';
+        '<div class="stat-box"><div class="stat-k">Clear DPS (Normal)</div><div class="stat-v">' + fmtDps(clearDps) + fullTrig + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Boss DPS (' + esc(bossLbl) + ')</div><div class="stat-v">' + fmtDps(bossDps) + ambTag + '</div></div>';
     }
 
     const showSteps = activeSection === "all" || activeSection === "leveling";
@@ -4089,7 +4260,9 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           '</button>';
         }).join("");
         const socketsHtml = (lv.socket_changes || []).map(sc => '<span class="lvl-chip">' + esc(sc) + '</span>').join("");
-        const hasDetails = !!(socketsHtml || lv.passive_tip || lv.gear_or_vendor_tip || lv.combat_tip);
+        const levelsTxt = Object.entries(lv.gem_levels || {}).map(([g, l]) => g + " " + l).join(", ");
+        const basesTxt = (lv.gear_bases || []).join(", ");
+        const hasDetails = !!(socketsHtml || levelsTxt || basesTxt || lv.passive_tip || lv.gear_or_vendor_tip || lv.combat_tip);
         return '<div class="lvl-step' + (done ? ' done' : (isNext ? ' next-up' : '')) + (isOpen ? '' : ' collapsed') + '" data-step-id="' + esc(lv.id) + '">' +
           '<div class="lvl-head">' +
             '<input type="checkbox" data-k="' + esc(k) + '" ' + (done ? 'checked' : '') + '>' +
@@ -4103,6 +4276,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           (hasDetails ? (
             '<div class="lvl-details">' +
               (socketsHtml ? '<div class="lvl-row"><span class="lvl-lbl">Link</span><span>' + socketsHtml + '</span></div>' : '') +
+              (levelsTxt ? '<div class="lvl-row"><span class="lvl-lbl">Gem levels</span><span>' + esc(levelsTxt) + '</span></div>' : '') +
+              (basesTxt ? '<div class="lvl-row"><span class="lvl-lbl">Wearing</span><span>' + esc(basesTxt) + '</span></div>' : '') +
               (lv.gear_or_vendor_tip ? '<div class="lvl-row"><span class="lvl-lbl">Equip / Buy</span><span>' + esc(lv.gear_or_vendor_tip) + '</span></div>' : '') +
               (lv.passive_tip ? '<div class="lvl-row"><span class="lvl-lbl">Passives</span><span>' + esc(lv.passive_tip) + '</span></div>' : '') +
               (lv.combat_tip ? '<div class="lvl-row"><span class="lvl-lbl">Play</span><span>' + esc(lv.combat_tip) + '</span></div>' : '') +
@@ -4500,6 +4675,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     ) : "");
 
     bodyEl.innerHTML =
+      renderNoticesHtml(st) +
       '<div class="stats-grid">' +
         dpsBoxesHtml +
         '<div class="stat-box"><div class="stat-k">Crit / Speed</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
@@ -4508,6 +4684,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
         '<div class="stat-box"><div class="stat-k">Res (F/C/L/Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
       '</div>' +
+      renderDamageProfilesHtml(st) +
+      renderUpkeepHtml(st) +
       treeSectionHtml +
       howToPlaySectionHtml +
       skillsSectionHtml +
@@ -4641,7 +4819,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       const sortedBases = Object.keys(itemDb || {}).filter(k => (itemDb[k] && itemDb[k].rarity !== "unique")).sort((a, b) => b.length - a.length);
       const equippedByStage = [];
       for (const st of (spec.stages || [])) {
-        equippedByStage.push(await decodePobEquippedJs(st.pob_code, sortedBases));
+        equippedByStage.push(!st.pob_code && st.live_stats?.view_gear || await decodePobEquippedJs(st.pob_code, sortedBases));
       }
       const clsSlug = String(spec.base_class || "shadow").toLowerCase().replace(/[^a-z0-9]+/g, "");
       const treeAssets = {
@@ -4667,11 +4845,11 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         const pct = Math.max(0, Math.min(100, val * 10));
         return '<div class="bar-row"><div class="bar-top"><span>' + escHtml(label) + '</span><span>' + val.toFixed(1) + '/10</span></div>' +
           '<div class="bar-track"><div class="bar-fill" style="width:' + pct.toFixed(1) + '%;"></div></div>' +
-          '<div class="bar-note">' + escHtml(entry.note || "") + '</div></div>';
+          '<div class="bar-note">' + escHtml(alignDpsLabel(entry.note)) + '</div></div>';
       }).join("");
 
       const gatesHtml = (scorecard.gates || []).map(g =>
-        '<span class="gate ' + escHtml(g.status || "PASS") + '">[' + escHtml(g.status || "PASS") + '] ' + escHtml(g.category || "") + ': ' + escHtml(g.message || "") + '</span>'
+        '<span class="gate ' + escHtml(g.status || "PASS") + '">[' + escHtml(g.status || "PASS") + '] ' + escHtml(g.category || "") + ': ' + escHtml(alignDpsLabel(g.message)) + '</span>'
       ).join("");
 
       const tagsHtml = (spec.playstyle_tags || []).map(t => '<span class="badge">' + escHtml(t) + '</span>').join("");
@@ -4691,7 +4869,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         "__PATCH_ESC__": escHtml(spec.patch || "1.0.0"),
         "__CLASS_ESC__": escHtml(spec.base_class || ""),
         "__ASC_ESC__": escHtml(spec.ascendancy || ""),
-        "__BUDGET_ESC__": escHtml(spec.budget || "league_start"),
+        "__BUDGET_ESC__": escHtml(spec.budget || "not stated"),
         "__PIVOT_BADGE__": pivotBadge,
         "__TAGS_HTML__": tagsHtml,
         "__GRADE_ESC__": escHtml(grade),
@@ -4717,9 +4895,10 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         shareCode,
         shareUrl,
         agentSnippet,
-        howToPlay: spec.how_to_play || {},
+        howToPlay: normalizeHowToPlay(spec.how_to_play, spec.stages),
         tradeLeague: "Conquerors of Wraeclast",
-        stages: spec.stages || [],
+        stages: (spec.stages || []).map(normalizeStage),
+        validationFindings: normalizeFindings(spec.validation_findings),
         verificationTests: spec.verification_tests || [],
         tree: treePayload,
         treeAssets,
