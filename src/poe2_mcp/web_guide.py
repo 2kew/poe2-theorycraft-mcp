@@ -13,10 +13,11 @@ import socketserver
 import sqlite3
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp.config import DATA_DIR, DB_PATH, GUIDES_DIR, POB2_DIR, USER_POB2_BUILDS_DIR, ensure_directories
+from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, POB2_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.feel_audit import audit_build_feel
 from poe2_mcp.guide_schema import (
     BuildGuideSpec,
@@ -142,7 +143,17 @@ def _lookup_gem_row(conn: sqlite3.Connection, raw_gem: str) -> sqlite3.Row | Non
 
     cols = {r[1] for r in conn.execute("PRAGMA table_info(gems)").fetchall()}
     extra_cols = []
-    for c in ("game_id", "icon_path", "crafting_level", "is_lineage", "mana_cost", "stats_text"):
+    for c in (
+        "game_id",
+        "icon_path",
+        "crafting_level",
+        "is_lineage",
+        "mana_cost",
+        "base_crit",
+        "damage_eff",
+        "attack_speed_mult_pct",
+        "weapon_types",
+    ):
         extra_cols.append(c if c in cols else f"'' AS {c}")
     sel = (
         "SELECT name, gem_type, spirit_cost, req_str, req_dex, req_int, tag_string, description, "
@@ -245,11 +256,19 @@ def _build_gem_meta_map(
                 c_lvl = int(row["crafting_level"] or 0) if str(row["crafting_level"] or "").isdigit() else 0
                 is_lin = bool(int(row["is_lineage"] or 0)) if str(row["is_lineage"] or "").isdigit() else False
                 mana = float(row["mana_cost"] or 0.0) if row["mana_cost"] not in (None, "") else 0.0
+                crit = float(row["base_crit"] or 0.0) if row["base_crit"] not in (None, "") else 0.0
+                dmg_eff = float(row["damage_eff"] or 0.0) if row["damage_eff"] not in (None, "") else 0.0
+                atk_spd = float(row["attack_speed_mult_pct"] or 0.0) if row["attack_speed_mult_pct"] not in (None, "") else 0.0
+                wtypes = str(row["weapon_types"] or "").strip()
                 meta[raw_gem] = {
                     "color": _classify_gem_color(raw_gem, row),
                     "type": str(row["gem_type"] or ""),
                     "spirit": float(row["spirit_cost"] or 0.0),
                     "mana": mana,
+                    "crit": round(crit, 2),
+                    "dmgEff": round(dmg_eff, 1),
+                    "atkSpd": round(atk_spd, 1),
+                    "weapons": wtypes,
                     "tags": str(row["tag_string"] or ""),
                     "desc": str(row["description"] or ""),
                     "matched": str(row["name"] or ""),
@@ -282,6 +301,469 @@ def _build_gem_meta_map(
         if conn is not None:
             conn.close()
     return meta
+
+
+_POB_MOD_TAG_RE = re.compile(r"\{[^}]+\}")
+_POB_ITEM_META_PREFIXES = (
+    "Unique ID:",
+    "Item Level:",
+    "Quality:",
+    "Sockets:",
+    "Rune:",
+    "LevelReq:",
+    "Implicits:",
+    "Armour:",
+    "Evasion:",
+    "Energy Shield:",
+    "Ward:",
+    "Charm Slots:",
+    "ArmourBasePercentile:",
+    "EvasionBasePercentile:",
+    "EnergyShieldBasePercentile:",
+    "Variant:",
+    "Selected Variant:",
+    "Has Alt Variant:",
+    "Selected Alt Variant:",
+    "Radius:",
+    "Crafted:",
+    "Prefix:",
+    "Suffix:",
+    "Catalyst:",
+    "CatalystQuality:",
+    "QualityType:",
+    "Corrupted",
+    "Mirrored",
+    "Split",
+    "Sanctified",
+    "Unidentified",
+    "Limited to:",
+)
+
+
+def _clean_pob_mod_line(line: str) -> tuple[str, bool]:
+    is_rune = "{rune}" in line.lower() or "{enchant}" in line.lower()
+    cleaned = _POB_MOD_TAG_RE.sub("", line).strip()
+    return cleaned, is_rune
+
+
+def _parse_pob_item_block(raw_text: str, base_names_desc: list[str] | None = None) -> dict[str, Any] | None:
+    """Parse a PoB2 `<Item>` text block into compact structured data for the paper-doll & hover tooltip."""
+    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    idx = 0
+    rarity = "rare"
+    if lines[0].startswith("Rarity:"):
+        rarity = lines[0].split(":", 1)[1].strip().lower()
+        idx = 1
+    if idx >= len(lines):
+        return None
+    name = lines[idx]
+    idx += 1
+    base = ""
+    if rarity in ("rare", "unique") and idx < len(lines) and not any(lines[idx].startswith(p) for p in _POB_ITEM_META_PREFIXES):
+        base = lines[idx]
+        idx += 1
+    else:
+        # Magic / Normal item: infer base from longest matching base name substring
+        base = name
+        if base_names_desc:
+            nlow = name.lower()
+            for bn in base_names_desc:
+                if bn.lower() in nlow:
+                    base = bn
+                    break
+
+    ilvl = 0
+    qual = 0
+    req = 0
+    socks = ""
+    defs: list[str] = []
+    runes: list[str] = []
+    imp_count = 0
+    corrupted = False
+    while idx < len(lines):
+        ln = lines[idx]
+        if ln.startswith("Implicits:"):
+            try:
+                imp_count = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                imp_count = 0
+            idx += 1
+            break
+        if ln.startswith("Item Level:"):
+            try:
+                ilvl = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif ln.startswith("Quality:"):
+            try:
+                qual = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif ln.startswith("LevelReq:"):
+            try:
+                req = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif ln.startswith("Sockets:"):
+            socks = ln.split(":", 1)[1].strip()
+        elif ln.startswith("Rune:"):
+            rname = ln.split(":", 1)[1].strip()
+            if rname:
+                runes.append(rname)
+        elif ln.startswith(("Armour:", "Evasion:", "Energy Shield:", "Ward:", "Charm Slots:")):
+            defs.append(ln)
+        elif ln == "Corrupted":
+            corrupted = True
+        elif not any(ln.startswith(p) for p in _POB_ITEM_META_PREFIXES):
+            break
+        idx += 1
+
+    rune_mods: list[str] = []
+    implicits: list[str] = []
+    for _ in range(imp_count):
+        if idx >= len(lines):
+            break
+        cleaned, is_rune = _clean_pob_mod_line(lines[idx])
+        idx += 1
+        if not cleaned:
+            continue
+        if is_rune:
+            rune_mods.append(cleaned)
+        else:
+            implicits.append(cleaned)
+
+    mods: list[str] = []
+    while idx < len(lines):
+        ln = lines[idx]
+        idx += 1
+        if ln == "Corrupted":
+            corrupted = True
+            continue
+        if any(ln.startswith(p) for p in ("Unique ID:", "Variant:", "Selected Variant:", "Radius:", "Prefix:", "Suffix:")):
+            continue
+        cleaned, _ = _clean_pob_mod_line(ln)
+        if cleaned:
+            mods.append(cleaned)
+
+    out: dict[str, Any] = {"n": name, "b": base, "r": rarity}
+    if ilvl:
+        out["ilvl"] = ilvl
+    if qual:
+        out["q"] = qual
+    if req:
+        out["req"] = req
+    if socks:
+        out["socks"] = socks
+    if defs:
+        out["defs"] = defs
+    if runes:
+        out["runes"] = runes
+    if rune_mods:
+        out["rmods"] = rune_mods
+    if implicits:
+        out["imp"] = implicits
+    if mods:
+        out["mods"] = mods[:14]
+    if corrupted:
+        out["cor"] = True
+    return out
+
+
+def _extract_pob_equipped_items(pob_code: str, base_names_desc: list[str] | None = None) -> dict[str, Any]:
+    """Extract equipped gear slots, flasks, charms, and socketed jewels from a stage's PoB2 code."""
+    if not (pob_code or "").strip():
+        return {"slots": {}, "jewels": []}
+    try:
+        xml = decode_pob_code(pob_code.strip())
+        root = ET.fromstring(xml)
+    except Exception:
+        return {"slots": {}, "jewels": []}
+
+    items_el = root.find("Items")
+    if items_el is None:
+        return {"slots": {}, "jewels": []}
+
+    items_by_id: dict[str, dict[str, Any]] = {}
+    for it in items_el.findall("Item"):
+        iid = str(it.attrib.get("id") or "")
+        if not iid:
+            continue
+        parsed = _parse_pob_item_block(it.text or "", base_names_desc=base_names_desc)
+        if parsed:
+            items_by_id[iid] = parsed
+
+    slots_out: dict[str, dict[str, Any]] = {}
+    active_set_id = items_el.attrib.get("activeItemSet")
+    item_sets = items_el.findall("ItemSet")
+    chosen_set = None
+    if active_set_id:
+        for iset in item_sets:
+            if iset.attrib.get("id") == active_set_id:
+                chosen_set = iset
+                break
+    if chosen_set is None and item_sets:
+        chosen_set = item_sets[0]
+
+    slot_containers = [chosen_set] if chosen_set is not None else [items_el]
+    for cont in slot_containers:
+        for sl in cont.findall("Slot"):
+            sname = str(sl.attrib.get("name") or "").strip()
+            iid = str(sl.attrib.get("itemId") or "0")
+            if sname and iid != "0" and iid in items_by_id:
+                slots_out[sname] = items_by_id[iid]
+
+    jewels_out: list[dict[str, Any]] = []
+    seen_j: set[str] = set()
+    tree_el = root.find("Tree")
+    if tree_el is not None:
+        for sock in tree_el.findall(".//Socket"):
+            iid = str(sock.attrib.get("itemId") or "0")
+            nid = str(sock.attrib.get("nodeId") or "")
+            if iid != "0" and iid in items_by_id and iid not in seen_j:
+                seen_j.add(iid)
+                j_copy = dict(items_by_id[iid])
+                if nid:
+                    j_copy["nodeId"] = nid
+                jewels_out.append(j_copy)
+
+    return {"slots": slots_out, "jewels": jewels_out}
+
+
+def _format_base_stats_lines(raw_json_str: str) -> list[str]:
+    """Summarize PoE2 base weapon or armour stats from `bases.raw_json`."""
+    try:
+        raw = json.loads(raw_json_str or "{}")
+    except Exception:
+        return []
+    lines: list[str] = []
+    w = raw.get("weapon")
+    if isinstance(w, dict):
+        dmg_parts: list[str] = []
+        for kmin, kmax, lbl in (
+            ("PhysicalMin", "PhysicalMax", "Phys"),
+            ("FireMin", "FireMax", "Fire"),
+            ("ColdMin", "ColdMax", "Cold"),
+            ("LightningMin", "LightningMax", "Light"),
+            ("ChaosMin", "ChaosMax", "Chaos"),
+        ):
+            lo, hi = w.get(kmin), w.get(kmax)
+            if lo or hi:
+                dmg_parts.append(f"{lbl} {int(lo or 0)}-{int(hi or 0)}")
+        if dmg_parts:
+            lines.append("Base Dmg: " + ", ".join(dmg_parts))
+        crit = w.get("CritChanceBase")
+        aps = w.get("AttackRateBase")
+        meta_parts: list[str] = []
+        if crit:
+            meta_parts.append(f"Base Crit {crit}%")
+        if aps:
+            meta_parts.append(f"APS {aps:.2f}" if isinstance(aps, (int, float)) else f"APS {aps}")
+        if meta_parts:
+            lines.append(" • ".join(meta_parts))
+    a = raw.get("armour")
+    if isinstance(a, dict):
+        aparts: list[str] = []
+        for k, lbl in (("Armour", "Armour"), ("Evasion", "Evasion"), ("EnergyShield", "ES"), ("Ward", "Ward")):
+            if a.get(k):
+                aparts.append(f"Base {lbl}: {int(a[k])}")
+        if a.get("BlockChance"):
+            aparts.append(f"Block: {a['BlockChance']}%")
+        if aparts:
+            lines.append(" • ".join(aparts))
+    return lines
+
+
+def _extract_item_lookup_names(raw: str) -> list[str]:
+    """Split strings like 'Hexed Blade / Bloodletting Dagger' or 'Ruby + Amethyst Ring' into lookup candidates."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    out: list[str] = [text]
+    stripped = _PAREN_RE.sub(" ", text).strip()
+    if stripped and stripped not in out:
+        out.append(stripped)
+    for part in _TOKEN_SPLIT_RE.split(stripped or text):
+        p = part.strip()
+        if p and p not in out:
+            out.append(p)
+    # Handle shorthand like 'Ruby / Amethyst Ring' -> 'Ruby Ring', 'Amethyst Ring'
+    m_ring = re.match(r"^([A-Za-z]+)\s*[/+]\s*([A-Za-z]+)\s+(Ring|Amulet|Belt|Charm|Flask)$", stripped, re.I)
+    if m_ring:
+        for prefix in (m_ring.group(1), m_ring.group(2)):
+            cand = f"{prefix} {m_ring.group(3)}"
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
+def _load_datamine_unique_icons() -> dict[str, str]:
+    """Fallback unique art lookup from local datamine snapshot for brand-new Patch 1.0 uniques."""
+    snap_path = DATAMINE_DIR / "latest_snapshot.json"
+    if not snap_path.is_file():
+        return {}
+    try:
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for u in snap.get("uniques") or []:
+        if not isinstance(u, dict):
+            continue
+        nm = str(u.get("name") or "").strip().lower()
+        ic = str(u.get("icon_path") or "").strip()
+        if nm and ic and nm not in out:
+            out[nm] = ic
+    return out
+
+
+def _build_item_meta_map(
+    spec: BuildGuideSpec,
+    equipped_by_stage: list[dict[str, Any]],
+    db_path: Path | None = None,
+    inline_icons: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Build real PoE2 art + base stats + unique mods lookup for all referenced gear, flasks, charms, & jewels."""
+    want_names: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        for cand in _extract_item_lookup_names(raw):
+            cl = cand.lower()
+            if cl and cl not in seen:
+                seen.add(cl)
+                want_names.append(cand)
+
+    for st in spec.stages:
+        for gp in st.gear_priorities:
+            _add(gp.target_base)
+            _add(gp.unique_option)
+    for eq in equipped_by_stage:
+        for it in (eq.get("slots") or {}).values():
+            _add(str(it.get("n") or ""))
+            _add(str(it.get("b") or ""))
+        for j in eq.get("jewels") or []:
+            _add(str(j.get("n") or ""))
+            _add(str(j.get("b") or ""))
+    # Ensure default flasks/charms/jewels have art even on guides without PoB equipped items
+    for fallback_base in ("Ultimate Life Flask", "Ultimate Mana Flask", "Dousing Charm", "Thawing Charm", "Emerald", "Ruby", "Sapphire"):
+        _add(fallback_base)
+
+    target_db = Path(db_path or DB_PATH)
+    if not target_db.exists():
+        return {}
+
+    dm_unique_icons = _load_datamine_unique_icons()
+    meta: dict[str, dict[str, Any]] = {}
+    try:
+        conn = sqlite3.connect(str(target_db))
+        conn.row_factory = sqlite3.Row
+    except Exception:
+        return {}
+
+    try:
+        u_cols = {r[1] for r in conn.execute("PRAGMA table_info(uniques)").fetchall()}
+        b_cols = {r[1] for r in conn.execute("PRAGMA table_info(bases)").fetchall()}
+        u_icon_sel = "icon_path" if "icon_path" in u_cols else "'' AS icon_path"
+        b_icon_sel = "icon_path" if "icon_path" in b_cols else "'' AS icon_path"
+
+        def _resolve_icon(raw_icon: str) -> str:
+            if not raw_icon:
+                return ""
+            return _cached_gem_icon_data_uri(raw_icon) if inline_icons else _icon_path_to_cdn_url(raw_icon)
+
+        for name in want_names:
+            nlow = name.lower()
+            if nlow in meta:
+                continue
+            urow = conn.execute(
+                f"SELECT name, base_type, item_class, slot, mods_text, {u_icon_sel} FROM uniques WHERE LOWER(name) = ? LIMIT 1",
+                (nlow,),
+            ).fetchone()
+            if urow is not None:
+                raw_ic = str(urow["icon_path"] or "") or dm_unique_icons.get(nlow, "")
+                # Also grab base stats if available
+                brow = conn.execute(
+                    f"SELECT req_level, req_str, req_dex, req_int, implicit, raw_json, {b_icon_sel} FROM bases WHERE LOWER(name) = ? LIMIT 1",
+                    (str(urow["base_type"] or "").lower(),),
+                ).fetchone()
+                if not raw_ic and brow is not None:
+                    raw_ic = str(brow["icon_path"] or "")
+                mods_list = [ln.strip() for ln in str(urow["mods_text"] or "").splitlines() if ln.strip()][:12]
+                meta[nlow] = {
+                    "name": str(urow["name"] or name),
+                    "rarity": "unique",
+                    "baseType": str(urow["base_type"] or ""),
+                    "itemClass": str(urow["item_class"] or ""),
+                    "slot": str(urow["slot"] or ""),
+                    "iconUrl": _resolve_icon(raw_ic),
+                    "reqLevel": int(brow["req_level"] or 0) if brow is not None else 0,
+                    "reqStr": int(brow["req_str"] or 0) if brow is not None else 0,
+                    "reqDex": int(brow["req_dex"] or 0) if brow is not None else 0,
+                    "reqInt": int(brow["req_int"] or 0) if brow is not None else 0,
+                    "baseStats": _format_base_stats_lines(str(brow["raw_json"] or "")) if brow is not None else [],
+                    "implicit": str(brow["implicit"] or "") if brow is not None else "",
+                    "mods": mods_list,
+                }
+                continue
+
+            brow = conn.execute(
+                f"SELECT name, item_class, sub_type, slot, req_level, req_str, req_dex, req_int, implicit, raw_json, {b_icon_sel} FROM bases WHERE LOWER(name) = ? LIMIT 1",
+                (nlow,),
+            ).fetchone()
+            if brow is not None:
+                raw_ic = str(brow["icon_path"] or "")
+                meta[nlow] = {
+                    "name": str(brow["name"] or name),
+                    "rarity": "rare",
+                    "baseType": str(brow["name"] or name),
+                    "itemClass": str(brow["item_class"] or ""),
+                    "slot": str(brow["slot"] or ""),
+                    "iconUrl": _resolve_icon(raw_ic),
+                    "reqLevel": int(brow["req_level"] or 0),
+                    "reqStr": int(brow["req_str"] or 0),
+                    "reqDex": int(brow["req_dex"] or 0),
+                    "reqInt": int(brow["req_int"] or 0),
+                    "baseStats": _format_base_stats_lines(str(brow["raw_json"] or "")),
+                    "implicit": str(brow["implicit"] or ""),
+                    "mods": [],
+                }
+                continue
+
+            # Brand-new 1.0 unique present in datamine snapshot (e.g. Viper's Pledge)
+            if nlow in dm_unique_icons:
+                meta[nlow] = {
+                    "name": name,
+                    "rarity": "unique",
+                    "baseType": "",
+                    "itemClass": "",
+                    "slot": "",
+                    "iconUrl": _resolve_icon(dm_unique_icons[nlow]),
+                    "reqLevel": 0,
+                    "reqStr": 0,
+                    "reqDex": 0,
+                    "reqInt": 0,
+                    "baseStats": [],
+                    "implicit": "",
+                    "mods": [],
+                }
+    finally:
+        conn.close()
+    return meta
+
+
+def _load_sorted_base_names(db_path: Path | None = None) -> list[str]:
+    target_db = Path(db_path or DB_PATH)
+    if not target_db.exists():
+        return []
+    try:
+        with sqlite3.connect(str(target_db)) as conn:
+            names = [str(r[0]) for r in conn.execute("SELECT DISTINCT name FROM bases WHERE name != ''").fetchall()]
+            names.sort(key=len, reverse=True)
+            return names
+    except Exception:
+        return []
 
 
 def _compact_stage_for_ui(st: Any) -> dict[str, Any]:
@@ -1309,6 +1791,348 @@ ul.clean li { margin-bottom: 5px; }
   padding-top: 4px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
+/* PoE2 Character Paper-Doll Equipment Panel */
+.pd-shell {
+  background: radial-gradient(circle at 50% 34%, rgba(28, 33, 50, 0.92), rgba(10, 12, 19, 0.98) 74%);
+  border: 1px solid #2e2a21;
+  border-radius: 10px;
+  padding: 14px 12px 14px 12px;
+  margin-bottom: 12px;
+}
+.pd-top-bar {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.pd-set-pills {
+  display: inline-flex;
+  background: #0a0c14;
+  border: 1px solid #353027;
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.pd-set-btn {
+  background: transparent;
+  color: #9e9788;
+  border: none;
+  border-radius: 5px;
+  padding: 4px 15px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.pd-set-btn.active {
+  background: linear-gradient(180deg, #2b3146 0%, #1c2030 100%);
+  color: var(--primary-bright, #f2cf7e);
+  box-shadow: inset 0 0 0 1px rgba(212, 168, 79, 0.55);
+}
+.pd-hint { font-size: 11px; color: #8c8577; }
+.pd-grid {
+  display: grid;
+  grid-template-columns: 106px 54px 108px 54px 106px;
+  grid-template-rows: 94px 54px 54px 86px;
+  gap: 8px;
+  justify-content: center;
+  margin: 0 auto;
+}
+.pd-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(180deg, rgba(22, 26, 40, 0.94) 0%, rgba(11, 13, 22, 0.98) 100%);
+  border: 1.5px solid #3d3930;
+  border-radius: 5px;
+  cursor: pointer;
+  overflow: hidden;
+  padding: 4px;
+  box-sizing: border-box;
+  transition: border-color 0.14s, box-shadow 0.14s, transform 0.08s;
+}
+.pd-slot:hover {
+  transform: translateY(-1px);
+  z-index: 3;
+}
+.pd-slot.r-unique {
+  border-color: #c8742b;
+  background: radial-gradient(circle at 50% 45%, rgba(196, 108, 36, 0.2), rgba(14, 13, 18, 0.97) 75%);
+  box-shadow: inset 0 0 12px rgba(196, 108, 36, 0.22);
+}
+.pd-slot.r-unique:hover { border-color: #f09b4a; box-shadow: 0 0 14px rgba(217, 130, 54, 0.42); }
+.pd-slot.r-rare {
+  border-color: #c9a24b;
+  background: radial-gradient(circle at 50% 45%, rgba(212, 168, 79, 0.17), rgba(13, 15, 22, 0.97) 75%);
+  box-shadow: inset 0 0 12px rgba(212, 168, 79, 0.16);
+}
+.pd-slot.r-rare:hover { border-color: #f2cf7e; box-shadow: 0 0 14px rgba(242, 207, 126, 0.36); }
+.pd-slot.r-magic {
+  border-color: #557bc7;
+  background: radial-gradient(circle at 50% 45%, rgba(85, 123, 199, 0.2), rgba(13, 15, 24, 0.97) 75%);
+  box-shadow: inset 0 0 12px rgba(85, 123, 199, 0.18);
+}
+.pd-slot.r-magic:hover { border-color: #7ea6f5; box-shadow: 0 0 14px rgba(126, 166, 245, 0.38); }
+.pd-slot.r-empty { border-style: dashed; border-color: #2f2c26; opacity: 0.55; }
+.pd-slot img {
+  max-width: 92%;
+  max-height: 92%;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.8));
+}
+.pd-fallback {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  text-align: center;
+  color: #8f887a;
+  line-height: 1.2;
+}
+.pd-pri-badge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  color: #100e09;
+  background: #e2c265;
+  border-top-left-radius: 4px;
+  box-sizing: border-box;
+}
+.pd-slot.r-unique .pd-pri-badge, .ep-thumb.r-unique .pd-pri-badge { background: #d98236; color: #120b05; }
+.pd-slot.r-magic .pd-pri-badge, .ep-thumb.r-magic .pd-pri-badge { background: #749bf0; color: #09101f; }
+.pd-rune-pip {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  transform: rotate(45deg);
+  background: #56c2f0;
+  border: 1px solid #d4f4ff;
+  box-shadow: 0 0 6px rgba(86, 194, 240, 0.8);
+}
+.pd-mh { grid-column: 1 / 2; grid-row: 1 / 4; }
+.pd-helm { grid-column: 3 / 4; grid-row: 1 / 2; }
+.pd-oh { grid-column: 5 / 6; grid-row: 1 / 4; }
+.pd-ring1 { grid-column: 2 / 3; grid-row: 3 / 4; }
+.pd-body { grid-column: 3 / 4; grid-row: 2 / 4; }
+.pd-amulet { grid-column: 4 / 5; grid-row: 2 / 3; }
+.pd-ring2 { grid-column: 4 / 5; grid-row: 3 / 4; }
+.pd-gloves { grid-column: 1 / 3; grid-row: 4 / 5; justify-self: end; width: 100px; }
+.pd-belt { grid-column: 3 / 4; grid-row: 4 / 5; align-self: start; height: 52px; }
+.pd-boots { grid-column: 4 / 6; grid-row: 4 / 5; justify-self: start; width: 100px; }
+.pd-flask-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.pd-flask { width: 48px; height: 88px; }
+.pd-charm { width: 52px; height: 52px; }
+.pd-jewel-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 11px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.pd-jewel-lbl {
+  font-size: 10.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #9e9684;
+  margin-right: 4px;
+}
+.pd-jewel { width: 48px; height: 48px; }
+@media (max-width: 560px) {
+  .pd-grid {
+    grid-template-columns: 74px 40px 80px 40px 74px;
+    grid-template-rows: 72px 42px 42px 68px;
+    gap: 5px;
+  }
+  .pd-gloves, .pd-boots { width: 76px; }
+  .pd-belt { height: 42px; }
+}
+/* Collapsible Equipment Priority Drawer */
+.ep-panel {
+  background: linear-gradient(180deg, #131723 0%, #0d1019 100%);
+  border: 1px solid #2d2922;
+  border-radius: 9px;
+  padding: 10px 13px;
+}
+.ep-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.ep-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--foreground);
+  letter-spacing: 0.02em;
+}
+.ep-toggle {
+  background: transparent;
+  border: none;
+  color: #b7b0a0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+.ep-toggle:hover { color: var(--primary-bright, #f2cf7e); }
+.ep-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 10px;
+}
+.ep-thumb {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #0d1018;
+  border: 1.5px solid #c9a24b;
+  border-radius: 5px;
+  padding: 3px;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.ep-thumb.r-unique { border-color: #c8742b; }
+.ep-thumb.r-magic { border-color: #557bc7; }
+.ep-thumb img { max-width: 92%; max-height: 92%; object-fit: contain; }
+.ep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 10px;
+}
+.ep-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  background: linear-gradient(180deg, #181c2b 0%, #111420 100%);
+  border: 1px solid #2f2c25;
+  border-radius: 8px;
+  padding: 8px 11px;
+  cursor: pointer;
+  transition: border-color 0.14s;
+}
+.ep-row:hover { border-color: var(--primary); }
+.ep-row-info { flex: 1 1 180px; min-width: 140px; }
+.ep-row-slot { font-size: 11px; color: #9c9586; }
+.ep-row-name { font-size: 13px; font-weight: 700; color: #f2cf7e; }
+.ep-row.r-unique .ep-row-name { color: #e89347; }
+.ep-row.r-magic .ep-row-name { color: #84aaf7; }
+.ep-row-stats { display: flex; flex-wrap: wrap; gap: 4px; flex: 2 1 240px; justify-content: flex-end; }
+/* Universal Floating PoE2 Hover Tooltip (Items, Jewels, Skills) */
+.poe-tip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  display: none;
+  width: 315px;
+  max-width: 340px;
+  background: linear-gradient(180deg, rgba(13, 15, 22, 0.985) 0%, rgba(7, 8, 13, 0.99) 100%);
+  border: 1.5px solid #c99d49;
+  border-radius: 6px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(0, 0, 0, 0.95);
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.38;
+  color: #d6deed;
+}
+.poe-tip.r-unique { border-color: #c8742b; }
+.poe-tip.r-magic { border-color: #5b84d6; }
+.poe-tip.r-str { border-color: #d94c4c; }
+.poe-tip.r-dex { border-color: #34c769; }
+.poe-tip.r-int { border-color: #4eb8f0; }
+.poe-tip.r-spirit { border-color: #e6b84c; }
+.poe-tip.r-hyb { border-color: #4cd4be; }
+.poe-tip-head {
+  padding: 7px 11px;
+  text-align: center;
+  border-bottom: 1px solid rgba(212, 168, 79, 0.45);
+  background: linear-gradient(180deg, rgba(96, 72, 26, 0.78) 0%, rgba(36, 27, 11, 0.9) 100%);
+}
+.poe-tip.r-unique .poe-tip-head {
+  border-bottom-color: rgba(200, 116, 43, 0.65);
+  background: linear-gradient(180deg, rgba(118, 56, 18, 0.85) 0%, rgba(44, 21, 8, 0.92) 100%);
+}
+.poe-tip.r-magic .poe-tip-head {
+  border-bottom-color: rgba(91, 132, 214, 0.6);
+  background: linear-gradient(180deg, rgba(35, 58, 108, 0.82) 0%, rgba(15, 24, 48, 0.92) 100%);
+}
+.poe-tip-gem-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  padding: 7px 10px;
+}
+.poe-tip-gem-img {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  border: 1px solid rgba(242, 207, 126, 0.5);
+  background: #0a0c12;
+  object-fit: cover;
+  flex: 0 0 34px;
+}
+.poe-tip-name {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f7de9c;
+}
+.poe-tip.r-unique .poe-tip-name { color: #f59c4d; }
+.poe-tip.r-magic .poe-tip-name { color: #96b8ff; }
+.poe-tip-base { font-size: 11.5px; color: #dcd3bf; margin-top: 1px; }
+.poe-tip-body { padding: 8px 11px; display: flex; flex-direction: column; gap: 4px; }
+.poe-tip-meta { font-size: 11px; color: #9fa4b3; text-align: center; }
+.poe-tip-sep { height: 1px; background: linear-gradient(90deg, transparent, rgba(212, 168, 79, 0.42), transparent); margin: 3px 0; }
+.poe-tip-rune { color: #7ee3ff; font-size: 11.5px; text-align: center; }
+.poe-tip-imp { color: #b6d1ff; font-size: 11.5px; text-align: center; }
+.poe-tip-mod { color: #8eb3fa; font-size: 11.5px; text-align: center; }
+.poe-tip-look {
+  background: rgba(212, 168, 79, 0.08);
+  border: 1px solid rgba(212, 168, 79, 0.25);
+  border-radius: 5px;
+  padding: 5px 8px;
+  margin-top: 3px;
+}
+.poe-tip-look-h {
+  font-size: 9.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--primary-bright, #f2cf7e);
+  margin-bottom: 3px;
+}
+.poe-tip-look-li { font-size: 11px; color: #ece5d5; }
+.poe-tip-desc { font-size: 11.5px; color: #c7d4eb; line-height: 1.42; }
+.poe-tip-tags { font-size: 10.5px; color: #a79f8e; }
 /* Collapsible Deep-Dive Cards */
 details.fold-card {
   background: linear-gradient(180deg, rgba(20, 23, 34, 0.92) 0%, rgba(12, 14, 21, 0.96) 100%);
@@ -1482,6 +2306,7 @@ __EXTRA_CSS__
       <div id="verifyList"></div>
     </div>
   </details>
+  <div id="poe2HoverTip" class="poe-tip" aria-hidden="true"></div>
 </div>
 
 <script>
@@ -1489,6 +2314,8 @@ __EXTRA_CSS__
   const DATA = __DATA_JSON__;
   const TREE = DATA.tree || { orbitRadii: [], main: { nodes: [], edges: [] }, ascendancies: {}, stages: [] };
   const GEM_META = DATA.gemMeta || {};
+  const ITEM_META = DATA.itemMeta || {};
+  const EQUIPPED_BY_STAGE = DATA.equippedByStage || [];
   function isLevelingStage(st) {
     if (!st) return false;
     const t = String(st.stage_type || "").toLowerCase();
@@ -1498,6 +2325,8 @@ __EXTRA_CSS__
   let activeSection = "all";
   let roleFilter = "all";
   let selectedGemKey = null;
+  let activeWeaponSet = 1;
+  let epExpanded = false;
   let expandedSteps = {};    // stepId -> bool
   let expandAllSteps = false;
 
@@ -1544,7 +2373,8 @@ __EXTRA_CSS__
   const toastEl = document.getElementById("toastMsg");
   const shareDrawer = document.getElementById("shareDrawer");
   const shareBox = document.getElementById("shareBox");
-  shareBox.value = DATA.agentSnippet;
+  const agentSnippetText = DATA.agentSnippet || ((DATA.agentPrefix || "") + (DATA.shareCode || ""));
+  shareBox.value = agentSnippetText;
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -1575,7 +2405,7 @@ __EXTRA_CSS__
 
   document.getElementById("btnShareAgent").addEventListener("click", () => {
     shareDrawer.classList.toggle("open");
-    copyText(DATA.agentSnippet, "agent share code");
+    copyText(agentSnippetText, "agent share code");
   });
 
   document.getElementById("btnCopyPublicUrl")?.addEventListener("click", () => {
@@ -2885,6 +3715,278 @@ __EXTRA_CSS__
     });
   }
 
+  const hoverTipEl = document.getElementById("poe2HoverTip");
+  let hoverRegistry = {};
+
+  function positionHoverTip(ev) {
+    if (!hoverTipEl || hoverTipEl.style.display === "none") return;
+    const pad = 14;
+    const tw = hoverTipEl.offsetWidth || 315;
+    const th = hoverTipEl.offsetHeight || 180;
+    const vw = window.innerWidth || 1200;
+    const vh = window.innerHeight || 800;
+    let lx = ev.clientX + pad;
+    let ty = ev.clientY + pad;
+    if (lx + tw + 8 > vw) lx = Math.max(8, ev.clientX - tw - pad);
+    if (ty + th + 8 > vh) ty = Math.max(8, vh - th - 8);
+    hoverTipEl.style.left = lx + "px";
+    hoverTipEl.style.top = ty + "px";
+  }
+
+  function showHoverTip(htmlOut, themeCls, ev) {
+    if (!hoverTipEl || !htmlOut) return;
+    hoverTipEl.className = "poe-tip " + (themeCls || "r-rare");
+    hoverTipEl.innerHTML = htmlOut;
+    hoverTipEl.style.display = "block";
+    if (ev) positionHoverTip(ev);
+  }
+
+  function hideHoverTip() {
+    if (hoverTipEl) hoverTipEl.style.display = "none";
+  }
+
+  function lookupItemMeta(name) {
+    const raw = String(name || "").trim();
+    if (!raw) return null;
+    const low = raw.toLowerCase();
+    if (ITEM_META[low]) return ITEM_META[low];
+    const clean = raw.replace(/\\s*\\([^)]*\\)\\s*/g, " ").trim();
+    if (ITEM_META[clean.toLowerCase()]) return ITEM_META[clean.toLowerCase()];
+    const mRing = clean.match(/^([A-Za-z]+)\\s*[/+]\\s*([A-Za-z]+)\\s+(Ring|Amulet|Belt|Charm|Flask)$/i);
+    if (mRing) {
+      const c1 = (mRing[1] + " " + mRing[3]).toLowerCase();
+      if (ITEM_META[c1]) return ITEM_META[c1];
+      const c2 = (mRing[2] + " " + mRing[3]).toLowerCase();
+      if (ITEM_META[c2]) return ITEM_META[c2];
+    }
+    const parts = clean.split(/\\s*(?:->|\\bOR\\b|\\/|\\+)\\s*/i);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i].trim().toLowerCase();
+      if (p && ITEM_META[p]) return ITEM_META[p];
+    }
+    return null;
+  }
+
+  function buildItemTipHtml(item) {
+    if (!item) return "";
+    const eq = item.eq || null;
+    const gp = item.gp || null;
+    const meta = item.meta || null;
+    const baseMeta = item.baseMeta || null;
+    const rarity = item.rarity || "rare";
+    const titleName = item.displayName || item.baseName || item.slotLabel;
+    const subBase = (item.baseName && item.baseName.toLowerCase() !== titleName.toLowerCase())
+      ? item.baseName
+      : (meta && meta.baseType && meta.baseType.toLowerCase() !== titleName.toLowerCase() ? meta.baseType : "");
+
+    const headHtml =
+      '<div class="poe-tip-head">' +
+        '<div class="poe-tip-name">' + esc(titleName) + '</div>' +
+        (subBase ? '<div class="poe-tip-base">' + esc(subBase) + '</div>' : '') +
+      '</div>';
+
+    const blocks = [];
+    const clsBits = [];
+    const iClass = (meta && meta.itemClass) || (baseMeta && baseMeta.itemClass) || item.slotLabel;
+    if (iClass) clsBits.push(iClass);
+    const reqLvl = (eq && eq.req) || (meta && meta.reqLevel) || (baseMeta && baseMeta.reqLevel) || 0;
+    if (reqLvl) clsBits.push("Req Lv " + reqLvl);
+    const rStr = (meta && meta.reqStr) || (baseMeta && baseMeta.reqStr) || 0;
+    const rDex = (meta && meta.reqDex) || (baseMeta && baseMeta.reqDex) || 0;
+    const rInt = (meta && meta.reqInt) || (baseMeta && baseMeta.reqInt) || 0;
+    const reqAttrs = [];
+    if (rStr) reqAttrs.push(rStr + " Str");
+    if (rDex) reqAttrs.push(rDex + " Dex");
+    if (rInt) reqAttrs.push(rInt + " Int");
+    if (reqAttrs.length) clsBits.push(reqAttrs.join(", "));
+    if (clsBits.length) blocks.push('<div class="poe-tip-meta">' + esc(clsBits.join(" • ")) + '</div>');
+
+    if (eq && eq.defs && eq.defs.length) {
+      blocks.push('<div class="poe-tip-meta" style="color:#efe6d4;font-weight:600;">' + eq.defs.map(d => esc(d)).join(" &bull; ") + '</div>');
+    }
+    const bStats = (baseMeta && baseMeta.baseStats && baseMeta.baseStats.length)
+      ? baseMeta.baseStats
+      : ((meta && meta.baseStats && meta.baseStats.length) ? meta.baseStats : []);
+    if (bStats.length) {
+      blocks.push(bStats.map(s => '<div class="poe-tip-meta">' + esc(s) + '</div>').join(""));
+    }
+    if (eq) {
+      const subBits = [];
+      if (eq.ilvl) subBits.push("iLvl " + eq.ilvl);
+      if (eq.q) subBits.push("Quality +" + eq.q + "%");
+      if (eq.runes && eq.runes.length) subBits.push("Socketed: " + eq.runes.join(", "));
+      if (subBits.length) blocks.push('<div class="poe-tip-meta">' + esc(subBits.join(" • ")) + '</div>');
+    }
+
+    if (eq && eq.rmods && eq.rmods.length) {
+      blocks.push('<div class="poe-tip-sep"></div>');
+      eq.rmods.forEach(m => blocks.push('<div class="poe-tip-rune">' + esc(m) + '</div>'));
+    }
+
+    const impLines = (eq && eq.imp && eq.imp.length)
+      ? eq.imp
+      : ((meta && meta.implicit) ? [meta.implicit] : ((baseMeta && baseMeta.implicit) ? [baseMeta.implicit] : []));
+    if (impLines.length) {
+      blocks.push('<div class="poe-tip-sep"></div>');
+      impLines.forEach(m => blocks.push('<div class="poe-tip-imp">' + esc(m) + '</div>'));
+    }
+
+    const modLines = (eq && eq.mods && eq.mods.length)
+      ? eq.mods
+      : ((meta && meta.mods && meta.mods.length) ? meta.mods : []);
+    if (modLines.length) {
+      blocks.push('<div class="poe-tip-sep"></div>');
+      modLines.forEach(m => blocks.push('<div class="poe-tip-mod">' + esc(m) + '</div>'));
+    }
+
+    if (eq && eq.cor) {
+      blocks.push('<div class="poe-tip-meta" style="color:#e05252;font-weight:700;">Corrupted</div>');
+    }
+
+    if (gp && ((gp.priority_stats && gp.priority_stats.length) || (gp.rune_or_soul_core && gp.rune_or_soul_core !== "-"))) {
+      const lookItems = (gp.priority_stats || []).map(s => '<div class="poe-tip-look-li">&bull; ' + esc(s) + '</div>').join("");
+      const runeLine = (gp.rune_or_soul_core && gp.rune_or_soul_core !== "-")
+        ? '<div class="poe-tip-look-li" style="color:#f2cf7e;margin-top:3px;"><strong>Socket / Anoint:</strong> ' + esc(gp.rune_or_soul_core) + '</div>'
+        : '';
+      const altLine = (gp.unique_option && (!eq || eq.n.toLowerCase() !== gp.unique_option.toLowerCase()))
+        ? '<div class="poe-tip-look-li" style="color:#f59c4d;margin-top:2px;"><strong>Unique Option:</strong> ' + esc(gp.unique_option) + '</div>'
+        : '';
+      blocks.push(
+        '<div class="poe-tip-look">' +
+          '<div class="poe-tip-look-h">Build Target &bull; ' + esc(gp.slot) + (item.priority ? ' (Priority #' + item.priority + ')' : '') + '</div>' +
+          lookItems + altLine + runeLine +
+        '</div>'
+      );
+    }
+
+    return headHtml + '<div class="poe-tip-body">' + blocks.join("") + '</div>';
+  }
+
+  function buildGemTipHtml(rawGem) {
+    const gm = GEM_META[rawGem] || {};
+    const clr = gm.color || "hyb";
+    const metaBits = [];
+    if (gm.type) metaBits.push(gm.type);
+    if (gm.lineage) metaBits.push("Lineage Support");
+    else if (gm.tier > 0 && gm.type === "Support") metaBits.push("Uncut Support T" + gm.tier);
+    if (gm.spirit > 0) metaBits.push(gm.spirit + " Spirit");
+    if (gm.mana > 0) metaBits.push(Math.round(gm.mana) + " Mana");
+    const statBits = [];
+    if (gm.dmgEff > 0) statBits.push("Attack/Base Dmg: " + gm.dmgEff + "%");
+    if (gm.atkSpd > 0 && gm.atkSpd !== 100) statBits.push("Attack Speed: " + gm.atkSpd + "% of base");
+    if (gm.crit > 0) statBits.push("Crit Chance: " + gm.crit + "%");
+    if (gm.weapons) statBits.push("Requires: " + gm.weapons);
+    return (
+      '<div class="poe-tip-head poe-tip-gem-head">' +
+        (gm.iconUrl ? '<img class="poe-tip-gem-img" src="' + esc(gm.iconUrl) + '" alt="">' : '') +
+        '<div>' +
+          '<div class="poe-tip-name">' + esc(gm.matched || rawGem) + '</div>' +
+          (metaBits.length ? '<div class="poe-tip-base">' + esc(metaBits.join(" • ")) + '</div>' : '') +
+        '</div>' +
+      '</div>' +
+      '<div class="poe-tip-body">' +
+        (gm.tags ? '<div class="poe-tip-tags">' + esc(gm.tags) + '</div>' : '') +
+        (statBits.length ? '<div class="poe-tip-sep"></div>' + statBits.map(s => '<div class="poe-tip-imp" style="text-align:left;">' + esc(s) + '</div>').join("") : '') +
+        (gm.desc ? '<div class="poe-tip-sep"></div><div class="poe-tip-desc">' + esc(gm.desc) + '</div>' : '<div class="poe-tip-desc" style="color:var(--muted-foreground);">Click socket for details.</div>') +
+      '</div>'
+    );
+  }
+
+  function matchGearPriority(gearList, slotKey, weaponSet) {
+    const matchers = {
+      mh: s => /main\\s*hand|weapon\\s*1\\b|^weapon\\b|^dagger\\b|^bow\\b|^staff\\b|^wand\\b|^mace\\b|^quarterstaff\\b|^crossbow\\b|^spear\\b/i.test(s) && !/off\\s*hand|weapon\\s*2/i.test(s),
+      oh: s => {
+        if (!/off\\s*hand|weapon\\s*2|shield|quiver|focus|buckler/i.test(s)) return false;
+        if (weaponSet === 2 && /set\\s*2|boss|swap/i.test(s)) return true;
+        if (weaponSet === 1 && /set\\s*1|clear/i.test(s)) return true;
+        return !/set\\s*1|set\\s*2|boss|clear|swap/i.test(s);
+      },
+      helm: s => /helm/i.test(s),
+      body: s => /body|chest|armour/i.test(s),
+      gloves: s => /glove/i.test(s),
+      boots: s => /boot/i.test(s),
+      amulet: s => /amulet/i.test(s),
+      ring1: s => /ring/i.test(s) && (!/ring\\s*2|right\\s*ring/i.test(s) || /x2|rings/i.test(s)),
+      ring2: s => /ring\\s*2|right\\s*ring|rings|\\(x2\\)/i.test(s),
+      belt: s => /belt/i.test(s),
+      flask1: s => /life\\s*flask|flask\\s*1|\\bflask/i.test(s) && !/mana\\s*flask|flask\\s*2/i.test(s),
+      flask2: s => /mana\\s*flask|flask\\s*2/i.test(s),
+      charm1: s => /charm/i.test(s),
+      charm2: s => /charm\\s*2/i.test(s),
+      charm3: s => /charm\\s*3/i.test(s),
+      jewel: s => /jewel/i.test(s),
+    };
+    const fn = matchers[slotKey];
+    if (!fn) return { gp: null, priority: 0 };
+    // Exact weapon-set pass first for offhand
+    if (slotKey === "oh") {
+      for (let i = 0; i < gearList.length; i++) {
+        const sl = String(gearList[i].slot || "");
+        if (weaponSet === 2 && /off\\s*hand|weapon\\s*2/i.test(sl) && /set\\s*2|boss|swap/i.test(sl)) return { gp: gearList[i], priority: i + 1 };
+        if (weaponSet === 1 && /off\\s*hand|weapon\\s*2/i.test(sl) && /set\\s*1|clear/i.test(sl)) return { gp: gearList[i], priority: i + 1 };
+      }
+    }
+    for (let i = 0; i < gearList.length; i++) {
+      if (fn(String(gearList[i].slot || ""))) return { gp: gearList[i], priority: i + 1 };
+    }
+    return { gp: null, priority: 0 };
+  }
+
+  function resolvePaperDollSlot(slotKey, slotLabel, pobSlotName, fallbackBase, eqSlots, gearList, weaponSet) {
+    let eq = eqSlots[pobSlotName] || null;
+    if (!eq && pobSlotName === "Weapon 1 Swap") eq = eqSlots["Weapon 1"] || null;
+    const { gp, priority } = matchGearPriority(gearList, slotKey, weaponSet);
+
+    let rarity = eq ? (eq.r || "rare") : (gp && gp.unique_option ? "unique" : (gp ? "rare" : (fallbackBase ? "magic" : "empty")));
+    let displayName = eq ? eq.n : (gp ? (gp.unique_option || gp.target_base || slotLabel) : (fallbackBase || ""));
+    let baseName = eq ? (eq.b || eq.n) : (gp ? (gp.target_base || gp.unique_option || "") : (fallbackBase || ""));
+
+    // Handle split dual rings from 'Ruby / Amethyst Ring' when no equipped item
+    if (!eq && gp && (slotKey === "ring1" || slotKey === "ring2")) {
+      const mR = String(gp.target_base || "").match(/^([A-Za-z]+)\\s*[/+]\\s*([A-Za-z]+)\\s+Ring$/i);
+      if (mR) {
+        baseName = (slotKey === "ring1" ? mR[1] : mR[2]) + " Ring";
+        displayName = baseName;
+      }
+    }
+
+    const meta = (eq && lookupItemMeta(eq.n))
+      || (gp && gp.unique_option && (!eq || eq.r === "unique") && lookupItemMeta(gp.unique_option))
+      || lookupItemMeta(baseName)
+      || lookupItemMeta(displayName)
+      || (fallbackBase ? lookupItemMeta(fallbackBase) : null);
+    const baseMeta = lookupItemMeta(baseName) || (meta && meta.baseType ? lookupItemMeta(meta.baseType) : null);
+    const iconUrl = (meta && meta.iconUrl) || (baseMeta && baseMeta.iconUrl) || "";
+    const hasRune = !!((eq && eq.runes && eq.runes.length) || (gp && gp.rune_or_soul_core && gp.rune_or_soul_core !== "-"));
+    if (!eq && !gp && !fallbackBase) rarity = "empty";
+
+    return {
+      key: slotKey,
+      slotLabel,
+      rarity,
+      displayName: displayName || slotLabel,
+      baseName,
+      iconUrl,
+      priority,
+      hasRune,
+      eq,
+      gp,
+      meta,
+      baseMeta,
+    };
+  }
+
+  function renderPdSlotHtml(item, extraCls, regKey) {
+    hoverRegistry[regKey] = item;
+    const rCls = "r-" + (item.rarity || "empty");
+    const artHtml = item.iconUrl
+      ? '<img src="' + esc(item.iconUrl) + '" alt="' + esc(item.displayName) + '">'
+      : '<span class="pd-fallback">' + esc(item.slotLabel) + '</span>';
+    const priHtml = item.priority ? '<span class="pd-pri-badge">' + item.priority + '</span>' : '';
+    const runeHtml = item.hasRune ? '<span class="pd-rune-pip" title="Socketed Rune / Anoint"></span>' : '';
+    return '<div class="pd-slot ' + extraCls + ' ' + rCls + '" data-item-tip="' + esc(regKey) + '">' + artHtml + runeHtml + priHtml + '</div>';
+  }
+
   function renderStage(refitTree) {
     const st = DATA.stages[activeIdx];
     if (!st) return;
@@ -3106,7 +4208,7 @@ __EXTRA_CSS__
       '</div>'
     ) : "";
 
-    // Build Scannable Gear Cards ("What to Equip + What to Look For + Easy Upgrades")
+    // Build PoE2 Character Paper-Doll Equipment Grid + Collapsible Equipment Priority Drawer
     const gearList = st.gear_priorities || [];
     let easyUpgrades = Array.isArray(st.easy_upgrades) && st.easy_upgrades.length ? st.easy_upgrades.slice() : [];
     if (!easyUpgrades.length) {
@@ -3127,24 +4229,195 @@ __EXTRA_CSS__
       '</div>'
     ) : "";
 
-    const gearCardsHtml = gearList.map(g => {
-      const baseTxt = g.target_base && g.unique_option
-        ? (g.target_base + ' <span style="color:var(--primary-bright);font-weight:600;">(' + g.unique_option + ')</span>')
-        : esc(g.target_base || g.unique_option || "Rare");
-      const statsHtml = (g.priority_stats || []).map(s => '<span class="stat-pill">' + esc(s) + '</span>').join("");
-      const runeTxt = (g.rune_or_soul_core || "").trim();
-      return '<div class="gear-card">' +
-        '<div class="gear-card-head"><span class="gear-slot-lbl">' + esc(g.slot) + '</span><span class="gear-base-lbl">' + baseTxt + '</span></div>' +
-        (statsHtml ? '<div class="gear-stats-row"><span style="font-size:10px;color:#8e887a;text-transform:uppercase;margin-right:2px;">Look for:</span>' + statsHtml + '</div>' : '') +
-        (runeTxt && runeTxt !== "-" ? '<div class="gear-rune-row"><span>Socket:</span> <span class="gem-chip main" style="margin:0;">' + esc(runeTxt) + '</span></div>' : '') +
+    hoverRegistry = {};
+    const stageEq = EQUIPPED_BY_STAGE[activeIdx] || st.equipped || { slots: {}, jewels: [] };
+    const eqSlots = stageEq.slots || {};
+    const eqJewels = stageEq.jewels || [];
+    const hasSet2 = !!(eqSlots["Weapon 1 Swap"] || eqSlots["Weapon 2 Swap"] || gearList.some(g => /set\\s*2|swap/i.test(String(g.slot || ""))));
+    const curWs = hasSet2 ? activeWeaponSet : 1;
+
+    const pdMh = resolvePaperDollSlot("mh", "Mainhand", curWs === 2 ? "Weapon 1 Swap" : "Weapon 1", "", eqSlots, gearList, curWs);
+    const pdOh = resolvePaperDollSlot("oh", "Offhand", curWs === 2 ? "Weapon 2 Swap" : "Weapon 2", "", eqSlots, gearList, curWs);
+    const pdHelm = resolvePaperDollSlot("helm", "Helmet", "Helmet", "", eqSlots, gearList, curWs);
+    const pdBody = resolvePaperDollSlot("body", "Body Armour", "Body Armour", "", eqSlots, gearList, curWs);
+    const pdAmulet = resolvePaperDollSlot("amulet", "Amulet", "Amulet", "", eqSlots, gearList, curWs);
+    const pdRing1 = resolvePaperDollSlot("ring1", "Left Ring", "Ring 1", "", eqSlots, gearList, curWs);
+    const pdRing2 = resolvePaperDollSlot("ring2", "Right Ring", "Ring 2", "", eqSlots, gearList, curWs);
+    const pdGloves = resolvePaperDollSlot("gloves", "Gloves", "Gloves", "", eqSlots, gearList, curWs);
+    const pdBelt = resolvePaperDollSlot("belt", "Belt", "Belt", "", eqSlots, gearList, curWs);
+    const pdBoots = resolvePaperDollSlot("boots", "Boots", "Boots", "", eqSlots, gearList, curWs);
+    const pdFlask1 = resolvePaperDollSlot("flask1", "Life Flask", "Flask 1", "Ultimate Life Flask", eqSlots, gearList, curWs);
+    const pdFlask2 = resolvePaperDollSlot("flask2", "Mana Flask", "Flask 2", "Ultimate Mana Flask", eqSlots, gearList, curWs);
+    const pdCharm1 = resolvePaperDollSlot("charm1", "Charm 1", "Charm 1", "Dousing Charm", eqSlots, gearList, curWs);
+    const pdCharm2 = resolvePaperDollSlot("charm2", "Charm 2", "Charm 2", "Thawing Charm", eqSlots, gearList, curWs);
+    const pdCharm3 = resolvePaperDollSlot("charm3", "Charm 3", "Charm 3", "", eqSlots, gearList, curWs);
+
+    // Jewels tray (from equipped tree sockets or jewel gear_priorities)
+    const jewelMatch = matchGearPriority(gearList, "jewel", curWs);
+    const jewelItems = [];
+    if (eqJewels.length) {
+      eqJewels.forEach((j, ji) => {
+        const jMeta = lookupItemMeta(j.n) || lookupItemMeta(j.b) || lookupItemMeta("Emerald");
+        jewelItems.push({
+          key: "jewel_" + ji,
+          slotLabel: "Jewel Socket #" + (ji + 1),
+          rarity: j.r || "rare",
+          displayName: j.n || j.b || "Jewel",
+          baseName: j.b || "Emerald",
+          iconUrl: (jMeta && jMeta.iconUrl) || "",
+          priority: jewelMatch.priority,
+          hasRune: false,
+          eq: j,
+          gp: jewelMatch.gp,
+          meta: jMeta,
+          baseMeta: lookupItemMeta(j.b || "Emerald"),
+        });
+      });
+    } else if (jewelMatch.gp) {
+      const cntM = String(jewelMatch.gp.slot || "").match(/x(\\d+)/i);
+      const jCnt = cntM ? Math.min(4, Math.max(1, Number(cntM[1]))) : 1;
+      const jBase = jewelMatch.gp.target_base || "Emerald";
+      const jMeta = lookupItemMeta(jewelMatch.gp.unique_option || jBase) || lookupItemMeta("Emerald");
+      for (let ji = 0; ji < jCnt; ji++) {
+        jewelItems.push({
+          key: "jewel_" + ji,
+          slotLabel: "Jewel #" + (ji + 1),
+          rarity: jewelMatch.gp.unique_option ? "unique" : "rare",
+          displayName: jewelMatch.gp.unique_option || jBase,
+          baseName: jBase,
+          iconUrl: (jMeta && jMeta.iconUrl) || "",
+          priority: jewelMatch.priority,
+          hasRune: false,
+          eq: null,
+          gp: jewelMatch.gp,
+          meta: jMeta,
+          baseMeta: lookupItemMeta(jBase),
+        });
+      }
+    }
+    const jewelRowHtml = jewelItems.length ? (
+      '<div class="pd-jewel-row">' +
+        '<span class="pd-jewel-lbl">Jewels</span>' +
+        jewelItems.map((ji, idx) => renderPdSlotHtml(ji, "pd-jewel", "pd_j_" + idx)).join("") +
+      '</div>'
+    ) : "";
+
+    const setToggleHtml = hasSet2 ? (
+      '<div class="pd-set-pills">' +
+        '<button type="button" class="pd-set-btn ' + (curWs === 1 ? 'active' : '') + '" data-wset="1">Set 1</button>' +
+        '<button type="button" class="pd-set-btn ' + (curWs === 2 ? 'active' : '') + '" data-wset="2">Set 2</button>' +
+      '</div>'
+    ) : '<span class="badge accent">Weapon Set 1</span>';
+
+    const paperDollHtml =
+      '<div class="pd-shell">' +
+        '<div class="pd-top-bar">' +
+          setToggleHtml +
+          '<span class="pd-hint">Hover any item, jewel, or skill gem to inspect stats &amp; mods</span>' +
+        '</div>' +
+        '<div class="pd-grid">' +
+          renderPdSlotHtml(pdMh, "pd-mh", "pd_mh") +
+          renderPdSlotHtml(pdHelm, "pd-helm", "pd_helm") +
+          renderPdSlotHtml(pdOh, "pd-oh", "pd_oh") +
+          renderPdSlotHtml(pdRing1, "pd-ring1", "pd_ring1") +
+          renderPdSlotHtml(pdBody, "pd-body", "pd_body") +
+          renderPdSlotHtml(pdAmulet, "pd-amulet", "pd_amulet") +
+          renderPdSlotHtml(pdRing2, "pd-ring2", "pd_ring2") +
+          renderPdSlotHtml(pdGloves, "pd-gloves", "pd_gloves") +
+          renderPdSlotHtml(pdBelt, "pd-belt", "pd_belt") +
+          renderPdSlotHtml(pdBoots, "pd-boots", "pd_boots") +
+        '</div>' +
+        '<div class="pd-flask-row">' +
+          renderPdSlotHtml(pdFlask1, "pd-flask", "pd_flask1") +
+          renderPdSlotHtml(pdCharm1, "pd-charm", "pd_charm1") +
+          renderPdSlotHtml(pdCharm2, "pd-charm", "pd_charm2") +
+          renderPdSlotHtml(pdCharm3, "pd-charm", "pd_charm3") +
+          renderPdSlotHtml(pdFlask2, "pd-flask", "pd_flask2") +
+        '</div>' +
+        jewelRowHtml +
       '</div>';
-    }).join("");
+
+    // Collapsible Equipment Priority Drawer (collapsed icon strip <-> expanded priority rows)
+    const epEntries = gearList.map((g, idx) => {
+      const sl = String(g.slot || "");
+      let linkedEq = null;
+      if (/main\\s*hand|weapon\\s*1\\b/i.test(sl)) linkedEq = eqSlots["Weapon 1"] || null;
+      else if (/off\\s*hand|weapon\\s*2/i.test(sl)) linkedEq = (/set\\s*2|boss|swap/i.test(sl) ? (eqSlots["Weapon 2 Swap"] || eqSlots["Weapon 2"]) : eqSlots["Weapon 2"]) || null;
+      else if (/helm/i.test(sl)) linkedEq = eqSlots["Helmet"] || null;
+      else if (/body|chest|armour/i.test(sl)) linkedEq = eqSlots["Body Armour"] || null;
+      else if (/glove/i.test(sl)) linkedEq = eqSlots["Gloves"] || null;
+      else if (/boot/i.test(sl)) linkedEq = eqSlots["Boots"] || null;
+      else if (/amulet/i.test(sl)) linkedEq = eqSlots["Amulet"] || null;
+      else if (/ring/i.test(sl)) linkedEq = (/2/i.test(sl) && !/x2/i.test(sl) ? eqSlots["Ring 2"] : eqSlots["Ring 1"]) || null;
+      else if (/belt/i.test(sl)) linkedEq = eqSlots["Belt"] || null;
+      else if (/jewel/i.test(sl)) linkedEq = eqJewels[0] || null;
+
+      const meta = (g.unique_option && lookupItemMeta(g.unique_option))
+        || (linkedEq && lookupItemMeta(linkedEq.n))
+        || (linkedEq && lookupItemMeta(linkedEq.b))
+        || lookupItemMeta(g.target_base)
+        || null;
+      const baseMeta = lookupItemMeta(g.target_base) || (linkedEq && lookupItemMeta(linkedEq.b)) || null;
+      const rarity = g.unique_option ? "unique" : (linkedEq ? (linkedEq.r || "rare") : "rare");
+      const dispName = g.unique_option
+        ? (g.target_base ? g.unique_option + " (" + g.target_base + ")" : g.unique_option)
+        : (g.target_base || (linkedEq && linkedEq.b) || "Rare");
+      const entryObj = {
+        key: "ep_" + idx,
+        slotLabel: g.slot,
+        rarity,
+        displayName: g.unique_option || (linkedEq ? linkedEq.n : (g.target_base || g.slot)),
+        baseName: g.target_base || (linkedEq ? linkedEq.b : ""),
+        iconUrl: (meta && meta.iconUrl) || (baseMeta && baseMeta.iconUrl) || "",
+        priority: idx + 1,
+        hasRune: !!(g.rune_or_soul_core && g.rune_or_soul_core !== "-"),
+        eq: linkedEq,
+        gp: g,
+        meta,
+        baseMeta,
+        labelText: dispName,
+      };
+      hoverRegistry["ep_" + idx] = entryObj;
+      return entryObj;
+    });
+
+    const epStripHtml = '<div class="ep-strip">' + epEntries.map(e => {
+      const art = e.iconUrl ? '<img src="' + esc(e.iconUrl) + '" alt="' + esc(e.slotLabel) + '">' : '<span class="pd-fallback">' + esc(e.slotLabel.slice(0, 4)) + '</span>';
+      return '<div class="ep-thumb r-' + esc(e.rarity) + '" data-item-tip="' + esc(e.key) + '">' + art + '<span class="pd-pri-badge">' + e.priority + '</span></div>';
+    }).join("") + '</div>';
+
+    const epListHtml = '<div class="ep-list">' + epEntries.map(e => {
+      const art = e.iconUrl ? '<img src="' + esc(e.iconUrl) + '" alt="' + esc(e.slotLabel) + '">' : '<span class="pd-fallback">' + esc(e.slotLabel.slice(0, 4)) + '</span>';
+      const statsPills = (e.gp.priority_stats || []).map(s => '<span class="stat-pill">' + esc(s) + '</span>').join("");
+      const runeChip = (e.gp.rune_or_soul_core && e.gp.rune_or_soul_core !== "-")
+        ? '<span class="gem-chip main" style="margin:0;">' + esc(e.gp.rune_or_soul_core) + '</span>'
+        : '';
+      return '<div class="ep-row r-' + esc(e.rarity) + '" data-item-tip="' + esc(e.key) + '">' +
+        '<div class="ep-thumb r-' + esc(e.rarity) + '" style="flex:0 0 44px;">' + art + '<span class="pd-pri-badge">' + e.priority + '</span></div>' +
+        '<div class="ep-row-info">' +
+          '<div class="ep-row-slot">' + esc(e.slotLabel) + '</div>' +
+          '<div class="ep-row-name">' + esc(e.labelText) + '</div>' +
+        '</div>' +
+        '<div class="ep-row-stats">' + statsPills + runeChip + '</div>' +
+      '</div>';
+    }).join("") + '</div>';
+
+    const epDrawerHtml = epEntries.length ? (
+      '<div class="ep-panel">' +
+        '<div class="ep-head" id="epToggleHead">' +
+          '<span class="ep-title">Equipment Priority</span>' +
+          '<button type="button" class="ep-toggle" id="btnEpToggle">' + (epExpanded ? 'Collapse Priority &#9652;' : 'Expand Priority &#9662;') + '</button>' +
+        '</div>' +
+        (epExpanded ? epListHtml : epStripHtml) +
+      '</div>'
+    ) : "";
 
     const gearSectionHtml = showGear ? (
       '<div class="subpanel">' +
-        '<h4>What to Equip, Look For &amp; Easy Upgrades</h4>' +
+        '<h4>Equipment, Jewels &amp; Upgrade Priority</h4>' +
         easyUpgHtml +
-        '<div class="gear-grid">' + gearCardsHtml + '</div>' +
+        paperDollHtml +
+        epDrawerHtml +
       '</div>'
     ) : "";
 
@@ -3232,12 +4505,44 @@ __EXTRA_CSS__
 
     bodyEl.querySelectorAll('.gem-socket').forEach(btn => {
       const gName = btn.getAttribute("data-gem");
+      const gm = GEM_META[gName] || {};
+      const gTheme = "r-" + (gm.color || "hyb");
       btn.addEventListener("click", () => {
         selectedGemKey = gName;
         updateGemDetail(gName);
         bodyEl.querySelectorAll('.gem-socket').forEach(b => b.classList.toggle("selected", b.getAttribute("data-gem") === gName));
       });
-      btn.addEventListener("mouseenter", () => updateGemDetail(gName));
+      btn.addEventListener("mouseenter", ev => {
+        updateGemDetail(gName);
+        showHoverTip(buildGemTipHtml(gName), gTheme, ev);
+      });
+      btn.addEventListener("mousemove", positionHoverTip);
+      btn.addEventListener("mouseleave", hideHoverTip);
+    });
+
+    bodyEl.querySelectorAll('[data-wset]').forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeWeaponSet = Number(btn.getAttribute("data-wset")) || 1;
+        hideHoverTip();
+        renderStage(false);
+      });
+    });
+
+    document.getElementById("epToggleHead")?.addEventListener("click", () => {
+      epExpanded = !epExpanded;
+      hideHoverTip();
+      renderStage(false);
+    });
+
+    bodyEl.querySelectorAll('[data-item-tip]').forEach(el => {
+      const rk = el.getAttribute("data-item-tip");
+      el.addEventListener("mouseenter", ev => {
+        const it = hoverRegistry[rk];
+        if (!it || it.rarity === "empty") return;
+        showHoverTip(buildItemTipHtml(it), "r-" + (it.rarity || "rare"), ev);
+      });
+      el.addEventListener("mousemove", positionHoverTip);
+      el.addEventListener("mouseleave", hideHoverTip);
     });
     if (showSkills || (showSteps && rawSteps.length)) updateGemDetail(defaultDetailGem);
 
@@ -3293,11 +4598,16 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     radar_svg = _render_radar_svg(scores)
 
     cls_slug = re.sub(r"[^a-z]+", "", (spec.base_class or "").lower())
+    asset_base = (
+        "https://2kew.github.io/poe2-theorycraft-mcp/assets/tree/"
+        if embed_mode
+        else "./assets/tree/"
+    )
     tree_assets = {
-        "frameUrl": "./assets/tree/frame.webp",
-        "skillsUrl": "./assets/tree/skills.webp",
-        "groupBgUrl": "./assets/tree/group-background.webp",
-        "classBgUrl": f"./assets/tree/background-{cls_slug}.webp" if cls_slug else "",
+        "frameUrl": f"{asset_base}frame.webp",
+        "skillsUrl": f"{asset_base}skills.webp",
+        "groupBgUrl": f"{asset_base}group-background.webp",
+        "classBgUrl": f"{asset_base}background-{cls_slug}.webp" if cls_slug else "",
         "frameDataUri": "" if embed_mode else _inline_tree_asset_data_uri("frame.webp"),
         "skillsDataUri": "" if embed_mode else _inline_tree_asset_data_uri("skills.webp"),
         "groupBgDataUri": "" if embed_mode else _inline_tree_asset_data_uri("group-background.webp"),
@@ -3305,17 +4615,23 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     }
 
     share_url = format_guide_share_url(spec)
+    base_names_desc = _load_sorted_base_names()
+    equipped_by_stage = [_extract_pob_equipped_items(st.pob_code, base_names_desc=base_names_desc) for st in spec.stages]
+    agent_prefix = agent_snippet[: -len(share_code)] if share_code and agent_snippet.endswith(share_code) else ""
     payload = {
         "slug": spec.slug,
         "title": spec.title,
         "shareCode": share_code,
         "shareUrl": share_url,
-        "agentSnippet": agent_snippet,
+        "agentPrefix": agent_prefix,
+        "agentSnippet": "" if agent_prefix else agent_snippet,
         "stages": [_compact_stage_for_ui(st) for st in spec.stages],
         "verificationTests": [vt.model_dump() for vt in spec.verification_tests],
         "tree": build_guide_tree_payload(spec),
         "treeAssets": tree_assets,
         "gemMeta": _build_gem_meta_map(spec, inline_icons=(not embed_mode)),
+        "itemMeta": _build_item_meta_map(spec, equipped_by_stage, inline_icons=(not embed_mode)),
+        "equippedByStage": equipped_by_stage,
     }
 
     bars_html = []

@@ -149,7 +149,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             item_class TEXT NOT NULL,
             slot TEXT NOT NULL,
             mods_text TEXT NOT NULL,
-            raw_text TEXT NOT NULL
+            raw_text TEXT NOT NULL,
+            icon_path TEXT NOT NULL DEFAULT ''
         );
 
         CREATE VIRTUAL TABLE uniques_fts USING fts5(
@@ -172,7 +173,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             req_dex INTEGER NOT NULL,
             req_int INTEGER NOT NULL,
             implicit TEXT NOT NULL,
-            raw_json TEXT NOT NULL
+            raw_json TEXT NOT NULL,
+            icon_path TEXT NOT NULL DEFAULT ''
         );
 
         CREATE VIRTUAL TABLE bases_fts USING fts5(
@@ -304,15 +306,27 @@ def _index_datamine_overlay(
     dict[int, list[str]],
     dict[int, str],
     dict[str, str],
+    dict[str, str],
+    dict[str, str],
 ]:
-    """Build fast lookups from a live local client datamine snapshot for gems, passives, & anoint recipes."""
+    """Build fast lookups from a live local client datamine snapshot for gems, passives, items, & anoint recipes."""
     gem_by_ge: dict[str, dict[str, Any]] = {}
     gem_by_name: dict[str, dict[str, Any]] = {}
     anoint_by_id: dict[int, list[str]] = {}
     passive_game_id_by_gid: dict[int, str] = {}
     gem_base_id_by_name: dict[str, str] = {}
+    base_icon_by_name: dict[str, str] = {}
+    unique_icon_by_name: dict[str, str] = {}
     if not isinstance(datamine_snapshot, dict):
-        return gem_by_ge, gem_by_name, anoint_by_id, passive_game_id_by_gid, gem_base_id_by_name
+        return (
+            gem_by_ge,
+            gem_by_name,
+            anoint_by_id,
+            passive_game_id_by_gid,
+            gem_base_id_by_name,
+            base_icon_by_name,
+            unique_icon_by_name,
+        )
 
     for g in datamine_snapshot.get("gems") or []:
         if not isinstance(g, dict):
@@ -342,8 +356,19 @@ def _index_datamine_overlay(
             continue
         bid = str(b.get("id") or "").strip()
         bname = str(b.get("name") or "").strip().lower()
+        bicon = str(b.get("icon_path") or "").strip()
         if bname and "/Gem" in bid and bname not in gem_base_id_by_name:
             gem_base_id_by_name[bname] = bid
+        if bname and bicon and bname not in base_icon_by_name:
+            base_icon_by_name[bname] = bicon
+
+    for u in datamine_snapshot.get("uniques") or []:
+        if not isinstance(u, dict):
+            continue
+        uname = str(u.get("name") or "").strip().lower()
+        uicon = str(u.get("icon_path") or "").strip()
+        if uname and uicon and uname not in unique_icon_by_name:
+            unique_icon_by_name[uname] = uicon
 
     recipes = datamine_snapshot.get("anoint_recipes") or {}
     if isinstance(recipes, dict):
@@ -358,7 +383,15 @@ def _index_datamine_overlay(
                 anoint_by_id[pid] = oils
             except (TypeError, ValueError):
                 continue
-    return gem_by_ge, gem_by_name, anoint_by_id, passive_game_id_by_gid, gem_base_id_by_name
+    return (
+        gem_by_ge,
+        gem_by_name,
+        anoint_by_id,
+        passive_game_id_by_gid,
+        gem_base_id_by_name,
+        base_icon_by_name,
+        unique_icon_by_name,
+    )
 
 
 def populate_from_dump(
@@ -371,7 +404,15 @@ def populate_from_dump(
     init_schema(conn)
     cur = conn.cursor()
 
-    gem_by_ge, gem_by_name, anoint_by_id, passive_game_id_by_gid, gem_base_id_by_name = _index_datamine_overlay(datamine_snapshot)
+    (
+        gem_by_ge,
+        gem_by_name,
+        anoint_by_id,
+        passive_game_id_by_gid,
+        gem_base_id_by_name,
+        base_icon_by_name,
+        unique_icon_by_name,
+    ) = _index_datamine_overlay(datamine_snapshot)
 
     classes = dump.get("classes", [])
     for c in classes:
@@ -532,15 +573,23 @@ def populate_from_dump(
     uniques = dump.get("uniques", [])
     for u in uniques:
         mods_text = "\n".join(str(m) for m in (u.get("mods") or []))
+        uname = u.get("name", "")
+        ubase = u.get("base_type", "")
+        u_icon = (
+            str(u.get("icon_path") or "").strip()
+            or unique_icon_by_name.get(uname.strip().lower(), "")
+            or base_icon_by_name.get(ubase.strip().lower(), "")
+        )
         cur.execute(
-            "INSERT INTO uniques (name, base_type, item_class, slot, mods_text, raw_text) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO uniques (name, base_type, item_class, slot, mods_text, raw_text, icon_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
-                u.get("name", ""),
-                u.get("base_type", ""),
+                uname,
+                ubase,
                 u.get("item_class", ""),
                 u.get("slot", ""),
                 mods_text,
                 u.get("raw_text", ""),
+                u_icon,
             ),
         )
         uid = cur.lastrowid
@@ -558,11 +607,13 @@ def populate_from_dump(
 
     bases = dump.get("bases", [])
     for b in bases:
+        bname = b.get("name", "")
+        b_icon = str(b.get("icon_path") or "").strip() or base_icon_by_name.get(bname.strip().lower(), "")
         cur.execute(
-            "INSERT INTO bases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO bases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 b["id"],
-                b.get("name", ""),
+                bname,
                 b.get("item_class", ""),
                 b.get("sub_type", ""),
                 b.get("slot", ""),
@@ -572,6 +623,7 @@ def populate_from_dump(
                 int(b.get("req_int") or 0),
                 b.get("implicit", ""),
                 json.dumps(b),
+                b_icon,
             ),
         )
         cur.execute(

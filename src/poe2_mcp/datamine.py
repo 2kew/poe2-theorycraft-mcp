@@ -45,6 +45,7 @@ CORE_DATC64_PATHS: list[str] = [
     "data/balance/grantedeffectstatsets.datc64",
     "data/balance/grantedeffectstatsetsperlevel.datc64",
     "data/balance/itemclasses.datc64",
+    "data/balance/itemvisualidentity.datc64",
     "data/balance/leaguenames.datc64",
     "data/balance/mods.datc64",
     "data/balance/passiveskills.datc64",
@@ -723,6 +724,7 @@ def _build_snapshot(
     t_gemtags = tables.get("gemtags")
     t_bases = tables.get("baseitemtypes")
     t_ic = tables.get("itemclasses")
+    t_ivi = tables.get("itemvisualidentity")
     t_stats = tables.get("stats")
     t_passives = tables.get("passiveskills")
     t_asc = tables.get("ascendancy")
@@ -1037,6 +1039,7 @@ def _build_snapshot(
                 continue
             seen_bases.add(bname.lower())
             ic_name = _ref_str(t_ic, brow.get("ItemClass"), "Name", "Id")
+            icon_path = _ref_str(t_ivi, brow.get("ItemVisualIdentity"), "DDSFile")
             bases_out.append(
                 {
                     "name": bname,
@@ -1044,6 +1047,7 @@ def _build_snapshot(
                     "item_class": ic_name,
                     "drop_level": brow.get("DropLevel") or 1,
                     "is_soul_core": brow["_row"] in soulcore_set,
+                    "icon_path": icon_path,
                     "is_new": bname.lower() not in existing["bases"],
                 }
             )
@@ -1053,13 +1057,15 @@ def _build_snapshot(
     seen_uniques: set[str] = set()
     if t_uniques and t_words:
         for urow in t_uniques.rows:
-            uname = _ref_str(t_words, urow.get("WordsKey"), "Text")
+            uname = _ref_str(t_words, urow.get("WordsKey"), "Text2", "Text")
             if not uname or uname.lower() in seen_uniques:
                 continue
             seen_uniques.add(uname.lower())
+            u_icon = _ref_str(t_ivi, urow.get("ItemVisualIdentityKey"), "DDSFile")
             uniques_out.append(
                 {
                     "name": uname,
+                    "icon_path": u_icon,
                     "is_new": not any(uname.lower() == u or uname.lower() in u for u in existing["uniques"]),
                 }
             )

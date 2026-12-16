@@ -200,7 +200,8 @@ def _export_gem_meta_json(docs_dir: Path) -> dict[str, Any]:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
-                SELECT name, game_id, gem_type, spirit_cost, mana_cost, tag_string, description,
+                SELECT name, game_id, gem_type, spirit_cost, mana_cost, base_crit, damage_eff,
+                       attack_speed_mult_pct, weapon_types, tag_string, description,
                        icon_path, crafting_level, is_lineage, req_str, req_dex, req_int
                 FROM gems
                 WHERE COALESCE(availability, 'craftable') != 'retired_or_unavailable'
@@ -220,6 +221,10 @@ def _export_gem_meta_json(docs_dir: Path) -> dict[str, Any]:
                     "type": str(r["gem_type"] or ""),
                     "spirit": float(r["spirit_cost"] or 0.0),
                     "mana": float(r["mana_cost"] or 0.0) if r["mana_cost"] not in (None, "") else 0.0,
+                    "crit": round(float(r["base_crit"] or 0.0), 2) if r["base_crit"] not in (None, "") else 0.0,
+                    "dmgEff": round(float(r["damage_eff"] or 0.0), 1) if r["damage_eff"] not in (None, "") else 0.0,
+                    "atkSpd": round(float(r["attack_speed_mult_pct"] or 0.0), 1) if r["attack_speed_mult_pct"] not in (None, "") else 0.0,
+                    "weapons": str(r["weapon_types"] or "").strip(),
                     "tags": str(r["tag_string"] or ""),
                     "desc": str(r["description"] or ""),
                     "matched": name,
@@ -229,6 +234,98 @@ def _export_gem_meta_json(docs_dir: Path) -> dict[str, Any]:
                     "lineage": is_lin,
                 }
     out_path = docs_dir / "data" / "gem_meta.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(meta, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    return {"path": str(out_path), "kb": round(out_path.stat().st_size / 1024, 1), "count": len(meta)}
+
+
+def _export_item_meta_json(docs_dir: Path) -> dict[str, Any]:
+    """Export all live Patch 1.0 base items & uniques with CDN art, base stats, and unique mods."""
+    meta: dict[str, dict[str, Any]] = {}
+    dm_unique_icons = web_guide._load_datamine_unique_icons()
+    if DB_PATH.exists():
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            conn.row_factory = sqlite3.Row
+            b_cols = {r[1] for r in conn.execute("PRAGMA table_info(bases)").fetchall()}
+            u_cols = {r[1] for r in conn.execute("PRAGMA table_info(uniques)").fetchall()}
+            b_ic = "icon_path" if "icon_path" in b_cols else "'' AS icon_path"
+            u_ic = "icon_path" if "icon_path" in u_cols else "'' AS icon_path"
+
+            base_lookup: dict[str, dict[str, Any]] = {}
+            for b in conn.execute(
+                f"SELECT name, item_class, slot, req_level, req_str, req_dex, req_int, implicit, raw_json, {b_ic} FROM bases WHERE name != ''"
+            ).fetchall():
+                nm = str(b["name"] or "").strip()
+                if not nm:
+                    continue
+                nlow = nm.lower()
+                if nlow in base_lookup:
+                    continue
+                rec = {
+                    "name": nm,
+                    "rarity": "rare",
+                    "baseType": nm,
+                    "itemClass": str(b["item_class"] or ""),
+                    "slot": str(b["slot"] or ""),
+                    "iconUrl": web_guide._icon_path_to_cdn_url(str(b["icon_path"] or "")),
+                    "reqLevel": int(b["req_level"] or 0),
+                    "reqStr": int(b["req_str"] or 0),
+                    "reqDex": int(b["req_dex"] or 0),
+                    "reqInt": int(b["req_int"] or 0),
+                    "baseStats": web_guide._format_base_stats_lines(str(b["raw_json"] or "")),
+                    "implicit": str(b["implicit"] or ""),
+                    "mods": [],
+                }
+                base_lookup[nlow] = rec
+                meta[nlow] = rec
+
+            for u in conn.execute(
+                f"SELECT name, base_type, item_class, slot, mods_text, {u_ic} FROM uniques WHERE name != ''"
+            ).fetchall():
+                nm = str(u["name"] or "").strip()
+                if not nm:
+                    continue
+                nlow = nm.lower()
+                btype = str(u["base_type"] or "").strip()
+                bm = base_lookup.get(btype.lower())
+                raw_ic = str(u["icon_path"] or "") or dm_unique_icons.get(nlow, "")
+                icon_url = web_guide._icon_path_to_cdn_url(raw_ic) if raw_ic else ((bm and bm["iconUrl"]) or "")
+                mods = [ln.strip() for ln in str(u["mods_text"] or "").splitlines() if ln.strip()][:12]
+                meta[nlow] = {
+                    "name": nm,
+                    "rarity": "unique",
+                    "baseType": btype,
+                    "itemClass": str(u["item_class"] or (bm["itemClass"] if bm else "")),
+                    "slot": str(u["slot"] or (bm["slot"] if bm else "")),
+                    "iconUrl": icon_url,
+                    "reqLevel": bm["reqLevel"] if bm else 0,
+                    "reqStr": bm["reqStr"] if bm else 0,
+                    "reqDex": bm["reqDex"] if bm else 0,
+                    "reqInt": bm["reqInt"] if bm else 0,
+                    "baseStats": bm["baseStats"] if bm else [],
+                    "implicit": bm["implicit"] if bm else "",
+                    "mods": mods,
+                }
+
+    for nlow, raw_ic in dm_unique_icons.items():
+        if nlow not in meta:
+            meta[nlow] = {
+                "name": nlow.title(),
+                "rarity": "unique",
+                "baseType": "",
+                "itemClass": "",
+                "slot": "",
+                "iconUrl": web_guide._icon_path_to_cdn_url(raw_ic),
+                "reqLevel": 0,
+                "reqStr": 0,
+                "reqDex": 0,
+                "reqInt": 0,
+                "baseStats": [],
+                "implicit": "",
+                "mods": [],
+            }
+
+    out_path = docs_dir / "data" / "item_meta.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(meta, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
     return {"path": str(out_path), "kb": round(out_path.stat().st_size / 1024, 1), "count": len(meta)}
@@ -454,6 +551,7 @@ def _build_index_html(docs_dir: Path) -> Path:
 
   let cachedTree = null;
   let cachedGems = null;
+  let cachedItems = null;
 
   function escHtml(s) {{
     return String(s || "").replace(/[&<>"]/g, c => ({{ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }}[c]));
@@ -568,14 +666,116 @@ def _build_index_html(docs_dir: Path) -> Path:
     }}
   }}
 
+  function parsePobItemBlockJs(rawText, sortedBases) {{
+    const lines = String(rawText || "").split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+    if (!lines.length) return null;
+    const META_PRE = ["Unique ID:","Item Level:","Quality:","Sockets:","Rune:","LevelReq:","Implicits:","Armour:","Evasion:","Energy Shield:","Ward:","Charm Slots:","ArmourBasePercentile:","EvasionBasePercentile:","EnergyShieldBasePercentile:","Variant:","Selected Variant:","Has Alt Variant:","Selected Alt Variant:","Radius:","Crafted:","Prefix:","Suffix:","Catalyst:","Corrupted","Mirrored","Split","Sanctified","Unidentified","Limited to:"];
+    const isMeta = (s) => META_PRE.some(p => s.startsWith(p));
+    let idx = 0;
+    let rarity = "rare";
+    if (lines[0].startsWith("Rarity:")) {{ rarity = lines[0].slice(7).trim().toLowerCase(); idx = 1; }}
+    if (idx >= lines.length) return null;
+    const name = lines[idx++];
+    let base = name;
+    if ((rarity === "rare" || rarity === "unique") && idx < lines.length && !isMeta(lines[idx])) {{
+      base = lines[idx++];
+    }} else if (sortedBases && sortedBases.length) {{
+      const nlow = name.toLowerCase();
+      for (let i = 0; i < sortedBases.length; i++) {{
+        if (nlow.includes(sortedBases[i])) {{ base = sortedBases[i]; break; }}
+      }}
+    }}
+    let ilvl = 0, q = 0, req = 0, impCount = 0, cor = false;
+    const defs = [], runes = [], rmods = [], imp = [], mods = [];
+    while (idx < lines.length) {{
+      const ln = lines[idx];
+      if (ln.startsWith("Implicits:")) {{ impCount = parseInt(ln.slice(10).trim(), 10) || 0; idx++; break; }}
+      if (ln.startsWith("Item Level:")) ilvl = parseInt(ln.slice(11).trim(), 10) || 0;
+      else if (ln.startsWith("Quality:")) q = parseInt(ln.slice(8).trim(), 10) || 0;
+      else if (ln.startsWith("LevelReq:")) req = parseInt(ln.slice(9).trim(), 10) || 0;
+      else if (ln.startsWith("Rune:")) {{ const r = ln.slice(5).trim(); if (r) runes.push(r); }}
+      else if (/^(Armour|Evasion|Energy Shield|Ward|Charm Slots):/.test(ln)) defs.push(ln);
+      else if (ln === "Corrupted") cor = true;
+      else if (!isMeta(ln)) break;
+      idx++;
+    }}
+    const cleanLine = (s) => {{
+      const isR = /\\{{(rune|enchant)\\}}/i.test(s);
+      return {{ txt: s.replace(/\\{{[^}}]+\\}}/g, "").trim(), isR }};
+    }};
+    for (let k = 0; k < impCount && idx < lines.length; k++) {{
+      const c = cleanLine(lines[idx++]);
+      if (!c.txt) continue;
+      if (c.isR) rmods.push(c.txt); else imp.push(c.txt);
+    }}
+    while (idx < lines.length) {{
+      const ln = lines[idx++];
+      if (ln === "Corrupted") {{ cor = true; continue; }}
+      if (/^(Unique ID|Variant|Selected Variant|Radius|Prefix|Suffix):/.test(ln)) continue;
+      const c = cleanLine(ln);
+      if (c.txt) mods.push(c.txt);
+    }}
+    const out = {{ n: name, b: base, r: rarity }};
+    if (ilvl) out.ilvl = ilvl;
+    if (q) out.q = q;
+    if (req) out.req = req;
+    if (defs.length) out.defs = defs;
+    if (runes.length) out.runes = runes;
+    if (rmods.length) out.rmods = rmods;
+    if (imp.length) out.imp = imp;
+    if (mods.length) out.mods = mods.slice(0, 14);
+    if (cor) out.cor = true;
+    return out;
+  }}
+
+  async function decodePobEquippedJs(pobCode, sortedBases) {{
+    if (!pobCode || !String(pobCode).trim()) return {{ slots: {{}}, jewels: [] }};
+    try {{
+      const xml = await zlibInflate(base64UrlToBytes(String(pobCode).trim()));
+      const doc = new DOMParser().parseFromString(xml, "application/xml");
+      const itemsEl = doc.querySelector("Items");
+      if (!itemsEl) return {{ slots: {{}}, jewels: [] }};
+      const byId = {{}};
+      itemsEl.querySelectorAll(":scope > Item").forEach(el => {{
+        const id = el.getAttribute("id");
+        if (!id) return;
+        const parsed = parsePobItemBlockJs(el.textContent || "", sortedBases);
+        if (parsed) byId[id] = parsed;
+      }});
+      const activeId = itemsEl.getAttribute("activeItemSet");
+      const sets = Array.from(itemsEl.querySelectorAll(":scope > ItemSet"));
+      const chosen = sets.find(s => s.getAttribute("id") === activeId) || sets[0] || itemsEl;
+      const slots = {{}};
+      chosen.querySelectorAll(":scope > Slot").forEach(sl => {{
+        const sn = sl.getAttribute("name");
+        const iid = sl.getAttribute("itemId");
+        if (sn && iid && iid !== "0" && byId[iid]) slots[sn] = byId[iid];
+      }});
+      const jewels = [];
+      const seenJ = new Set();
+      doc.querySelectorAll("Tree Socket").forEach(sk => {{
+        const iid = sk.getAttribute("itemId");
+        if (iid && iid !== "0" && byId[iid] && !seenJ.has(iid)) {{
+          seenJ.add(iid);
+          jewels.push(Object.assign({{}}, byId[iid], {{ nodeId: sk.getAttribute("nodeId") || "" }}));
+        }}
+      }});
+      return {{ slots, jewels }};
+    }} catch (e) {{
+      return {{ slots: {{}}, jewels: [] }};
+    }}
+  }}
+
   async function ensureStaticData() {{
-    const [t, g] = await Promise.all([
+    const [t, g, it] = await Promise.all([
       cachedTree ? Promise.resolve(cachedTree) : fetch("./data/tree_1_0.json").then(r => r.json()),
-      cachedGems ? Promise.resolve(cachedGems) : fetch("./data/gem_meta.json").then(r => r.json())
+      cachedGems ? Promise.resolve(cachedGems) : fetch("./data/gem_meta.json").then(r => r.json()),
+      cachedItems ? Promise.resolve(cachedItems) : fetch("./data/item_meta.json").then(r => r.json()).catch(() => ({{}}))
     ]);
     cachedTree = t;
     cachedGems = g;
-    return {{ treeDb: t, gemDb: g }};
+    cachedItems = it;
+    return {{ treeDb: t, gemDb: g, itemDb: it }};
   }}
 
   function buildRadarSvg(scores) {{
@@ -889,9 +1089,14 @@ def _build_index_html(docs_dir: Path) -> Path:
     const mountEl = document.getElementById("guideMount");
     mountEl.style.display = "none";
     try {{
-      const {{ treeDb, gemDb }} = await ensureStaticData();
+      const {{ treeDb, gemDb, itemDb }} = await ensureStaticData();
       const treePayload = await buildTreePayloadForSpec(spec, treeDb);
       const gemMeta = buildGemMetaForSpec(spec, gemDb);
+      const sortedBases = Object.keys(itemDb || {{}}).filter(k => (itemDb[k] && itemDb[k].rarity !== "unique")).sort((a, b) => b.length - a.length);
+      const equippedByStage = [];
+      for (const st of (spec.stages || [])) {{
+        equippedByStage.push(await decodePobEquippedJs(st.pob_code, sortedBases));
+      }}
       const clsSlug = String(spec.base_class || "shadow").toLowerCase().replace(/[^a-z0-9]+/g, "");
       const treeAssets = {{
         frameUrl: "./assets/tree/frame.webp",
@@ -970,7 +1175,9 @@ def _build_index_html(docs_dir: Path) -> Path:
         verificationTests: spec.verification_tests || [],
         tree: treePayload,
         treeAssets,
-        gemMeta
+        gemMeta,
+        itemMeta: itemDb || {{}},
+        equippedByStage
       }};
 
       document.getElementById("loadingBox").style.display = "none";
@@ -1115,6 +1322,7 @@ def build_pages_viewer(docs_dir: Path = DOCS_DIR) -> dict[str, Any]:
     copied_assets = _copy_tree_assets(docs_dir)
     tree_info = _export_full_tree_json(docs_dir)
     gem_info = _export_gem_meta_json(docs_dir)
+    item_info = _export_item_meta_json(docs_dir)
     featured = _export_showcase_guides(docs_dir)
     index_path = _build_index_html(docs_dir)
     return {
@@ -1123,6 +1331,7 @@ def build_pages_viewer(docs_dir: Path = DOCS_DIR) -> dict[str, Any]:
         "tree_assets_count": len(copied_assets),
         "tree_json": tree_info,
         "gem_meta_json": gem_info,
+        "item_meta_json": item_info,
         "featured_guides": len(featured),
     }
 

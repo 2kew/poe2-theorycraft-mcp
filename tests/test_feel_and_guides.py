@@ -379,3 +379,80 @@ def test_tree_layout_geometry_and_pob_overrides() -> None:
                 text = ep.read_text(encoding="utf-8")
                 assert 'id="treeCanvas"' in text
                 assert "vh" not in text.split("<script>")[0]
+
+
+def test_paper_doll_and_universal_hover_tooltips(tmp_path: Path) -> None:
+    from poe2_mcp.pob_codec import encode_pob_code
+
+    sample_xml = """<PathOfBuilding2>
+      <Tree><Spec nodes="44683"><Sockets><Socket nodeId="25809" itemId="2"/></Sockets></Spec></Tree>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: UNIQUE
+Decree of Acuity
+Ancient Visor
+Armour: 647
+Evasion: 589
+Item Level: 81
+Quality: 20
+Rune: Greater Glacial Rune
+LevelReq: 65
+Implicits: 1
+{enchant}{rune}+18% to Cold Resistance
+You are Blind
+The Effect of Blind on you is reversed</Item>
+        <Item id="2">Rarity: RARE
+Sol Pause
+Emerald
+Item Level: 80
+Implicits: 0
+10% increased Impale Magnitude</Item>
+        <ItemSet id="1">
+          <Slot name="Helmet" itemId="1"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding2>"""
+    pob_code = encode_pob_code(sample_xml)
+    eq = web_guide._extract_pob_equipped_items(pob_code)
+    assert "Helmet" in eq["slots"]
+    assert eq["slots"]["Helmet"]["n"] == "Decree of Acuity"
+    assert eq["slots"]["Helmet"]["r"] == "unique"
+    assert eq["slots"]["Helmet"]["runes"] == ["Greater Glacial Rune"]
+    assert eq["slots"]["Helmet"]["rmods"] == ["+18% to Cold Resistance"]
+    assert len(eq["jewels"]) == 1
+    assert eq["jewels"][0]["b"] == "Emerald"
+
+    st = _sample_stats()
+    fa = feel_audit.audit_build_feel(st, stage_type="endgame", active_buttons=2)
+    spec = BuildGuideSpec(
+        slug="test-paperdoll-guide",
+        title="Test Paper-Doll Guide",
+        base_class="Shadow",
+        ascendancy="Infiltrator",
+        stages=[
+            ProgressionStageSpec(
+                stage_id="endgame",
+                label="Endgame",
+                level_range="Lv 85+",
+                stage_type="endgame",
+                pob_code=pob_code,
+                live_stats=st,
+                feel_audit=fa,
+                skills=[SkillGroupSpec(label="Main", gems=["Viper Strike", "Heavy Swing"], role="Main")],
+                gear_priorities=[
+                    GearSlotPriority(slot="Mainhand", target_base="Hexed Blade", priority_stats=["Phys DPS"]),
+                    GearSlotPriority(slot="Helmet", target_base="Ancient Visor", unique_option="Decree of Acuity", priority_stats=["Reversed Blind"]),
+                ],
+            )
+        ],
+    )
+    pub = web_guide.publish_guide(spec, client=None, guides_dir=tmp_path)
+    embed_text = Path(pub["embed_html_path"]).read_text(encoding="utf-8")
+    assert Path(pub["embed_html_path"]).stat().st_size < 512_000
+    assert 'id="poe2HoverTip"' in embed_text
+    assert "pd-shell" in embed_text
+    assert "Equipment Priority" in embed_text
+    assert "buildItemTipHtml" in embed_text
+    assert "buildGemTipHtml" in embed_text
+    assert '"decree of acuity"' in embed_text.lower()
+    assert '"hexed blade"' in embed_text.lower()
+    assert "vh" not in embed_text.split("<script>")[0]
