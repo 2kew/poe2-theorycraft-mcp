@@ -764,11 +764,11 @@ _EXTRA_CSS = """
 .tree-step-lbl { font-size: 12px; font-weight: 600; color: var(--primary-bright, #f2cf7e); min-width: 175px; }
 .tree-canvas-wrap {
   position: relative;
-  border: 1.5px solid rgba(212, 168, 79, 0.42);
+  border: 1.5px solid rgba(212, 168, 79, 0.45);
   border-radius: 8px;
   overflow: hidden;
-  background: radial-gradient(circle at 50% 48%, #131826 0%, #07090f 75%, #040509 100%);
-  box-shadow: inset 0 0 60px rgba(0, 0, 0, 0.78);
+  background: radial-gradient(circle at 50% 48%, #152232 0%, #0d1622 55%, #070c14 100%);
+  box-shadow: inset 0 0 70px rgba(0, 0, 0, 0.72);
 }
 .tree-canvas-wrap.is-fullscreen {
   position: fixed;
@@ -782,7 +782,10 @@ _EXTRA_CSS = """
   flex: 1 1 auto;
   height: 100%;
 }
-.tree-canvas { width: 100%; height: 540px; display: block; cursor: grab; touch-action: none; }
+.tree-canvas { width: 100%; height: 580px; display: block; cursor: grab; touch-action: none; }
+.tree-btn-ws1.active { border-color: #ef4444 !important; color: #fca5a5 !important; background: rgba(239, 68, 68, 0.16) !important; }
+.tree-btn-ws2.active { border-color: #22c55e !important; color: #86efac !important; background: rgba(34, 197, 94, 0.16) !important; }
+.tree-ws-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
 .tree-canvas.dragging { cursor: grabbing; }
 .tree-canvas.clickable { cursor: pointer; }
 .tree-hud {
@@ -1495,23 +1498,25 @@ __EXTRA_CSS__
   let expandedSteps = {};    // stepId -> bool
   let expandAllSteps = false;
 
-  // Interactive Passive Tree state (with PoE2 sprite sheets + click-to-allocate planner)
-  let treeViewMode = "main"; // "main" | "asc:<Name>"
-  let treeStep = null;       // null = full stage order length
+  // Interactive Unified PoE2 In-Game Passive Tree state
+  let activeAscOverride = null; // null = stage's ascendancy
+  let allocMode = 0;            // 0 = Main, 1 = Weapon Set I (red), 2 = Weapon Set II (green)
+  let treeStep = null;          // null = full stage order length
   let treeSearch = "";
   let selectedNodeId = null;
   let hoveredNodeId = null;
   let hoverPathIds = [];
   let treeFullscreen = false;
-  let customTrees = {};      // key -> { activeSet: Set, attrMap: {} }
-  let cam = { x: 0, y: 0, zoom: 0.24 };
+  let customTrees = {};         // stageIdx -> { mainSet: Set, ascSet: Set, ws1Set: Set, ws2Set: Set, attrMap: {} }
+  let cam = { x: 0, y: 0, zoom: 0.18 };
   let nodeMap = new Map();
-  let adjMap = new Map();
+  let mainAdj = new Map();
+  let ascAdj = new Map();
   let screenNodes = [];
 
-  // Load real PoE2 sprite sheets (frame.webp, skills.webp, class medallion)
+  // Load real PoE2 sprite sheets (frame.webp, skills.webp, class medallion, group-background.webp)
   const ASSETS = DATA.treeAssets || {};
-  const SPR = { frame: null, skills: null, classBg: null };
+  const SPR = { frame: null, skills: null, classBg: null, groupBg: null };
   function loadSprite(url, key, fallbackUrl) {
     if (!url && !fallbackUrl) return;
     const img = new Image();
@@ -1527,6 +1532,7 @@ __EXTRA_CSS__
   loadSprite(ASSETS.frameDataUri || ASSETS.frameUrl, "frame", ASSETS.frameUrl);
   loadSprite(ASSETS.skillsDataUri || ASSETS.skillsUrl, "skills", ASSETS.skillsUrl);
   loadSprite(ASSETS.classBgDataUri || ASSETS.classBgUrl, "classBg", ASSETS.classBgUrl);
+  loadSprite(ASSETS.groupBgDataUri || ASSETS.groupBgUrl, "groupBg", ASSETS.groupBgUrl);
 
   const tabsEl = document.getElementById("stageTabs");
   const secEl = document.getElementById("sectionPills");
@@ -1640,10 +1646,7 @@ __EXTRA_CSS__
         treeStep = null;
         selectedNodeId = null;
         selectedGemKey = null;
-        const ts = TREE.stages[activeIdx];
-        if (treeViewMode.startsWith("asc:") && ts && ts.ascName && !TREE.ascendancies[treeViewMode.slice(4)]) {
-          treeViewMode = "main";
-        }
+        activeAscOverride = null;
         renderTabs();
         renderSectionPills();
         renderStage(true);
@@ -1676,16 +1679,20 @@ __EXTRA_CSS__
     });
   }
 
+  function getDisplayedAscName() {
+    const ts = (TREE.stages && TREE.stages[activeIdx]) || {};
+    if (activeAscOverride && TREE.ascendancies && TREE.ascendancies[activeAscOverride]) return activeAscOverride;
+    if (ts.ascName && TREE.ascendancies && TREE.ascendancies[ts.ascName]) return ts.ascName;
+    const keys = Object.keys(TREE.ascendancies || {});
+    return keys.length ? keys[0] : "";
+  }
+
   function buildActiveGraph() {
     nodeMap = new Map();
-    adjMap = new Map();
-    let src = TREE.main || { nodes: [], edges: [] };
-    if (treeViewMode.startsWith("asc:")) {
-      const aname = treeViewMode.slice(4);
-      src = (TREE.ascendancies && TREE.ascendancies[aname]) || { nodes: [], edges: [] };
-    }
+    mainAdj = new Map();
+    ascAdj = new Map();
     const iconTable = TREE.spriteIcons || [];
-    const nodes = (src.nodes || []).map(arr => {
+    const parseNode = (arr, isAsc, ascName) => {
       const icIdx = (arr.length > 6 && typeof arr[6] === "number") ? arr[6] : -1;
       const extra = (arr.length > 7 && arr[7] && typeof arr[7] === "object") ? arr[7] : null;
       const obj = {
@@ -1698,57 +1705,94 @@ __EXTRA_CSS__
         icRect: (icIdx >= 0 && icIdx < iconTable.length) ? iconTable[icIdx] : null,
         anoint: extra && extra.anoint ? extra.anoint : null,
         req: extra && extra.req ? extra.req : null,
+        isAsc: !!isAsc,
+        ascName: ascName || "",
       };
       nodeMap.set(obj.id, obj);
-      adjMap.set(obj.id, []);
+      if (isAsc) ascAdj.set(obj.id, []);
+      else mainAdj.set(obj.id, []);
       return obj;
-    });
-    (src.edges || []).forEach(e => {
-      if (adjMap.has(e[0]) && adjMap.has(e[1])) {
-        adjMap.get(e[0]).push(e[1]);
-        adjMap.get(e[1]).push(e[0]);
+    };
+
+    const mainSrc = TREE.main || { nodes: [], edges: [] };
+    const mainNodes = (mainSrc.nodes || []).map(arr => parseNode(arr, false, ""));
+    const mainEdges = mainSrc.edges || [];
+    mainEdges.forEach(e => {
+      if (mainAdj.has(e[0]) && mainAdj.has(e[1])) {
+        mainAdj.get(e[0]).push(e[1]);
+        mainAdj.get(e[1]).push(e[0]);
       }
     });
-    return { nodes, edges: src.edges || [] };
+
+    const ascName = getDisplayedAscName();
+    const ascSrc = (ascName && TREE.ascendancies && TREE.ascendancies[ascName]) || { nodes: [], edges: [], startId: null, bgRect: null };
+    const ascNodes = (ascSrc.nodes || []).map(arr => parseNode(arr, true, ascName));
+    const ascEdges = ascSrc.edges || [];
+    ascEdges.forEach(e => {
+      if (ascAdj.has(e[0]) && ascAdj.has(e[1])) {
+        ascAdj.get(e[0]).push(e[1]);
+        ascAdj.get(e[1]).push(e[0]);
+      }
+    });
+
+    return {
+      nodes: mainNodes.concat(ascNodes),
+      mainNodes,
+      ascNodes,
+      mainEdges,
+      ascEdges,
+      ascName,
+      ascStartId: ascSrc.startId || null,
+      ascBgRect: ascSrc.bgRect || null,
+    };
   }
 
   function treeCustomKey() {
-    return activeIdx + ":" + treeViewMode;
+    return activeIdx + ":" + getDisplayedAscName();
   }
 
   function getActiveTreeState() {
     const ts = (TREE.stages && TREE.stages[activeIdx]) || {
-      allocated: [], order: [], newInStage: [], ascName: "", ascAllocated: [], ascOrder: [], attrMap: {}, notables: []
+      allocated: [], order: [], newInStage: [], ascName: "", ascAllocated: [], ascOrder: [], attrMap: {}, ws1: [], ws2: [], notables: []
     };
-    const isAsc = treeViewMode.startsWith("asc:");
-    const fullOrder = isAsc
-      ? (ts.ascName === treeViewMode.slice(4) ? (ts.ascOrder || []) : [])
-      : (ts.order || []);
-    const ascMeta = isAsc ? (TREE.ascendancies && TREE.ascendancies[treeViewMode.slice(4)]) : null;
-    const freeStartId = isAsc ? (ascMeta ? ascMeta.startId : null) : TREE.classStartId;
+    const ascName = getDisplayedAscName();
+    const ascMeta = (ascName && TREE.ascendancies && TREE.ascendancies[ascName]) || null;
+    const ascStartId = ascMeta ? ascMeta.startId : null;
+    const freeStartId = TREE.classStartId;
+
+    const fullOrder = ts.order || [];
     const hasStart = (freeStartId != null) && (fullOrder.includes(freeStartId) || nodeMap.has(freeStartId));
-    const paidOrder = (freeStartId != null)
-      ? fullOrder.filter(id => id !== freeStartId)
-      : fullOrder.slice();
+    const paidOrder = (freeStartId != null) ? fullOrder.filter(id => id !== freeStartId) : fullOrder.slice();
     const maxStep = paidOrder.length;
     const curStep = (treeStep === null || treeStep > maxStep) ? maxStep : Math.max(0, treeStep);
-    const guideActiveIds = (hasStart && freeStartId != null ? [freeStartId] : []).concat(paidOrder.slice(0, curStep));
-    const guideSet = new Set(guideActiveIds);
+    const guideMainIds = (hasStart && freeStartId != null ? [freeStartId] : []).concat(paidOrder.slice(0, curStep));
+    const guideMainSet = new Set(guideMainIds);
+
+    const ascMatches = !!(ascName && ts.ascName === ascName);
+    const guideAscIds = ascMatches ? (ts.ascAllocated || []).slice() : [];
+    if (ascStartId != null && nodeMap.has(ascStartId) && !guideAscIds.includes(ascStartId)) guideAscIds.unshift(ascStartId);
+    const guideAscSet = new Set(guideAscIds);
 
     const cKey = treeCustomKey();
     const custom = customTrees[cKey];
     const isCustom = !!custom;
-    const activeSet = isCustom ? custom.activeSet : guideSet;
+    const mainSet = isCustom ? custom.mainSet : guideMainSet;
+    const ascSet = isCustom ? custom.ascSet : guideAscSet;
+    const ws1Set = isCustom ? custom.ws1Set : new Set((ts.ws1 || []).filter(id => guideMainSet.has(id)));
+    const ws2Set = isCustom ? custom.ws2Set : new Set((ts.ws2 || []).filter(id => guideMainSet.has(id)));
     const attrMap = isCustom ? custom.attrMap : (ts.attrMap || {});
-    const newSet = new Set(isAsc ? (ts.ascAllocated || []) : (ts.newInStage || []));
+    const activeSet = new Set([...mainSet, ...ascSet]);
+    const guideSet = new Set([...guideMainSet, ...guideAscSet]);
+    const newSet = new Set(ts.newInStage || []);
 
-    // Compute live allocated paid point count + attribute choice counts
-    let paidUsed = 0;
+    let mainBasePts = 0, ws1Pts = 0, ws2Pts = 0, ascPts = 0;
     let strAdd = 0, dexAdd = 0, intAdd = 0;
-    activeSet.forEach(nid => {
+    mainSet.forEach(nid => {
       const nd = nodeMap.get(nid);
       if (!nd || nd.kind === 5 || nd.kind === 6) return;
-      paidUsed++;
+      if (ws1Set.has(nid)) ws1Pts++;
+      else if (ws2Set.has(nid)) ws2Pts++;
+      else mainBasePts++;
       if (nd.kind === 1) {
         const ac = attrMap[String(nid)];
         if (ac === "S") strAdd += 5;
@@ -1756,22 +1800,35 @@ __EXTRA_CSS__
         else if (ac === "I") intAdd += 5;
       }
     });
+    ascSet.forEach(nid => {
+      const nd = nodeMap.get(nid);
+      if (!nd || nd.kind === 5 || nd.kind === 6) return;
+      ascPts++;
+    });
 
     return {
       ts,
-      isAsc,
+      ascName,
+      ascStartId,
+      freeStartId,
       isCustom,
       order: fullOrder,
       paidOrder,
-      freeStartId,
-      hasStart,
       maxStep,
       curStep,
       guideSet,
+      mainSet,
+      ascSet,
+      ws1Set,
+      ws2Set,
       activeSet,
       newSet,
       attrMap,
-      paidUsed,
+      mainBasePts,
+      ws1Pts,
+      ws2Pts,
+      paidUsed: mainBasePts + Math.max(ws1Pts, ws2Pts),
+      ascPts,
       attrTotals: { S: strAdd, D: dexAdd, I: intAdd },
     };
   }
@@ -1781,17 +1838,39 @@ __EXTRA_CSS__
     if (!customTrees[cKey]) {
       const st = getActiveTreeState();
       customTrees[cKey] = {
-        activeSet: new Set(st.activeSet),
+        mainSet: new Set(st.mainSet),
+        ascSet: new Set(st.ascSet),
+        ws1Set: new Set(st.ws1Set),
+        ws2Set: new Set(st.ws2Set),
         attrMap: Object.assign({}, st.attrMap),
       };
     }
     return customTrees[cKey];
   }
 
-  function findShortestTreePath(targetId, activeSet, freeStartId) {
-    if (activeSet.has(targetId) || !nodeMap.has(targetId)) return [];
-    const seeds = activeSet.size ? Array.from(activeSet) : (freeStartId != null && nodeMap.has(freeStartId) ? [freeStartId] : []);
+  function isNodeLocked(n, activeSet) {
+    if (!n || !n.req || !n.req.length) return false;
+    return n.req.some(r => !activeSet.has(Number(r.id)));
+  }
+
+  function findShortestTreePath(targetId, state) {
+    const tn = nodeMap.get(targetId);
+    if (!tn || state.activeSet.has(targetId)) return [];
+    if (isNodeLocked(tn, state.activeSet)) return [];
+    const isAsc = tn.isAsc;
+    const adj = isAsc ? ascAdj : mainAdj;
+    const curSet = isAsc ? state.ascSet : state.mainSet;
+    const rootId = isAsc ? state.ascStartId : state.freeStartId;
+
+    // For Weapon Set 1/2 allocation, don't path through the opposing weapon set's nodes
+    const blockedSet = (!isAsc && allocMode === 1) ? state.ws2Set : ((!isAsc && allocMode === 2) ? state.ws1Set : null);
+    const seeds = [];
+    curSet.forEach(id => {
+      if (!blockedSet || !blockedSet.has(id)) seeds.push(id);
+    });
+    if (!seeds.length && rootId != null && nodeMap.has(rootId)) seeds.push(rootId);
     if (!seeds.length) return [];
+
     const visited = new Set(seeds);
     const parent = new Map();
     const q = seeds.slice();
@@ -1799,12 +1878,14 @@ __EXTRA_CSS__
     while (qi < q.length) {
       const u = q[qi++];
       if (u === targetId) break;
-      const nbs = adjMap.get(u) || [];
+      const nbs = adj.get(u) || [];
       for (let i = 0; i < nbs.length; i++) {
         const v = nbs[i];
         if (visited.has(v)) continue;
+        if (blockedSet && blockedSet.has(v)) continue;
         const vn = nodeMap.get(v);
-        if (vn && vn.kind === 5 && v !== targetId) continue;
+        if (vn && (vn.kind === 5 || vn.kind === 6) && v !== targetId) continue;
+        if (vn && isNodeLocked(vn, state.activeSet)) continue;
         visited.add(v);
         parent.set(v, u);
         if (v === targetId) { qi = q.length; break; }
@@ -1814,7 +1895,7 @@ __EXTRA_CSS__
     if (!parent.has(targetId)) return [];
     const path = [];
     let cur = targetId;
-    while (cur !== undefined && !activeSet.has(cur)) {
+    while (cur !== undefined && !curSet.has(cur)) {
       path.push(cur);
       cur = parent.get(cur);
     }
@@ -1822,21 +1903,25 @@ __EXTRA_CSS__
     return path;
   }
 
-  function canRefundNode(nid, activeSet, freeStartId) {
-    if (!activeSet.has(nid)) return false;
+  function canRefundNode(nid, state) {
     const nd = nodeMap.get(nid);
-    if (!nd || nd.kind === 5 || nd.kind === 6 || nid === freeStartId) return false;
-    if (activeSet.size <= 1) return true;
-    const remaining = new Set(activeSet);
+    if (!nd || nd.kind === 5 || nd.kind === 6) return false;
+    const isAsc = nd.isAsc;
+    const curSet = isAsc ? state.ascSet : state.mainSet;
+    const adj = isAsc ? ascAdj : mainAdj;
+    const rootId = isAsc ? state.ascStartId : state.freeStartId;
+    if (!curSet.has(nid) || nid === rootId) return false;
+    if (curSet.size <= 1) return true;
+    const remaining = new Set(curSet);
     remaining.delete(nid);
-    const root = (freeStartId != null && remaining.has(freeStartId)) ? freeStartId : remaining.values().next().value;
+    const root = (rootId != null && remaining.has(rootId)) ? rootId : remaining.values().next().value;
     if (root == null) return true;
     const seen = new Set([root]);
     const q = [root];
     let qi = 0;
     while (qi < q.length) {
       const u = q[qi++];
-      const nbs = adjMap.get(u) || [];
+      const nbs = adj.get(u) || [];
       for (let i = 0; i < nbs.length; i++) {
         const v = nbs[i];
         if (remaining.has(v) && !seen.has(v)) {
@@ -1853,52 +1938,62 @@ __EXTRA_CSS__
     const resetBtn = document.getElementById("btnTreeResetCustom");
     if (!hud) return;
     const st = getActiveTreeState();
-    const modeTag = st.isCustom
-      ? '<span class="tree-hud-pill" style="border-color:var(--accent);color:#8ad8fa;"><strong>Interactive Planner</strong> (Edited)</span>'
-      : '<span class="tree-hud-pill"><strong>Guide Route</strong> &bull; Click any node to customize</span>';
-    const ptsTag = '<span class="tree-hud-pill">Points: <strong>' + st.paidUsed + '</strong></span>';
-    const attrTag = (!st.isAsc && (st.attrTotals.S || st.attrTotals.D || st.attrTotals.I))
-      ? '<span class="tree-hud-pill">Choices: <span style="color:#f87171">+' + st.attrTotals.S + ' Str</span> / <span style="color:#4ade80">+' + st.attrTotals.D + ' Dex</span> / <span style="color:#56c2f0">+' + st.attrTotals.I + ' Int</span></span>'
+    const modeLabel = allocMode === 1
+      ? '<span class="tree-hud-pill" style="border-color:#ef4444;color:#fca5a5;"><strong>Allocating: Weapon Set I</strong></span>'
+      : (allocMode === 2
+        ? '<span class="tree-hud-pill" style="border-color:#22c55e;color:#86efac;"><strong>Allocating: Weapon Set II</strong></span>'
+        : (st.isCustom ? '<span class="tree-hud-pill" style="border-color:var(--accent);color:#8ad8fa;"><strong>Interactive Planner</strong></span>' : ''));
+    const ptsTag = '<span class="tree-hud-pill">Passives: <strong>' + st.paidUsed + '</strong>' +
+      (st.ascName ? ' &bull; ' + esc(st.ascName) + ': <strong>' + st.ascPts + '/8</strong>' : '') + '</span>';
+    const wsTag = (st.ws1Pts || st.ws2Pts)
+      ? '<span class="tree-hud-pill"><span style="color:#f87171">Set I: ' + st.ws1Pts + '</span> / <span style="color:#4ade80">Set II: ' + st.ws2Pts + '</span></span>'
       : '';
-    hud.innerHTML = modeTag + ptsTag + attrTag;
+    const attrTag = (st.attrTotals.S || st.attrTotals.D || st.attrTotals.I)
+      ? '<span class="tree-hud-pill"><span style="color:#f87171">+' + st.attrTotals.S + ' Str</span> / <span style="color:#4ade80">+' + st.attrTotals.D + ' Dex</span> / <span style="color:#56c2f0">+' + st.attrTotals.I + ' Int</span></span>'
+      : '';
+    hud.innerHTML = modeLabel + ptsTag + wsTag + attrTag;
     if (resetBtn) resetBtn.style.display = st.isCustom ? "inline-block" : "none";
+  }
+
+  function focusAscendancyCamera() {
+    const canvas = document.getElementById("treeCanvas");
+    if (!canvas) return;
+    const W = canvas.clientWidth || 760;
+    const H = canvas.clientHeight || 580;
+    cam.x = 0;
+    cam.y = 0;
+    cam.zoom = clamp(Math.min(W, H) / 3450, 0.12, 0.36);
   }
 
   function fitTreeCamera() {
     const canvas = document.getElementById("treeCanvas");
     if (!canvas) return;
-    const W = canvas.clientWidth || 680;
-    const H = canvas.clientHeight || 430;
+    const W = canvas.clientWidth || 760;
+    const H = canvas.clientHeight || 580;
     const graph = buildActiveGraph();
     const state = getActiveTreeState();
-    let focusNodes = [];
-    if (state.isAsc) {
-      focusNodes = graph.nodes;
-    } else {
-      const ids = state.order.length ? state.order : (TREE.classStartId ? [TREE.classStartId] : []);
-      focusNodes = ids.map(id => nodeMap.get(id)).filter(Boolean);
-      if (!focusNodes.length) focusNodes = graph.nodes;
-    }
+    const ids = Array.from(state.activeSet);
+    let focusNodes = ids.map(id => nodeMap.get(id)).filter(Boolean);
+    if (!focusNodes.length) focusNodes = graph.nodes;
     if (!focusNodes.length) return;
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let minX = -1550, maxX = 1550, minY = -1550, maxY = 1550;
     focusNodes.forEach(n => {
       if (n.x < minX) minX = n.x;
       if (n.x > maxX) maxX = n.x;
       if (n.y < minY) minY = n.y;
       if (n.y > maxY) maxY = n.y;
     });
-    const pad = state.isAsc ? 260 : (focusNodes.length <= 25 ? 480 : 380);
-    const spanX = Math.max(600, (maxX - minX) + pad * 2);
-    const spanY = Math.max(480, (maxY - minY) + pad * 2);
+    const pad = focusNodes.length <= 35 ? 650 : 480;
+    const spanX = Math.max(2600, (maxX - minX) + pad * 2);
+    const spanY = Math.max(2200, (maxY - minY) + pad * 2);
     cam.x = (minX + maxX) / 2;
     cam.y = (minY + maxY) / 2;
-    cam.zoom = clamp(Math.min(W / spanX, H / spanY), 0.06, 0.52);
+    cam.zoom = clamp(Math.min(W / spanX, H / spanY), 0.055, 0.32);
   }
 
   function drawNodeShape(ctx, n, sx, sy, r, fill, stroke, lineW) {
     ctx.beginPath();
     if (n.kind === 3 || n.kind === 4) {
-      // Keystone / Jewel diamond
       const d = r * (n.kind === 3 ? 1.28 : 1.08);
       ctx.moveTo(sx, sy - d);
       ctx.lineTo(sx + d, sy);
@@ -1922,24 +2017,24 @@ __EXTRA_CSS__
     if (n.kind === 1 && attrCode) {
       const fullAttr = attrCode === "D" ? "Dexterity" : (attrCode === "I" ? "Intelligence" : "Strength");
       title = "Attribute -> " + fullAttr;
-      stats = ["+5 to " + fullAttr + " (PoB2 AttributeOverride)"];
+      stats = ["+5 to " + fullAttr];
     }
     return { title, stats };
   }
 
-  function getNodeKindLabel(n, isAsc) {
+  function getNodeKindLabel(n) {
     if (n.kind === 5) return "Class Start";
-    if (n.kind === 6) return "Ascendancy Start";
+    if (n.kind === 6) return (n.ascName || "Ascendancy") + " Origin";
     if (n.kind === 3) return "Keystone";
     if (n.kind === 4) return "Jewel Socket";
-    if (n.kind === 2) return isAsc ? "Ascendancy Notable" : "Notable";
+    if (n.kind === 2) return n.isAsc ? (n.ascName + " Notable") : "Notable";
     if (n.kind === 1) return "Attribute";
-    return isAsc ? "Ascendancy Minor" : "Passive";
+    return n.isAsc ? (n.ascName + " Minor") : "Passive";
   }
 
-  function getFrameKey(n, isAsc, isAct, isPreview) {
+  function getFrameKey(n, isAct, isPreview) {
     const suffix = isAct ? "Allocated" : (isPreview ? "CanAllocate" : "Unallocated");
-    if (isAsc) {
+    if (n.isAsc) {
       if (n.kind === 2 || n.kind === 3) return "AscendancyFrameNotable" + suffix;
       return "AscendancyFrameNormal" + suffix;
     }
@@ -1950,39 +2045,50 @@ __EXTRA_CSS__
   }
 
   function formatPoE2TooltipHtml(n, state, pathPreview) {
+    const locked = isNodeLocked(n, state.activeSet);
     const { title, stats } = getNodeTextDetails(n, state.attrMap);
-    const kindLbl = getNodeKindLabel(n, state.isAsc);
+    const kindLbl = getNodeKindLabel(n);
     const isAct = state.activeSet.has(n.id);
-    const statHtml = stats.length
-      ? stats.map(s => '<div class="tt-stat">' + esc(s) + '</div>').join("")
-      : '<div style="color:var(--muted-foreground);">Travel passive</div>';
-    const anointHtml = (n.anoint && n.anoint.length)
-      ? '<div class="tt-anoint"><strong>Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" &bull; ") + '</div>'
+    const wsTag = state.ws1Set.has(n.id)
+      ? '<div style="margin-bottom:4px;font-size:10.5px;font-weight:700;color:#fca5a5;">&#9679; Weapon Set I Passive</div>'
+      : (state.ws2Set.has(n.id)
+        ? '<div style="margin-bottom:4px;font-size:10.5px;font-weight:700;color:#86efac;">&#9679; Weapon Set II Passive</div>'
+        : '');
+    const statHtml = locked
+      ? '<div style="color:#9ca3af;">Unallocated — requires prerequisite unlock</div>'
+      : (stats.length
+        ? stats.map(s => '<div class="tt-stat">' + esc(s) + '</div>').join("")
+        : '<div style="color:var(--muted-foreground);">Travel passive</div>');
+    const anointHtml = (!locked && n.anoint && n.anoint.length)
+      ? '<div class="tt-anoint"><strong>1.0 Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" &bull; ") + '</div>'
       : '';
     const reqHtml = (n.req && n.req.length)
-      ? '<div class="tt-req"><strong>Requires Unlock:</strong> ' + n.req.map(r => esc(r.name || r.id)).join(", ") + '</div>'
+      ? '<div class="tt-req"><strong>Requires:</strong> ' + n.req.map(r => esc(r.name || r.id)).join(", ") + '</div>'
       : '';
     let hint = "";
     if (n.kind === 5 || n.kind === 6) {
       hint = "Starting origin";
+    } else if (locked) {
+      hint = "Allocate prerequisite node first";
     } else if (isAct) {
-      if (n.kind === 1) hint = "Click to cycle Str / Dex / Int &bull; Right-click to refund";
-      else if (canRefundNode(n.id, state.activeSet, state.freeStartId)) hint = "Click or Right-click to refund (-1 pt)";
+      if (n.kind === 1) hint = "Left-click to cycle Str / Dex / Int &bull; Right-click to refund";
+      else if (canRefundNode(n.id, state)) hint = "Left-click or Right-click to refund (-1 pt)";
       else hint = "Allocated (refund outer nodes first)";
     } else if (pathPreview && pathPreview.length) {
-      hint = "Click to allocate (+" + pathPreview.length + (pathPreview.length === 1 ? " pt)" : " pts)");
+      const mTxt = (!n.isAsc && allocMode === 1) ? " in Weapon Set I" : ((!n.isAsc && allocMode === 2) ? " in Weapon Set II" : "");
+      hint = "Click to allocate" + mTxt + " (+" + pathPreview.length + (pathPreview.length === 1 ? " pt)" : " pts)");
     } else {
       hint = "Click to inspect";
     }
-    return '<div class="tt-head"><span>' + esc(title) + '</span><span class="tt-kind">' + esc(kindLbl) + '</span></div>' +
-      '<div class="tt-body">' + statHtml + anointHtml + reqHtml + '<div class="tt-hint">' + hint + '</div></div>';
+    return '<div class="tt-head"><span>' + esc(locked ? "???" : title) + '</span><span class="tt-kind">' + esc(kindLbl) + '</span></div>' +
+      '<div class="tt-body">' + wsTag + statHtml + anointHtml + reqHtml + '<div class="tt-hint">' + hint + '</div></div>';
   }
 
   function drawTree() {
     const canvas = document.getElementById("treeCanvas");
     if (!canvas) return;
     const W = canvas.clientWidth || 760;
-    const H = canvas.clientHeight || 540;
+    const H = canvas.clientHeight || 580;
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
       canvas.width = Math.round(W * dpr);
@@ -1996,6 +2102,7 @@ __EXTRA_CSS__
     const state = getActiveTreeState();
     const radii = TREE.orbitRadii || [];
     const frames = TREE.spriteFrames || {};
+    const groupBgs = TREE.groupBgSprites || {};
     const hoverPathSet = new Set(hoverPathIds || []);
     const qLower = treeSearch.trim().toLowerCase();
     const matchSet = new Set();
@@ -2006,33 +2113,58 @@ __EXTRA_CSS__
       });
     }
 
-    // Step 1: World-space atmospheric class medallion + curved orbital connectors
+    // Step 1: World-space In-Game PoE2 Center Medallion (Ascendancy Portrait + BGTree Ring) & Connectors
     ctx.save();
     ctx.translate(W / 2, H / 2);
     ctx.scale(cam.zoom, cam.zoom);
     ctx.translate(-cam.x, -cam.y);
 
-    // Subtle PoE2 class medallion background anchored to start node
-    if (SPR.classBg && state.freeStartId != null && nodeMap.has(state.freeStartId)) {
-      const sn = nodeMap.get(state.freeStartId);
-      const medR = state.isAsc ? 880 : 1250;
+    // 1A. Ascendancy / Class Portrait centered at (0, 0) matching PoE2's exact 1500-radius medallion
+    const medR = 1480;
+    if (SPR.classBg) {
+      const pRect = graph.ascBgRect || TREE.classBgRect || [0, 0, 1500, 1500];
       ctx.save();
-      ctx.globalAlpha = state.isAsc ? 0.34 : 0.16;
       ctx.beginPath();
-      ctx.arc(sn.x, sn.y, medR, 0, Math.PI * 2);
+      ctx.arc(0, 0, medR, 0, Math.PI * 2);
       ctx.clip();
-      const sw = Math.min(SPR.classBg.naturalWidth || 1500, 1500);
-      const sh = Math.min(SPR.classBg.naturalHeight || 1500, 1500);
-      ctx.drawImage(SPR.classBg, 0, 0, sw, sh, sn.x - medR, sn.y - medR, medR * 2, medR * 2);
+      ctx.globalAlpha = 0.90;
+      ctx.drawImage(SPR.classBg, pRect[0], pRect[1], pRect[2], pRect[3], -1500, -1500, 3000, 3000);
+      // Subtle radial vignette so gold Ascendancy lines pop cleanly over the portrait
+      const vig = ctx.createRadialGradient(0, 0, medR * 0.45, 0, 0, medR);
+      vig.addColorStop(0, "rgba(6, 10, 16, 0.06)");
+      vig.addColorStop(1, "rgba(6, 10, 16, 0.42)");
+      ctx.fillStyle = vig;
+      ctx.fillRect(-1500, -1500, 3000, 3000);
       ctx.restore();
+    } else {
       ctx.beginPath();
-      ctx.arc(sn.x, sn.y, medR, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(212, 168, 79, 0.20)";
-      ctx.lineWidth = 2 / cam.zoom;
+      ctx.arc(0, 0, medR, 0, Math.PI * 2);
+      ctx.fillStyle = "#101925";
+      ctx.fill();
+    }
+
+    // 1B. PoE2 BGTreeActive (rotated to class start sector) + ornate BGTree iron-gold outer medallion ring
+    if (SPR.groupBg) {
+      const actR = groupBgs.BGTreeActive || [0, 0, 2000, 2000];
+      const bgR = groupBgs.BGTree || [2000, 0, 2000, 2000];
+      const csNode = (TREE.classStartId != null) ? nodeMap.get(TREE.classStartId) : null;
+      if (csNode) {
+        const angleRad = (Math.PI / 2) + Math.atan2(csNode.y, csNode.x);
+        ctx.save();
+        ctx.rotate(angleRad);
+        ctx.drawImage(SPR.groupBg, actR[0], actR[1], actR[2], actR[3], -2000, -2000, 4000, 4000);
+        ctx.restore();
+      }
+      ctx.drawImage(SPR.groupBg, bgR[0], bgR[1], bgR[2], bgR[3], -2000, -2000, 4000, 4000);
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, 0, 1480, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(212, 168, 79, 0.55)";
+      ctx.lineWidth = 28;
       ctx.stroke();
     }
 
-    const strokeEdge = (uId, vId, orb, color, pxWidth) => {
+    const strokeEdge = (uId, vId, orb, color, worldWidth) => {
       const n1 = nodeMap.get(uId);
       const n2 = nodeMap.get(vId);
       if (!n1 || !n2) return;
@@ -2061,201 +2193,209 @@ __EXTRA_CSS__
         ctx.lineTo(n2.x, n2.y);
       }
       ctx.strokeStyle = color;
-      ctx.lineWidth = pxWidth / cam.zoom;
+      ctx.lineWidth = Math.max(worldWidth, 1.35 / cam.zoom);
       ctx.lineCap = "round";
       ctx.stroke();
     };
 
-    const activeEdges = [];
-    const previewEdges = [];
-    graph.edges.forEach(e => {
-      const a1 = state.activeSet.has(e[0]);
-      const a2 = state.activeSet.has(e[1]);
-      const p1 = hoverPathSet.has(e[0]);
-      const p2 = hoverPathSet.has(e[1]);
-      if (a1 && a2) {
-        activeEdges.push(e);
-      } else if ((p1 && p2) || (p1 && a2) || (p2 && a1)) {
-        previewEdges.push(e);
-      } else if (a1 || a2) {
-        strokeEdge(e[0], e[1], e[2], "rgba(212, 168, 79, 0.34)", 1.9);
-      } else {
-        strokeEdge(e[0], e[1], e[2], "rgba(138, 130, 114, 0.22)", 1.25);
-      }
-    });
-    previewEdges.forEach(e => {
-      strokeEdge(e[0], e[1], e[2], "rgba(86, 194, 240, 0.42)", 7.0);
-      strokeEdge(e[0], e[1], e[2], "#7dd3fc", 2.8);
-    });
-    activeEdges.forEach(e => {
-      const isCustomEdge = state.isCustom && (!state.guideSet.has(e[0]) || !state.guideSet.has(e[1]));
-      const hasNew = !state.isCustom && (state.newSet.has(e[0]) || state.newSet.has(e[1]));
-      const glow = isCustomEdge ? "rgba(86, 194, 240, 0.40)" : (hasNew ? "rgba(86, 194, 240, 0.34)" : "rgba(212, 168, 79, 0.36)");
-      const core = isCustomEdge ? "#56c2f0" : (hasNew ? "#7dd3fc" : "#e5b85c");
-      strokeEdge(e[0], e[1], e[2], glow, 7.2);
-      strokeEdge(e[0], e[1], e[2], core, 3.0);
-    });
+    // Bridge classStart -> ascStart right at the medallion rim
+    if (TREE.classStartId != null && graph.ascStartId != null && nodeMap.has(TREE.classStartId) && nodeMap.has(graph.ascStartId)) {
+      strokeEdge(TREE.classStartId, graph.ascStartId, 0, "rgba(242, 207, 126, 0.55)", 16);
+    }
+
+    const drawEdgeBatch = (edges, isAscBatch) => {
+      const activeMain = [], activeWs1 = [], activeWs2 = [], preview = [];
+      edges.forEach(e => {
+        const a1 = state.activeSet.has(e[0]);
+        const a2 = state.activeSet.has(e[1]);
+        const p1 = hoverPathSet.has(e[0]);
+        const p2 = hoverPathSet.has(e[1]);
+        if (a1 && a2) {
+          if (!isAscBatch && (state.ws1Set.has(e[0]) || state.ws1Set.has(e[1]))) activeWs1.push(e);
+          else if (!isAscBatch && (state.ws2Set.has(e[0]) || state.ws2Set.has(e[1]))) activeWs2.push(e);
+          else activeMain.push(e);
+        } else if ((p1 && p2) || (p1 && a2) || (p2 && a1)) {
+          preview.push(e);
+        } else {
+          strokeEdge(e[0], e[1], e[2], isAscBatch ? "rgba(18, 16, 14, 0.72)" : "rgba(150, 142, 122, 0.32)", isAscBatch ? 14 : 9);
+          if (isAscBatch) strokeEdge(e[0], e[1], e[2], "rgba(195, 175, 130, 0.35)", 5);
+        }
+      });
+
+      const dimWs1 = allocMode === 2;
+      const dimWs2 = allocMode === 1;
+
+      activeMain.forEach(e => {
+        strokeEdge(e[0], e[1], e[2], "rgba(235, 185, 85, 0.36)", isAscBatch ? 30 : 26);
+        strokeEdge(e[0], e[1], e[2], "#f2cf7e", isAscBatch ? 14 : 13);
+        strokeEdge(e[0], e[1], e[2], "#fff8df", isAscBatch ? 6 : 5);
+      });
+      activeWs1.forEach(e => {
+        strokeEdge(e[0], e[1], e[2], dimWs1 ? "rgba(239, 68, 68, 0.16)" : "rgba(239, 68, 68, 0.44)", 28);
+        strokeEdge(e[0], e[1], e[2], dimWs1 ? "rgba(248, 113, 113, 0.42)" : "#f87171", 13);
+        if (!dimWs1) strokeEdge(e[0], e[1], e[2], "#fee2e2", 5);
+      });
+      activeWs2.forEach(e => {
+        strokeEdge(e[0], e[1], e[2], dimWs2 ? "rgba(34, 197, 94, 0.16)" : "rgba(34, 197, 94, 0.44)", 28);
+        strokeEdge(e[0], e[1], e[2], dimWs2 ? "rgba(74, 222, 128, 0.42)" : "#4ade80", 13);
+        if (!dimWs2) strokeEdge(e[0], e[1], e[2], "#dcfce7", 5);
+      });
+      preview.forEach(e => {
+        const pGlow = allocMode === 1 ? "rgba(248, 113, 113, 0.48)" : (allocMode === 2 ? "rgba(74, 222, 128, 0.48)" : "rgba(125, 211, 252, 0.45)");
+        const pCore = allocMode === 1 ? "#fca5a5" : (allocMode === 2 ? "#86efac" : "#bae6fd");
+        strokeEdge(e[0], e[1], e[2], pGlow, 28);
+        strokeEdge(e[0], e[1], e[2], pCore, 12);
+      });
+    };
+
+    drawEdgeBatch(graph.mainEdges, false);
+    drawEdgeBatch(graph.ascEdges, true);
     ctx.restore();
 
-    // Step 2: Project nodes & render authentic PoE2 skills.webp + frame.webp sprites
+    // Step 2: Project & render authentic PoE2 node icons + ornate frames (NO noisy text boxes!)
     const drawList = graph.nodes.slice().sort((a, b) => {
       const prio = k => (k === 5 || k === 6 ? 4 : k === 3 ? 3 : k === 2 || k === 4 ? 2 : 1);
-      const pa = prio(a.kind) + (state.activeSet.has(a.id) ? 5 : (hoverPathSet.has(a.id) ? 3 : 0));
-      const pb = prio(b.kind) + (state.activeSet.has(b.id) ? 5 : (hoverPathSet.has(b.id) ? 3 : 0));
+      const pa = prio(a.kind) + (a.isAsc ? 1 : 0) + (state.activeSet.has(a.id) ? 5 : (hoverPathSet.has(a.id) ? 3 : 0));
+      const pb = prio(b.kind) + (b.isAsc ? 1 : 0) + (state.activeSet.has(b.id) ? 5 : (hoverPathSet.has(b.id) ? 3 : 0));
       return pa - pb;
     });
 
     screenNodes = [];
-    const scaleFactor = Math.pow(cam.zoom / 0.22, 0.62);
-    const placedLabels = [];
-    const labelCandidates = [];
-
     drawList.forEach(n => {
       const sx = (n.x - cam.x) * cam.zoom + W / 2;
       const sy = (n.y - cam.y) * cam.zoom + H / 2;
-      if (sx < -42 || sx > W + 42 || sy < -42 || sy > H + 42) return;
+      if (sx < -48 || sx > W + 48 || sy < -48 || sy > H + 48) return;
 
       const isAct = state.activeSet.has(n.id);
       const isPrev = !isAct && hoverPathSet.has(n.id);
-      const isNew = isAct && !state.isCustom && state.newSet.has(n.id);
+      const isWs1 = !n.isAsc && state.ws1Set.has(n.id);
+      const isWs2 = !n.isAsc && state.ws2Set.has(n.id);
       const isMatch = matchSet.has(n.id);
       const isSel = (n.id === selectedNodeId || n.id === hoveredNodeId);
+      const locked = isNodeLocked(n, state.activeSet);
       const attrCode = state.attrMap[String(n.id)];
 
-      let baseR = 6.2;
-      if (n.kind === 2 || n.kind === 4) baseR = 11.0;
-      else if (n.kind === 3) baseR = 14.2;
-      else if (n.kind === 5 || n.kind === 6) baseR = 15.0;
-      else if (n.kind === 1) baseR = 6.6;
-      const r = clamp(baseR * scaleFactor, n.kind >= 2 ? 8.0 : 4.6, 26.0);
-      screenNodes.push({ n, sx, sy, r: Math.max(r + 5, 11) });
+      // True PoE2 world-space node radii (scaled cleanly with zoom + readable floor)
+      let worldR = 37;
+      if (n.isAsc) worldR = (n.kind === 2 || n.kind === 3) ? 62 : (n.kind === 6 ? 44 : 46);
+      else if (n.kind === 3) worldR = 78;
+      else if (n.kind === 2 || n.kind === 4) worldR = 54;
+      else if (n.kind === 5) worldR = 54;
+      const r = clamp(worldR * cam.zoom, n.kind >= 2 ? 6.5 : 3.8, 34.0);
+      screenNodes.push({ n, sx, sy, r: Math.max(r + 4, 10) });
 
-      // Search & selection halos
+      // Search & hover/weapon-set rings
       if (isMatch) {
         ctx.beginPath();
-        ctx.arc(sx, sy, r + 6, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r + 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(250, 204, 21, 0.22)";
+        ctx.fill();
         ctx.strokeStyle = "#fde047";
         ctx.lineWidth = 2.4;
+        ctx.stroke();
+      }
+      if (isWs1 || isWs2) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r + 3.2, 0, Math.PI * 2);
+        ctx.strokeStyle = isWs1 ? "rgba(248, 113, 113, 0.85)" : "rgba(74, 222, 128, 0.85)";
+        ctx.lineWidth = 2.0;
         ctx.stroke();
       }
       if (isSel || isPrev) {
         ctx.beginPath();
         ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
-        ctx.strokeStyle = isSel ? "#fff6d6" : "#7dd3fc";
-        ctx.lineWidth = 2.0;
+        ctx.strokeStyle = isSel ? "#fff6d6" : (allocMode === 1 ? "#fca5a5" : (allocMode === 2 ? "#86efac" : "#7dd3fc"));
+        ctx.lineWidth = 2.1;
         ctx.stroke();
       }
 
-      const fKey = getFrameKey(n, state.isAsc, isAct, isPrev);
+      // Skip ugly placeholder circle on classStart (BGTree ring handles it cleanly)
+      if (n.kind === 5) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, r * 0.65, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(242, 207, 126, 0.85)";
+        ctx.fill();
+        ctx.strokeStyle = "#fff8df";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        return;
+      }
+
+      const fKey = getFrameKey(n, isAct, isPrev);
       const fRect = frames[fKey];
       const hasFrameSpr = !!(SPR.frame && fRect);
-      const hasIconSpr = !!(SPR.skills && n.icRect && n.kind !== 5 && n.kind !== 6);
+      const hasIconSpr = !!(SPR.skills && n.icRect && !locked && n.kind !== 6);
 
       // Dark backing disc
       ctx.beginPath();
-      ctx.arc(sx, sy, r * 0.92, 0, Math.PI * 2);
-      ctx.fillStyle = isAct ? "#17130a" : "#0b0d14";
+      ctx.arc(sx, sy, r * 0.94, 0, Math.PI * 2);
+      ctx.fillStyle = isAct ? "#1b160c" : "#0b0f17";
       ctx.fill();
 
-      // Draw real PoE2 passive skill art clipped inside circular medallion
+      // Draw real PoE2 skill art inside node medallion
       if (hasIconSpr) {
         ctx.save();
         ctx.beginPath();
-        ctx.arc(sx, sy, r * 0.86, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r * 0.88, 0, Math.PI * 2);
         ctx.clip();
-        ctx.globalAlpha = isAct ? 1.0 : (isPrev ? 0.92 : 0.46);
+        ctx.globalAlpha = isAct ? 1.0 : (isPrev ? 0.92 : 0.52);
         const ir = n.icRect;
         ctx.drawImage(SPR.skills, ir[0], ir[1], ir[2], ir[3], sx - r * 0.92, sy - r * 0.92, r * 1.84, r * 1.84);
         ctx.restore();
+      } else if (locked) {
+        ctx.fillStyle = "rgba(180, 175, 160, 0.72)";
+        ctx.font = "bold " + Math.round(clamp(r * 1.05, 8, 16)) + "px Georgia, serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("?", sx, sy + 0.5);
       }
 
-      // Draw real PoE2 gilded frame sprite around the icon (or crisp gilded fallback)
-      if (hasFrameSpr && n.kind !== 5 && n.kind !== 6) {
-        const frameScale = n.kind === 3 ? 2.55 : (n.kind === 2 || n.kind === 4 ? 2.45 : 2.32);
+      // Glowing emerald/cyan crystal inside allocated Jewel Sockets (like PoE2 in-game!)
+      if (n.kind === 4 && isAct) {
+        ctx.save();
+        const grd = ctx.createRadialGradient(sx, sy, 1, sx, sy, r * 0.9);
+        grd.addColorStop(0, "#e0f2fe");
+        grd.addColorStop(0.45, "#38bdf8");
+        grd.addColorStop(1, "rgba(14, 116, 144, 0.1)");
+        ctx.beginPath();
+        ctx.arc(sx, sy, r * 0.88, 0, Math.PI * 2);
+        ctx.fillStyle = grd;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Draw real PoE2 gilded ornate frame sprite
+      if (hasFrameSpr && n.kind !== 6) {
+        const frameScale = n.isAsc ? 2.68 : (n.kind === 3 ? 2.65 : (n.kind === 2 || n.kind === 4 ? 2.55 : 2.38));
         const fw = r * frameScale;
         const fh = fw * (fRect[3] / fRect[2]);
         ctx.save();
-        ctx.globalAlpha = isAct || isPrev ? 1.0 : 0.72;
+        ctx.globalAlpha = isAct || isPrev ? 1.0 : 0.78;
         ctx.drawImage(SPR.frame, fRect[0], fRect[1], fRect[2], fRect[3], sx - fw / 2, sy - fh / 2, fw, fh);
         ctx.restore();
       } else {
-        let fill = "#141824", stroke = "#5e5749", lw = 1.4;
-        if (isAct) {
-          if (n.kind === 5 || n.kind === 6) { fill = "#d4a84f"; stroke = "#fff2c2"; lw = 2.4; }
-          else if (n.kind === 1 && attrCode) {
-            fill = attrCode === "D" ? "#166534" : (attrCode === "I" ? "#075985" : "#7f1d1d");
-            stroke = attrCode === "D" ? "#4ade80" : (attrCode === "I" ? "#56c2f0" : "#f87171");
-            lw = 2.0;
-          } else {
-            fill = hasIconSpr ? "transparent" : (isNew ? "#0e7490" : "#8c611e");
-            stroke = isNew ? "#56c2f0" : "#f2cf7e";
-            lw = n.kind >= 2 ? 2.4 : 1.8;
-          }
-        } else if (isPrev) {
-          fill = hasIconSpr ? "transparent" : "#15324a";
-          stroke = "#7dd3fc";
-          lw = 2.0;
-        }
-        drawNodeShape(ctx, n, sx, sy, r, fill, stroke, lw);
+        const fill = n.kind === 6 ? "#d4a84f" : (isAct ? "#8c611e" : "#141824");
+        const stroke = n.kind === 6 ? "#fff6d6" : (isAct ? "#f2cf7e" : "#6c6454");
+        drawNodeShape(ctx, n, sx, sy, r, fill, stroke, isAct ? 2.0 : 1.3);
       }
 
       // Attribute Choice gemstone badge (Str / Dex / Int)
-      if (n.kind === 1 && isAct && attrCode && r >= 5.2) {
+      if (n.kind === 1 && isAct && attrCode && r >= 4.2) {
         const bCol = attrCode === "D" ? "#22c55e" : (attrCode === "I" ? "#38bdf8" : "#ef4444");
-        const br = clamp(r * 0.52, 4.5, 8.5);
+        const br = clamp(r * 0.62, 4.2, 9.0);
         ctx.beginPath();
         ctx.arc(sx, sy, br, 0, Math.PI * 2);
         ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
         ctx.fill();
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.6;
         ctx.strokeStyle = bCol;
         ctx.stroke();
         ctx.fillStyle = "#ffffff";
-        ctx.font = "bold " + Math.round(clamp(br * 1.45, 7, 11)) + "px sans-serif";
+        ctx.font = "bold " + Math.round(clamp(br * 1.4, 7, 11)) + "px sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(attrCode, sx, sy + 0.5);
-      } else if (n.kind === 5 || n.kind === 6) {
-        ctx.fillStyle = "#100e09";
-        ctx.font = "bold " + Math.round(clamp(r * 0.85, 9, 13)) + "px Georgia, serif";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(n.kind === 6 ? "A" : (TREE.baseClass ? TREE.baseClass[0] : "S"), sx, sy + 0.5);
       }
-
-      if ((isAct && (n.kind === 2 || n.kind === 3 || n.kind === 5 || n.kind === 6)) || isSel || isMatch) {
-        if (n.name) {
-          const pri = isSel ? 100 : (isNew ? 80 : (isAct ? 60 : 40));
-          labelCandidates.push({ n, sx, sy, r, isNew, isSel, pri });
-        }
-      }
-    });
-
-    // Step 3: Draw collision-avoided landmark nameplates
-    labelCandidates.sort((a, b) => b.pri - a.pri);
-    ctx.font = "600 11px Segoe UI, sans-serif";
-    ctx.textBaseline = "middle";
-    labelCandidates.forEach(c => {
-      const txt = c.n.name;
-      const tw = ctx.measureText(txt).width + 12;
-      const th = 18;
-      const lx = clamp(c.sx - tw / 2, 4, W - tw - 4);
-      const ly = clamp(c.sy - c.r - th - 5, 4, H - th - 4);
-      const collides = placedLabels.some(b =>
-        !(lx + tw + 2 < b.x || lx > b.x + b.w + 2 || ly + th + 2 < b.y || ly > b.y + b.h + 2)
-      );
-      if (collides && !c.isSel) return;
-      placedLabels.push({ x: lx, y: ly, w: tw, h: th });
-      ctx.fillStyle = "rgba(9, 11, 16, 0.92)";
-      ctx.strokeStyle = c.isSel ? "#fff6d6" : (c.isNew ? "#56c2f0" : "rgba(212, 168, 79, 0.85)");
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(lx, ly, tw, th, 4) : ctx.rect(lx, ly, tw, th);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = "#f4edd9";
-      ctx.textAlign = "left";
-      ctx.fillText(txt, lx + 6, ly + th / 2 + 0.5);
     });
 
     updateTreeHud();
@@ -2272,9 +2412,11 @@ __EXTRA_CSS__
     inspEl.style.display = "block";
     const state = getActiveTreeState();
     const { title, stats } = getNodeTextDetails(n, state.attrMap);
-    const badge = state.activeSet.has(n.id)
-      ? (state.newSet.has(n.id) && !state.isCustom ? '<span class="badge accent">New This Stage</span>' : '<span class="badge accent">Allocated</span>')
-      : '<span class="badge">Unallocated</span>';
+    const wsBadge = state.ws1Set.has(n.id)
+      ? '<span class="badge" style="border-color:#ef4444;color:#fca5a5;">Weapon Set I</span>'
+      : (state.ws2Set.has(n.id)
+        ? '<span class="badge" style="border-color:#22c55e;color:#86efac;">Weapon Set II</span>'
+        : (state.activeSet.has(n.id) ? '<span class="badge accent">Allocated</span>' : '<span class="badge">Unallocated</span>'));
     const anointSpan = (n.anoint && n.anoint.length)
       ? '<div style="margin-top:4px;font-size:11px;color:#e2c583;"><strong>1.0 Anoint:</strong> ' + n.anoint.map(o => esc(o)).join(" + ") + '</div>'
       : '';
@@ -2283,8 +2425,8 @@ __EXTRA_CSS__
       : '';
     inspEl.innerHTML =
       '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">' +
-        '<div><strong style="color:var(--primary-bright);">' + esc(title) + '</strong> <span style="font-size:11px;color:var(--muted-foreground);">(ID ' + n.id + ')</span></div>' +
-        badge +
+        '<div><strong style="color:var(--primary-bright);">' + esc(title) + '</strong> <span style="font-size:11px;color:var(--muted-foreground);">(' + esc(getNodeKindLabel(n)) + ')</span></div>' +
+        wsBadge +
       '</div>' +
       (stats.length ? '<div style="margin-top:4px;color:#b8d0fa;font-size:11.5px;">' + stats.map(s => esc(s)).join(" &bull; ") + '</div>' : '') +
       anointSpan + reqSpan;
@@ -2364,29 +2506,45 @@ __EXTRA_CSS__
     const toggleNodeAllocation = (node, forceRefund) => {
       if (!node || node.kind === 5 || node.kind === 6) return;
       const state = getActiveTreeState();
+      if (isNodeLocked(node, state.activeSet)) {
+        showToast("Requires prerequisite node first");
+        return;
+      }
       if (state.activeSet.has(node.id)) {
-        // Click on allocated +5 Attribute cycles S -> D -> I (unless right-click forceRefund)
         if (!forceRefund && node.kind === 1) {
           const ct = ensureCustomTree();
           const cur = ct.attrMap[String(node.id)] || "D";
           const next = cur === "S" ? "D" : (cur === "D" ? "I" : "S");
           ct.attrMap[String(node.id)] = next;
-          showToast("Attribute node -> " + (next === "D" ? "Dexterity" : (next === "I" ? "Intelligence" : "Strength")));
-        } else if (canRefundNode(node.id, state.activeSet, state.freeStartId)) {
+          showToast("Attribute -> " + (next === "D" ? "Dexterity" : (next === "I" ? "Intelligence" : "Strength")));
+        } else if (canRefundNode(node.id, state)) {
           const ct = ensureCustomTree();
-          ct.activeSet.delete(node.id);
-          delete ct.attrMap[String(node.id)];
+          if (node.isAsc) {
+            ct.ascSet.delete(node.id);
+          } else {
+            ct.mainSet.delete(node.id);
+            ct.ws1Set.delete(node.id);
+            ct.ws2Set.delete(node.id);
+            delete ct.attrMap[String(node.id)];
+          }
         } else {
           showToast("Refund outer connected nodes first");
         }
       } else if (!forceRefund) {
-        const path = findShortestTreePath(node.id, state.activeSet, state.freeStartId);
+        const path = findShortestTreePath(node.id, state);
         if (path.length) {
           const ct = ensureCustomTree();
           path.forEach(pid => {
-            ct.activeSet.add(pid);
             const pn = nodeMap.get(pid);
-            if (pn && pn.kind === 1 && !ct.attrMap[String(pid)]) ct.attrMap[String(pid)] = "D";
+            if (!pn) return;
+            if (pn.isAsc) {
+              ct.ascSet.add(pid);
+            } else {
+              ct.mainSet.add(pid);
+              if (allocMode === 1) { ct.ws1Set.add(pid); ct.ws2Set.delete(pid); }
+              else if (allocMode === 2) { ct.ws2Set.add(pid); ct.ws1Set.delete(pid); }
+              if (pn.kind === 1 && !ct.attrMap[String(pid)]) ct.attrMap[String(pid)] = "D";
+            }
           });
         }
       }
@@ -2426,7 +2584,7 @@ __EXTRA_CSS__
         hoveredNodeId = nextHover;
         const st = getActiveTreeState();
         hoverPathIds = (node && !st.activeSet.has(node.id))
-          ? findShortestTreePath(node.id, st.activeSet, st.freeStartId)
+          ? findShortestTreePath(node.id, st)
           : [];
         drawTree();
       }
@@ -2526,13 +2684,21 @@ __EXTRA_CSS__
       });
     }
 
-    document.querySelectorAll("[data-tree-mode]").forEach(btn => {
+    document.querySelectorAll("[data-alloc-mode]").forEach(btn => {
       btn.addEventListener("click", () => {
-        treeViewMode = btn.getAttribute("data-tree-mode");
-        treeStep = null;
-        selectedNodeId = null;
+        allocMode = Number(btn.getAttribute("data-alloc-mode")) || 0;
         hoverPathIds = [];
-        renderStage(true);
+        document.querySelectorAll("[data-alloc-mode]").forEach(b => b.classList.toggle("active", Number(b.getAttribute("data-alloc-mode")) === allocMode));
+        drawTree();
+      });
+    });
+    document.querySelectorAll("[data-focus-asc]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const ak = btn.getAttribute("data-focus-asc") || "";
+        if (ak && TREE.ascendancies && TREE.ascendancies[ak]) activeAscOverride = ak;
+        buildActiveGraph();
+        focusAscendancyCamera();
+        drawTree();
       });
     });
 
@@ -2567,20 +2733,16 @@ __EXTRA_CSS__
       btn.addEventListener("click", () => {
         const nid = Number(btn.getAttribute("data-nid"));
         const asc = btn.getAttribute("data-asc") || "";
-        const targetMode = asc ? ("asc:" + asc) : "main";
         selectedNodeId = nid;
-        if (treeViewMode !== targetMode) {
-          treeViewMode = targetMode;
-          treeStep = null;
-          renderStage(false);
-        } else {
-          buildActiveGraph();
+        if (asc && TREE.ascendancies && TREE.ascendancies[asc] && getDisplayedAscName() !== asc) {
+          activeAscOverride = asc;
         }
+        buildActiveGraph();
         const n = nodeMap.get(nid);
         if (n) {
           cam.x = n.x;
           cam.y = n.y;
-          cam.zoom = Math.max(cam.zoom, asc ? 0.32 : 0.28);
+          cam.zoom = Math.max(cam.zoom, asc ? 0.28 : 0.24);
         }
         drawTree();
         updateNodeInspector(nid);
@@ -2694,21 +2856,23 @@ __EXTRA_CSS__
         '</div>';
     }
 
-    // Build Passive Tree Panel HTML
-    const ts = (TREE.stages && TREE.stages[activeIdx]) || { allocated: [], order: [], ascName: "", ascAllocated: [], notables: [] };
+    // Build Unified In-Game PoE2 Passive Tree Panel HTML
+    const ts = (TREE.stages && TREE.stages[activeIdx]) || { allocated: [], order: [], ascName: "", ascAllocated: [], ws1: [], ws2: [], notables: [] };
     const ascKeys = Object.keys(TREE.ascendancies || {});
-    const mainPts = (ts.paidCount != null) ? ts.paidCount : Math.max(0, (ts.allocated || []).length - (TREE.classStartId ? 1 : 0));
+    buildActiveGraph();
+    const statePreview = getActiveTreeState();
+    const hasWs = (ts.ws1 && ts.ws1.length) || (ts.ws2 && ts.ws2.length);
     const treeModeButtons =
-      '<button type="button" class="btn sm ' + (treeViewMode === "main" ? "active" : "") + '" data-tree-mode="main">Main Tree (' + mainPts + ' pts)</button>' +
+      '<button type="button" class="btn sm ' + (allocMode === 0 ? "active" : "") + '" data-alloc-mode="0">Main (' + statePreview.mainBasePts + ')</button>' +
+      '<button type="button" class="btn sm tree-btn-ws1 ' + (allocMode === 1 ? "active" : "") + '" data-alloc-mode="1"><span class="tree-ws-dot" style="background:#ef4444;"></span>Set I' + (statePreview.ws1Pts ? ' (' + statePreview.ws1Pts + ')' : '') + '</button>' +
+      '<button type="button" class="btn sm tree-btn-ws2 ' + (allocMode === 2 ? "active" : "") + '" data-alloc-mode="2"><span class="tree-ws-dot" style="background:#22c55e;"></span>Set II' + (statePreview.ws2Pts ? ' (' + statePreview.ws2Pts + ')' : '') + '</button>' +
       ascKeys.map(ak => {
         const cnt = (ts.ascName === ak && ts.ascAllocated && ts.ascAllocated.length)
           ? ((ts.ascPaidCount != null) ? ts.ascPaidCount : Math.max(0, ts.ascAllocated.length - 1))
           : 0;
-        const m = "asc:" + ak;
-        return '<button type="button" class="btn sm ' + (treeViewMode === m ? "active" : "") + '" data-tree-mode="' + esc(m) + '">' + esc(ak) + (cnt ? " (" + cnt + " pts)" : "") + '</button>';
+        return '<button type="button" class="btn sm" data-focus-asc="' + esc(ak) + '">&#10022; ' + esc(ak) + (cnt ? ' (' + cnt + '/8)' : '') + '</button>';
       }).join("");
 
-    const statePreview = getActiveTreeState();
     const notablePillsHtml = (ts.notables || []).map(nb => {
       const cls = "notable-pill" + (nb.asc ? " is-asc" : (nb.isNew ? " is-new" : "")) + (nb.id === selectedNodeId ? " selected" : "");
       return '<button type="button" class="' + cls + '" data-nid="' + nb.id + '" data-asc="' + esc(nb.asc || "") + '">' +
@@ -2726,7 +2890,7 @@ __EXTRA_CSS__
             '<button type="button" class="btn sm" id="btnTreeResetCustom" style="display:none;border-color:var(--accent);color:#8ad8fa;">Reset to Guide</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomIn">+</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomOut">&minus;</button>' +
-            '<button type="button" class="btn sm" id="btnTreeFit">Fit</button>' +
+            '<button type="button" class="btn sm" id="btnTreeFit">Fit Build</button>' +
             '<button type="button" class="btn sm" id="btnTreeFullscreen">Fullscreen</button>' +
           '</div>' +
         '</div>' +
@@ -2742,10 +2906,10 @@ __EXTRA_CSS__
           '<canvas id="treeCanvas" class="tree-canvas"></canvas>' +
           '<div id="treeTooltip" class="tree-tooltip"></div>' +
           '<div class="tree-legend">' +
-            '<span><span class="leg-dot" style="background:#e5b85c;"></span>Allocated</span>' +
-            '<span><span class="leg-dot" style="background:#56c2f0;"></span>New / Hover Path</span>' +
-            '<span><span class="leg-dot" style="background:#4ade80;"></span>Dex / <span style="color:#56c2f0;">Int</span> / <span style="color:#f87171;">Str</span> Choice</span>' +
-            '<span>Click node to allocate &bull; Right-click to refund &bull; Scroll to zoom &bull; Drag to pan</span>' +
+            '<span><span class="leg-dot" style="background:#f2cf7e;"></span>Main</span>' +
+            '<span><span class="leg-dot" style="background:#ef4444;"></span>Weapon Set I</span>' +
+            '<span><span class="leg-dot" style="background:#22c55e;"></span>Weapon Set II</span>' +
+            '<span>Hover node for tooltip &bull; Left-click allocate / cycle Attr &bull; Right-click refund &bull; Scroll zoom &bull; Drag pan</span>' +
           '</div>' +
         '</div>' +
         '<div id="treeInspector" class="tree-inspector"></div>' +
@@ -3000,9 +3164,11 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     tree_assets = {
         "frameUrl": "./assets/tree/frame.webp",
         "skillsUrl": "./assets/tree/skills.webp",
+        "groupBgUrl": "./assets/tree/group-background.webp",
         "classBgUrl": f"./assets/tree/background-{cls_slug}.webp" if cls_slug else "",
         "frameDataUri": "" if embed_mode else _inline_tree_asset_data_uri("frame.webp"),
         "skillsDataUri": "" if embed_mode else _inline_tree_asset_data_uri("skills.webp"),
+        "groupBgDataUri": "" if embed_mode else _inline_tree_asset_data_uri("group-background.webp"),
         "classBgDataUri": "" if (embed_mode or not cls_slug) else _inline_tree_asset_data_uri(f"background-{cls_slug}.webp"),
     }
 

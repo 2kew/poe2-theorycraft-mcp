@@ -65,6 +65,8 @@ class ProgressionStageSpec(BaseModel):
     passive_milestones: list[str] = Field(default_factory=list)
     allocation_order: list[int] = Field(default_factory=list)
     attr_overrides: dict[str, str] = Field(default_factory=dict)
+    weapon_set_1: list[int] = Field(default_factory=list)
+    weapon_set_2: list[int] = Field(default_factory=list)
     ascendancy_order: list[str] = Field(default_factory=list)
     gear_priorities: list[GearSlotPriority] = Field(default_factory=list)
     easy_upgrades: list[str] = Field(default_factory=list)
@@ -115,7 +117,7 @@ def encode_guide_view_code(spec: BuildGuideSpec) -> str:
     Strips bulky raw PoB2 XML (`pob_code`) and redundant `live_stats.skills`/`equipment` while
     preserving `allocated_node_ids`, `attr_overrides`, stats, skills, gear cards, and easy upgrades.
     """
-    from poe2_mcp.tree_layout import extract_pob_allocated_ids, extract_pob_attr_overrides
+    from poe2_mcp.tree_layout import extract_pob_allocated_ids, extract_pob_attr_overrides, extract_pob_weapon_sets
 
     data = spec.model_dump(exclude_none=True)
     for st in data.get("stages", []):
@@ -131,6 +133,12 @@ def encode_guide_view_code(spec: BuildGuideSpec) -> str:
                 attrs = extract_pob_attr_overrides(pob_code)
                 if attrs:
                     st["attr_overrides"] = attrs
+            if pob_code and not st.get("weapon_set_1") and not st.get("weapon_set_2"):
+                ws1, ws2 = extract_pob_weapon_sets(pob_code)
+                if ws1:
+                    st["weapon_set_1"] = ws1
+                if ws2:
+                    st["weapon_set_2"] = ws2
             for drop_k in ("skills", "equipment", "inferred_base_flags"):
                 ls.pop(drop_k, None)
             if char:

@@ -31,6 +31,8 @@ _ATTR_OVERRIDE_RE = re.compile(r"<AttributeOverride\b([^>]*)/?>", re.IGNORECASE)
 _ATTR_PROP_RE = re.compile(r'(dexNodes|intNodes|strNodes)="([^"]*)"')
 _SPEC_NODES_RE = re.compile(r'<Spec\b[^>]*\bnodes="([^"]*)"', re.IGNORECASE)
 _SPEC_ASC_RE = re.compile(r'<Spec\b[^>]*\bascendancyInternalId="([^"]*)"', re.IGNORECASE)
+_WS1_RE = re.compile(r'<WeaponSet1\b[^>]*\bnodes="([^"]*)"', re.IGNORECASE)
+_WS2_RE = re.compile(r'<WeaponSet2\b[^>]*\bnodes="([^"]*)"', re.IGNORECASE)
 
 
 def _unescape_lua_str(raw: str) -> str:
@@ -103,6 +105,56 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
             m_sk.group(1),
         ):
             skill_sprites[sm.group(1)] = [int(sm.group(4)), int(sm.group(5)), int(sm.group(3)), int(sm.group(2))]
+
+    # Parse background-<class>.webp & group-background.webp sprite rects + ascendancy background centers
+    bg_sprites: dict[str, list[int]] = {}
+    for bgm in re.finditer(r'\["(background-[a-z]+\.webp|group-background\.webp)"\]=\{(.*?)\n\t\t\},?', txt, re.S):
+        body = bgm.group(2)
+        for sm in re.finditer(
+            r'(?:\["([^"]+)"\]|([A-Za-z0-9_]+))=\{\s*h=(\d+),\s*w=(\d+),\s*x=(\d+),\s*y=(\d+)\s*\}',
+            body,
+        ):
+            key = sm.group(1) or sm.group(2)
+            bg_sprites[key] = [int(sm.group(5)), int(sm.group(6)), int(sm.group(4)), int(sm.group(3))]
+
+    asc_backgrounds: dict[str, dict[str, Any]] = {}
+    class_backgrounds: dict[str, dict[str, Any]] = {}
+    m_cls_blk = re.search(r"^\tclasses=\{(.*?)\n\t\},", txt, re.M | re.S)
+    if m_cls_blk:
+        cls_chunks = m_cls_blk.group(1).split("\n\t\t[")
+        for cch in cls_chunks[1:]:
+            m_cn = re.search(r'\n\t\t\tname="([^"]+)"', cch)
+            if not m_cn:
+                continue
+            cname = m_cn.group(1)
+            m_cbg = re.search(r'\n\t\t\tbackground=\{(.*?)\n\t\t\t\},', cch, re.S)
+            if m_cbg:
+                m_img = re.search(r'image="([^"]+)"', m_cbg.group(1))
+                if m_img:
+                    img_key = m_img.group(1)
+                    class_backgrounds[cname] = {
+                        "image": img_key,
+                        "rect": bg_sprites.get(img_key),
+                    }
+            m_ascs = re.search(r"\n\t\t\tascendancies=\{(.*?)\n\t\t\t\},", cch, re.S)
+            if m_ascs:
+                for ach in m_ascs.group(1).split("\n\t\t\t\t[")[1:]:
+                    m_an = re.search(r'\n\t\t\t\t\tname="([^"]+)"', ach)
+                    m_abg = re.search(r"\n\t\t\t\t\tbackground=\{(.*?)\n\t\t\t\t\t\}", ach, re.S)
+                    if m_an and m_abg:
+                        aname = m_an.group(1)
+                        ab = m_abg.group(1)
+                        mx = re.search(r"\bx=([-0-9.eE]+)", ab)
+                        my = re.search(r"\by=([-0-9.eE]+)", ab)
+                        m_img = re.search(r'image="([^"]+)"', ab)
+                        img_key = m_img.group(1) if m_img else ""
+                        asc_backgrounds[aname] = {
+                            "x": float(mx.group(1)) if mx else 0.0,
+                            "y": float(my.group(1)) if my else 0.0,
+                            "image": img_key,
+                            "rect": bg_sprites.get(img_key),
+                            "class": cname,
+                        }
 
     nodes: dict[int, dict[str, Any]] = {}
     class_starts: dict[str, int] = {}
@@ -260,7 +312,29 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
         "class_starts": class_starts,
         "asc_starts": asc_starts,
         "frame_sprites": frame_sprites,
+        "bg_sprites": bg_sprites,
+        "class_backgrounds": class_backgrounds,
+        "asc_backgrounds": asc_backgrounds,
     }
+
+
+def extract_pob_weapon_sets(pob_code: str) -> tuple[list[int], list[int]]:
+    """Decode a PoB2 share code and extract `<WeaponSet1>` and `<WeaponSet2>` node ID lists."""
+    if not pob_code or not str(pob_code).strip():
+        return [], []
+    try:
+        xml_text = decode_pob_code(pob_code.strip())
+    except Exception:
+        return [], []
+    ws1: list[int] = []
+    ws2: list[int] = []
+    m1 = _WS1_RE.search(xml_text)
+    if m1:
+        ws1 = [int(t.strip()) for t in html.unescape(m1.group(1)).split(",") if t.strip().isdigit()]
+    m2 = _WS2_RE.search(xml_text)
+    if m2:
+        ws2 = [int(t.strip()) for t in html.unescape(m2.group(1)).split(",") if t.strip().isdigit()]
+    return ws1, ws2
 
 
 def extract_pob_attr_overrides(pob_code: str) -> dict[str, str]:
@@ -472,7 +546,7 @@ def build_guide_tree_payload(
     if spec.endgame_pivot_ascendancy and spec.endgame_pivot_ascendancy != "None":
         needed_ascs.add(spec.endgame_pivot_ascendancy)
 
-    raw_stage_allocs: list[tuple[list[int], str, dict[str, str], list[int]]] = []
+    raw_stage_allocs: list[tuple[list[int], str, dict[str, str], list[int], list[int], list[int]]] = []
     for st in spec.stages:
         char = (st.live_stats or {}).get("character") or {}
         alloc_ids = [int(x) for x in (char.get("allocated_node_ids") or []) if int(x) in nodes]
@@ -493,19 +567,24 @@ def build_guide_tree_payload(
             else:
                 needed_ascs.add(nodes[nid]["asc"])
         attr_map = extract_pob_attr_overrides(st.pob_code) or dict(getattr(st, "attr_overrides", None) or {})
-        raw_stage_allocs.append((alloc_ids, asc_name, attr_map, list(st.allocation_order or [])))
+        ws1, ws2 = extract_pob_weapon_sets(st.pob_code)
+        if not ws1 and getattr(st, "weapon_set_1", None):
+            ws1 = [int(x) for x in st.weapon_set_1]
+        if not ws2 and getattr(st, "weapon_set_2", None):
+            ws2 = [int(x) for x in st.weapon_set_2]
+        raw_stage_allocs.append((alloc_ids, asc_name, attr_map, list(st.allocation_order or []), ws1, ws2))
 
-    # Determine viewport bounding box around allocated main nodes (or class start)
+    # Determine viewport bounding box around allocated main nodes + center Ascendancy medallion (0, 0)
     if all_main_alloc:
-        pad = 2000 if len(all_main_alloc) <= 60 else 950
-        xs = [nodes[nid]["x"] for nid in all_main_alloc]
-        ys = [nodes[nid]["y"] for nid in all_main_alloc]
+        pad = 2200 if len(all_main_alloc) <= 60 else 1200
+        xs = [nodes[nid]["x"] for nid in all_main_alloc] + [-2100, 2100]
+        ys = [nodes[nid]["y"] for nid in all_main_alloc] + [-2100, 2100]
         min_x, max_x = min(xs) - pad, max(xs) + pad
         min_y, max_y = min(ys) - pad, max(ys) + pad
     elif class_start_id and class_start_id in nodes:
         sx, sy = nodes[class_start_id]["x"], nodes[class_start_id]["y"]
-        min_x, max_x = sx - 2000, sx + 2000
-        min_y, max_y = sy - 2000, sy + 2000
+        min_x, max_x = min(sx, 0) - 2400, max(sx, 0) + 2400
+        min_y, max_y = min(sy, 0) - 2400, max(sy, 0) + 2400
     else:
         min_x, max_x, min_y, max_y = -2500, 2500, -2500, 2500
 
@@ -605,12 +684,18 @@ def build_guide_tree_payload(
             seen_pairs.add(pair)
             main_edges_out.append([nid, tid, orb])
 
-    # Serialize relevant Ascendancy islands completely
+    # Serialize relevant Ascendancy islands centered at (0, 0) matching PoE2's in-game center medallion!
+    asc_bgs = layout.get("asc_backgrounds") or {}
+    cls_bgs = layout.get("class_backgrounds") or {}
+    bg_sprites = layout.get("bg_sprites") or {}
     ascendancies_out: dict[str, dict[str, Any]] = {}
     for asc_name in sorted(needed_ascs):
         asc_ids = [nid for nid, n in nodes.items() if n["asc"] == asc_name]
         if not asc_ids:
             continue
+        abg = asc_bgs.get(asc_name) or {}
+        ox = float(abg.get("x") or 0.0)
+        oy = float(abg.get("y") or 0.0)
         asc_id_set = set(asc_ids)
         asc_nodes_out: list[list[Any]] = []
         for nid in sorted(asc_ids):
@@ -618,7 +703,9 @@ def build_guide_tree_payload(
             dname, dstats = _resolve_node_display(n, spec.base_class)
             ic_idx = _icon_idx_for(n)
             extra = _extra_meta_for(nid, n)
-            row_a: list[Any] = [nid, n["x"], n["y"], n["kind_code"], dname, dstats, ic_idx]
+            cx = int(round(n["x"] - ox))
+            cy = int(round(n["y"] - oy))
+            row_a: list[Any] = [nid, cx, cy, n["kind_code"], dname, dstats, ic_idx]
             if extra:
                 row_a.append(extra)
             asc_nodes_out.append(row_a)
@@ -635,6 +722,7 @@ def build_guide_tree_payload(
                 asc_edges_out.append([nid, tid, orb])
         ascendancies_out[asc_name] = {
             "startId": asc_starts.get(asc_name),
+            "bgRect": abg.get("rect"),
             "nodes": asc_nodes_out,
             "edges": asc_edges_out,
         }
@@ -646,7 +734,7 @@ def build_guide_tree_payload(
     prev_asc_order: list[int] | None = None
     prev_asc_set: set[int] = set()
 
-    for alloc_ids, asc_name, attr_map, authored_all in raw_stage_allocs:
+    for alloc_ids, asc_name, attr_map, authored_all, ws1, ws2 in raw_stage_allocs:
         main_alloc = [nid for nid in alloc_ids if not nodes[nid]["asc"]]
         asc_alloc = [nid for nid in alloc_ids if nodes[nid]["asc"]]
         authored_main = [nid for nid in authored_all if nid in nodes and not nodes[nid]["asc"]] or None
@@ -714,6 +802,8 @@ def build_guide_tree_payload(
                 "ascOrder": asc_order,
                 "ascPaidCount": asc_paid_count,
                 "attrMap": attr_map,
+                "ws1": ws1,
+                "ws2": ws2,
                 "notables": notables,
             }
         )
@@ -750,6 +840,10 @@ def build_guide_tree_payload(
         "orbitRadii": orbit_radii,
         "baseClass": spec.base_class,
         "classStartId": class_start_id,
+        "classBgRect": (cls_bgs.get(spec.base_class) or {}).get("rect") or [0, 0, 1500, 1500],
+        "groupBgSprites": {
+            k: bg_sprites[k] for k in ("BGTree", "BGTreeActive") if k in bg_sprites
+        },
         "spriteFrames": sprite_frames_out,
         "spriteIcons": sprite_icons_list,
         "main": {

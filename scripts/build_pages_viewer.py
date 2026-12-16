@@ -35,7 +35,7 @@ def _copy_tree_assets(docs_dir: Path) -> list[str]:
     dst_dir = docs_dir / "assets" / "tree"
     dst_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
-    for name in ("frame.webp", "skills.webp"):
+    for name in ("frame.webp", "skills.webp", "group-background.webp"):
         src = src_dir / name
         if src.exists():
             shutil.copy2(src, dst_dir / name)
@@ -127,15 +127,23 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
             seen_main.add(pair)
             main_edges.append([nid, tid, orb])
 
+    asc_bgs = layout.get("asc_backgrounds") or {}
+    cls_bgs = layout.get("class_backgrounds") or {}
+    bg_sprites = layout.get("bg_sprites") or {}
     ascendancies: dict[str, dict[str, Any]] = {}
     for asc_name, asc_ids in sorted(asc_buckets.items()):
+        abg = asc_bgs.get(asc_name) or {}
+        ox = float(abg.get("x") or 0.0)
+        oy = float(abg.get("y") or 0.0)
         asc_id_set = set(asc_ids)
         asc_nodes_out: list[list[Any]] = []
         for nid in sorted(asc_ids):
             n = nodes[nid]
             ic_idx = _icon_idx(n)
             extra = _extra_meta(nid, n)
-            row = [nid, n["x"], n["y"], n["kind_code"], str(n.get("name") or ""), list(n.get("stats") or []), ic_idx]
+            cx = int(round(n["x"] - ox))
+            cy = int(round(n["y"] - oy))
+            row = [nid, cx, cy, n["kind_code"], str(n.get("name") or ""), list(n.get("stats") or []), ic_idx]
             if extra:
                 row.append(extra)
             asc_nodes_out.append(row)
@@ -152,6 +160,7 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
                 asc_edges_out.append([nid, tid, orb])
         ascendancies[asc_name] = {
             "startId": asc_starts.get(asc_name),
+            "bgRect": abg.get("rect"),
             "nodes": asc_nodes_out,
             "edges": asc_edges_out,
         }
@@ -161,7 +170,9 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
         "orbitRadii": orbit_radii,
         "classStarts": class_starts,
         "ascStarts": asc_starts,
-        "frameSprites": frame_sprites,
+        "classBgRects": {k: (v.get("rect") or [0, 0, 1500, 1500]) for k, v in cls_bgs.items()},
+        "groupBgSprites": {k: bg_sprites[k] for k in ("BGTree", "BGTreeActive") if k in bg_sprites},
+        "spriteFrames": frame_sprites,
         "spriteIcons": sprite_icons,
         "main": {"nodes": main_nodes, "edges": main_edges},
         "ascendancies": ascendancies,
@@ -537,9 +548,14 @@ def _build_index_html(docs_dir: Path) -> Path:
           }});
         }}
       }}
-      return {{ nodes, attrs }};
+      const ws1 = [], ws2 = [];
+      const m1 = /<WeaponSet1\\b[^>]*\\bnodes="([^"]*)"/i.exec(xml);
+      if (m1) m1[1].split(",").forEach(t => {{ const s = t.trim(); if (/^\\d+$/.test(s)) ws1.push(Number(s)); }});
+      const m2 = /<WeaponSet2\\b[^>]*\\bnodes="([^"]*)"/i.exec(xml);
+      if (m2) m2[1].split(",").forEach(t => {{ const s = t.trim(); if (/^\\d+$/.test(s)) ws2.push(Number(s)); }});
+      return {{ nodes, attrs, ws1, ws2 }};
     }} catch (e) {{
-      return {{ nodes: [], attrs: {{}} }};
+      return {{ nodes: [], attrs: {{}}, ws1: [], ws2: [] }};
     }}
   }}
 
@@ -608,10 +624,14 @@ def _build_index_html(docs_dir: Path) -> Path:
       const ch = (st.live_stats && st.live_stats.character) || {{}};
       let alloc = (ch.allocated_node_ids || []).map(Number).filter(id => mainNodesById.has(id) || ascNodesById.has(id));
       let attrMap = Object.assign({{}}, st.attr_overrides || {{}});
-      if ((!alloc.length || !Object.keys(attrMap).length) && st.pob_code) {{
+      let ws1 = (st.weapon_set_1 || []).map(Number);
+      let ws2 = (st.weapon_set_2 || []).map(Number);
+      if ((!alloc.length || !Object.keys(attrMap).length || (!ws1.length && !ws2.length)) && st.pob_code) {{
         const dec = await decodePobNodeAndAttr(st.pob_code);
         if (!alloc.length) alloc = dec.nodes.filter(id => mainNodesById.has(id) || ascNodesById.has(id));
         if (!Object.keys(attrMap).length) attrMap = dec.attrs;
+        if (!ws1.length) ws1 = dec.ws1 || [];
+        if (!ws2.length) ws2 = dec.ws2 || [];
       }}
       const mainAlloc = [];
       const ascAlloc = [];
@@ -657,6 +677,8 @@ def _build_index_html(docs_dir: Path) -> Path:
         ascOrder: ascAlloc,
         ascPaidCount: ascPaid,
         attrMap,
+        ws1,
+        ws2,
         notables
       }});
     }}
@@ -670,7 +692,9 @@ def _build_index_html(docs_dir: Path) -> Path:
       orbitRadii: treeDb.orbitRadii || [],
       baseClass: spec.base_class || "Shadow",
       classStartId,
-      frameSprites: treeDb.frameSprites || {{}},
+      classBgRect: (treeDb.classBgRects && treeDb.classBgRects[spec.base_class]) || [0, 0, 1500, 1500],
+      groupBgSprites: treeDb.groupBgSprites || {{}},
+      spriteFrames: treeDb.spriteFrames || treeDb.frameSprites || {{}},
       spriteIcons: treeDb.spriteIcons || [],
       main: treeDb.main,
       ascendancies: ascOut,
@@ -720,6 +744,7 @@ def _build_index_html(docs_dir: Path) -> Path:
       const treeAssets = {{
         frameUrl: "./assets/tree/frame.webp",
         skillsUrl: "./assets/tree/skills.webp",
+        groupBgUrl: "./assets/tree/group-background.webp",
         classBgUrl: "./assets/tree/background-" + clsSlug + ".webp"
       }};
       const viewToken = await encodeCompactViewToken(spec);
