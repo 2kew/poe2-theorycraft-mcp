@@ -600,15 +600,146 @@ def _build_index_html(docs_dir: Path) -> Path:
       dots.join("") + labels.join("") + '</svg>';
   }}
 
+  function computeConnectedOrder(allocIds, adjMap, startId, prevOrder, authoredOrder, nodeMapById, deferredIds) {{
+    const allocSet = new Set(allocIds.map(Number));
+    if (!allocSet.size) return [];
+    const deferred = new Set((deferredIds || []).map(Number).filter(id => allocSet.has(id)));
+    const order = [];
+    const seen = new Set();
+    const roots = new Set();
+    if (startId != null) {{
+      roots.add(Number(startId));
+      if (allocSet.has(Number(startId))) {{
+        order.push(Number(startId));
+        seen.add(Number(startId));
+      }}
+    }}
+    const place = (nid) => {{
+      if (allocSet.has(nid) && !seen.has(nid)) {{
+        order.push(nid);
+        seen.add(nid);
+        roots.add(nid);
+      }}
+    }};
+    const shortestPath = (target) => {{
+      if (seen.has(target) || !allocSet.has(target)) return [];
+      const seeds = order.slice().reverse();
+      if (startId != null && !seen.has(Number(startId))) seeds.push(Number(startId));
+      if (!seeds.length) return [target];
+      const visited = new Set(roots);
+      const parent = new Map();
+      const q = seeds.slice();
+      let qi = 0;
+      while (qi < q.length) {{
+        const u = q[qi++];
+        const nbs = adjMap.get(u) || [];
+        for (let i = 0; i < nbs.length; i++) {{
+          const v = nbs[i];
+          if (!allocSet.has(v) || visited.has(v)) continue;
+          visited.add(v);
+          parent.set(v, u);
+          if (v === target) {{
+            const p = [];
+            let cur = target;
+            while (!roots.has(cur)) {{ p.push(cur); cur = parent.get(cur); }}
+            p.reverse();
+            return p;
+          }}
+          q.push(v);
+        }}
+      }}
+      return [];
+    }};
+
+    const authored = (authoredOrder || []).map(Number).filter(id => allocSet.has(id));
+    const authoredSet = new Set(authored);
+    (prevOrder || []).map(Number).forEach(nid => {{
+      if (!allocSet.has(nid) || seen.has(nid) || (authored.length && authoredSet.has(nid))) return;
+      const nbs = adjMap.get(nid) || [];
+      if (nbs.some(v => roots.has(v))) place(nid);
+      else shortestPath(nid).forEach(place);
+    }});
+    authored.forEach(t => {{
+      if (!seen.has(t)) shortestPath(t).forEach(place);
+    }});
+
+    const fillPool = (poolSet) => {{
+      while (true) {{
+        const rem = [];
+        poolSet.forEach(id => {{ if (!seen.has(id)) rem.push(id); }});
+        if (!rem.length) break;
+        const seeds = order.slice().reverse();
+        if (startId != null && !seen.has(Number(startId))) seeds.push(Number(startId));
+        if (!seeds.length) {{ place(Math.min.apply(null, rem)); continue; }}
+        const dist = new Map();
+        const parent = new Map();
+        const recency = new Map();
+        roots.forEach(r => dist.set(r, 0));
+        seeds.forEach((r, idx) => recency.set(r, idx));
+        const q = seeds.slice();
+        let qi = 0;
+        while (qi < q.length) {{
+          const u = q[qi++];
+          const du = dist.get(u);
+          const ru = recency.has(u) ? recency.get(u) : 9999;
+          const nbs = adjMap.get(u) || [];
+          for (let i = 0; i < nbs.length; i++) {{
+            const v = nbs[i];
+            if (!allocSet.has(v) || dist.has(v)) continue;
+            dist.set(v, du + 1);
+            parent.set(v, u);
+            recency.set(v, ru);
+            q.push(v);
+          }}
+        }}
+        const reachable = rem.filter(id => dist.has(id));
+        if (!reachable.length) {{ place(Math.min.apply(null, rem)); continue; }}
+        const landmarks = reachable.filter(id => {{
+          const row = nodeMapById.get(id);
+          return row && (row[3] === 2 || row[3] === 3 || row[3] === 4);
+        }});
+        const targets = landmarks.length ? landmarks : reachable;
+        targets.sort((a, b) => (dist.get(a) - dist.get(b)) || ((recency.get(a) ?? 9999) - (recency.get(b) ?? 9999)) || (a - b));
+        const best = targets[0];
+        const p = [];
+        let cur = best;
+        while (!roots.has(cur)) {{ p.push(cur); cur = parent.get(cur); }}
+        p.reverse();
+        p.forEach(place);
+      }}
+    }};
+
+    const corePool = new Set();
+    allocSet.forEach(id => {{ if (!deferred.has(id)) corePool.add(id); }});
+    fillPool(corePool);
+    fillPool(allocSet);
+    return order;
+  }}
+
   async function buildTreePayloadForSpec(spec, treeDb) {{
     const mainNodesById = new Map();
-    (treeDb.main.nodes || []).forEach(r => mainNodesById.set(r[0], r));
+    const mainAdjMap = new Map();
+    (treeDb.main.nodes || []).forEach(r => {{ mainNodesById.set(r[0], r); mainAdjMap.set(r[0], []); }});
+    (treeDb.main.edges || []).forEach(e => {{
+      if (mainAdjMap.has(e[0]) && mainAdjMap.has(e[1])) {{
+        mainAdjMap.get(e[0]).push(e[1]);
+        mainAdjMap.get(e[1]).push(e[0]);
+      }}
+    }});
     const ascNodesById = new Map();
+    const ascAdjMap = new Map();
     const nodeAscMap = new Map();
     Object.entries(treeDb.ascendancies || {{}}).forEach(([aname, aobj]) => {{
       (aobj.nodes || []).forEach(r => {{
         ascNodesById.set(r[0], r);
+        ascAdjMap.set(r[0], []);
         nodeAscMap.set(r[0], aname);
+      }});
+      (aobj.edges || []).forEach(e => {{
+        if (ascAdjMap.has(e[0]) && ascAdjMap.has(e[1])) {{
+          ascAdjMap.get(e[0]).push(e[1]);
+          ascAdjMap.get(e[1]).push(e[0]);
+        }}
       }});
     }});
 
@@ -619,6 +750,8 @@ def _build_index_html(docs_dir: Path) -> Path:
 
     const stageOut = [];
     let prevMainSet = new Set();
+    let prevMainOrder = null;
+    let prevAscOrder = null;
 
     for (const st of (spec.stages || [])) {{
       const ch = (st.live_stats && st.live_stats.character) || {{}};
@@ -647,34 +780,43 @@ def _build_index_html(docs_dir: Path) -> Path:
       }});
       if (ascName) neededAscs.add(ascName);
 
-      const newInStage = mainAlloc.filter(id => !prevMainSet.has(id));
+      const authoredAll = (st.allocation_order || []).map(Number);
+      const authoredMain = authoredAll.filter(id => mainNodesById.has(id));
+      const authoredAsc = authoredAll.filter(id => ascNodesById.has(id));
+      const ascStartId = ascName ? ((treeDb.ascStarts || {{}})[ascName] || null) : null;
+
+      const mainOrder = computeConnectedOrder(mainAlloc, mainAdjMap, classStartId, prevMainOrder, authoredMain, mainNodesById, ws1.concat(ws2));
+      const ascOrder = computeConnectedOrder(ascAlloc, ascAdjMap, ascStartId, ascAlloc.length ? prevAscOrder : null, authoredAsc, ascNodesById, []);
+
+      const newInStage = mainOrder.filter(id => !prevMainSet.has(id));
       const notables = [];
-      mainAlloc.forEach(nid => {{
+      mainOrder.forEach(nid => {{
         const r = mainNodesById.get(nid);
         if (r && (r[3] === 2 || r[3] === 3 || r[3] === 4)) {{
           notables.push({{ id: nid, name: r[4] || (r[3] === 4 ? "Jewel Socket" : ""), kind: r[3], asc: "", isNew: !prevMainSet.has(nid) }});
         }}
       }});
-      ascAlloc.forEach(nid => {{
+      ascOrder.forEach(nid => {{
         const r = ascNodesById.get(nid);
         if (r && (r[3] === 2 || r[3] === 3)) {{
           notables.push({{ id: nid, name: r[4] || "", kind: r[3], asc: ascName, isNew: true }});
         }}
       }});
       mainAlloc.forEach(id => prevMainSet.add(id));
+      prevMainOrder = mainOrder;
+      if (ascOrder.length) prevAscOrder = ascOrder;
 
       const mainPaid = mainAlloc.filter(id => id !== classStartId).length;
-      const ascStartId = ascName ? ((treeDb.ascStarts || {{}})[ascName] || null) : null;
       const ascPaid = ascAlloc.filter(id => id !== ascStartId).length;
 
       stageOut.push({{
         allocated: mainAlloc,
-        order: (st.allocation_order && st.allocation_order.length) ? st.allocation_order : mainAlloc,
+        order: mainOrder,
         newInStage,
         paidCount: mainPaid,
         ascName,
         ascAllocated: ascAlloc,
-        ascOrder: ascAlloc,
+        ascOrder: ascOrder,
         ascPaidCount: ascPaid,
         attrMap,
         ws1,

@@ -262,6 +262,33 @@ def test_endgame_guide_hero_mechanic_and_no_leveling_clutter(tmp_path: Path) -> 
     assert decoded_url.stages[0].easy_upgrades == spec.stages[0].easy_upgrades
 
 
+def test_allocation_order_is_always_connected_branch_by_branch() -> None:
+    # Start node 100 (NOT in alloc_set — simulates PoB2 omitting classStart from allocated_node_ids)
+    # Branch A: 100 - 1 - 2 - 3 (notable)
+    # Branch B: 100 - 10 - 11 - 12 (notable)
+    adj = {
+        100: {1, 10},
+        1: {100, 2},
+        2: {1, 3},
+        3: {2},
+        10: {100, 11},
+        11: {10, 12},
+        12: {11},
+    }
+    alloc = [12, 3, 11, 2, 10, 1]  # intentionally scrambled / reverse IDs
+    kinds = {3: 2, 12: 2}
+    order = tree_layout.compute_allocation_order(alloc, adj, start_id=100, node_kinds=kinds)
+    assert len(order) == len(alloc)
+    # Every single step MUST be adjacent to start_id or an earlier placed node!
+    placed = {100}
+    for nid in order:
+        assert any(nb in placed for nb in adj[nid]), f"Node {nid} placed without connected parent in {order}"
+        placed.add(nid)
+    # Branch-by-branch: must finish one notable branch (1->2->3) BEFORE jumping to the other (10->11->12)!
+    assert order[:3] == [1, 2, 3]
+    assert order[3:] == [10, 11, 12]
+
+
 def test_tree_layout_geometry_and_pob_overrides() -> None:
     layout = tree_layout.load_tree_layout()
     nodes = layout["nodes"]

@@ -385,94 +385,148 @@ def compute_allocation_order(
     start_id: int | None,
     prev_order: list[int] | None = None,
     authored_order: list[int] | None = None,
+    node_kinds: dict[int, int] | None = None,
+    deferred_ids: set[int] | None = None,
 ) -> list[int]:
-    """Order allocated nodes for the step-by-step tree slider.
+    """Order allocated nodes into a 100% legal, connected branch-by-branch path from `start_id`.
 
-    Priority: class start -> nodes already allocated in the previous stage (``prev_order``) ->
-    the guide author's ``authored_order`` -> BFS fill for anything unlisted. Authored nodes are taken in
-    the given order but only once they connect to an already-placed node (or start their own
-    disconnected component, e.g. an ascendancy tree), so every step remains a legal allocation even if
-    the author listed a notable before its travel nodes.
+    Every placed node is guaranteed to be adjacent to `start_id` or an earlier node in the returned
+    order (within its connected component). Walks cluster-by-cluster toward nearest Notables/Keystones
+    instead of hopping across unrelated branches or sorting by arbitrary node IDs.
     """
     alloc_set = {int(x) for x in allocated_ids}
     if not alloc_set:
         return []
 
+    kinds = node_kinds or {}
+    deferred = {int(x) for x in (deferred_ids or set())} & alloc_set
     order: list[int] = []
     seen: set[int] = set()
+    roots: set[int] = set()
 
-    if start_id is not None and start_id in alloc_set:
-        order.append(start_id)
-        seen.add(start_id)
+    if start_id is not None:
+        roots.add(int(start_id))
+        if int(start_id) in alloc_set:
+            order.append(int(start_id))
+            seen.add(int(start_id))
 
-    authored = [int(n) for n in (authored_order or []) if int(n) in alloc_set]
-    authored_set = set(authored)
-    for nid in prev_order or []:
-        n_int = int(nid)
-        if n_int in alloc_set and n_int not in seen and (not authored or n_int not in authored_set):
-            order.append(n_int)
-            seen.add(n_int)
+    def _is_connected(nid: int) -> bool:
+        return any(v in roots for v in adj.get(nid, ()))
 
-    if authored:
-        # Connected components of the allocation (plus start) decide which node may begin a component.
-        comp_of: dict[int, int] = {}
-        roots_pool = ([start_id] if start_id is not None else []) + sorted(alloc_set)
-        for root in roots_pool:
-            if root is None or root in comp_of or (root not in alloc_set and root != start_id):
-                continue
-            comp_of[root] = root
-            stack = [root]
-            while stack:
-                u = stack.pop()
-                for v in adj.get(u, ()):
-                    if (v in alloc_set or v == start_id) and v not in comp_of:
-                        comp_of[v] = root
-                        stack.append(v)
-        comp_has_placed: set[int] = {comp_of[n] for n in seen if n in comp_of}
-        if start_id is not None and start_id in comp_of:
-            comp_has_placed.add(comp_of[start_id])
+    def _place(nid: int) -> None:
+        if nid in alloc_set and nid not in seen:
+            order.append(nid)
+            seen.add(nid)
+            roots.add(nid)
 
-        pending = [n for n in authored if n not in seen]
-        progressed = True
-        while pending and progressed:
-            progressed = False
-            rest: list[int] = []
-            for n in pending:
-                comp = comp_of.get(n)
-                connected = any(v in seen or v == start_id for v in adj.get(n, ()))
-                if connected or (comp is not None and comp not in comp_has_placed):
-                    order.append(n)
-                    seen.add(n)
-                    if comp is not None:
-                        comp_has_placed.add(comp)
-                    progressed = True
-                else:
-                    rest.append(n)
-            pending = rest
-
-    while len(order) < len(alloc_set):
-        seeds = list(order) if order else ([start_id] if start_id in alloc_set else [min(alloc_set)])
-        q = deque(seeds)
-        visited = set(seen)
-        progressed = False
+    def _shortest_path_to(target: int, allowed: set[int]) -> list[int]:
+        """Find shortest connected path inside `allowed` from `roots` to `target`."""
+        if target in seen or target not in allowed:
+            return []
+        if not roots:
+            return [target]
+        # Prefer branching from recently placed nodes on ties so we finish the current cluster first
+        seed_list = list(reversed(order))
+        if start_id is not None and int(start_id) not in seen:
+            seed_list.append(int(start_id))
+        visited = set(roots)
+        parent: dict[int, int] = {}
+        q: deque[int] = deque(seed_list)
         while q:
             u = q.popleft()
-            if u in alloc_set and u not in seen:
-                order.append(u)
-                seen.add(u)
-                progressed = True
             for v in sorted(adj.get(u, ())):
-                if v in alloc_set and v not in visited:
-                    visited.add(v)
-                    q.append(v)
-        if not progressed:
-            remaining = sorted(alloc_set - seen)
-            if not remaining:
-                break
-            nxt = remaining[0]
-            order.append(nxt)
-            seen.add(nxt)
+                if v not in allowed or v in visited:
+                    continue
+                visited.add(v)
+                parent[v] = u
+                if v == target:
+                    path: list[int] = []
+                    cur = target
+                    while cur not in roots:
+                        path.append(cur)
+                        cur = parent[cur]
+                    path.reverse()
+                    return path
+                q.append(v)
+        return []
 
+    # 1. Preserve previous stage's already-allocated order (strictly connected)
+    authored = [int(n) for n in (authored_order or []) if int(n) in alloc_set]
+    authored_set = set(authored)
+    prev_candidates = [
+        int(n) for n in (prev_order or [])
+        if int(n) in alloc_set and int(n) not in seen and (not authored or int(n) not in authored_set)
+    ]
+    for nid in prev_candidates:
+        if _is_connected(nid):
+            _place(nid)
+        else:
+            for step_n in _shortest_path_to(nid, alloc_set):
+                _place(step_n)
+
+    # 2. Honor guide author's explicit order (auto-filling shortest travel path to each target)
+    for target in authored:
+        if target in seen:
+            continue
+        path = _shortest_path_to(target, alloc_set)
+        if path:
+            for step_n in path:
+                _place(step_n)
+
+    # 3. Walk remaining nodes branch-by-branch: core nodes first, then weapon-set deferred nodes
+    def _fill_pool(pool: set[int]) -> None:
+        while True:
+            rem = pool - seen
+            if not rem:
+                break
+            # Compute BFS distances from current `roots` inside `alloc_set`
+            seed_list = list(reversed(order))
+            if start_id is not None and int(start_id) not in seen:
+                seed_list.append(int(start_id))
+            if not seed_list:
+                nxt = min(rem)
+                _place(nxt)
+                continue
+            dist: dict[int, int] = {r: 0 for r in roots}
+            parent: dict[int, int] = {}
+            recency: dict[int, int] = {}
+            for rank, r in enumerate(seed_list):
+                recency[r] = rank
+            q: deque[int] = deque(seed_list)
+            while q:
+                u = q.popleft()
+                du = dist[u]
+                ru = recency.get(u, 9999)
+                for v in sorted(adj.get(u, ())):
+                    if v not in alloc_set or v in dist:
+                        continue
+                    dist[v] = du + 1
+                    parent[v] = u
+                    recency[v] = ru
+                    q.append(v)
+
+            reachable = [n for n in rem if n in dist]
+            if not reachable:
+                # Truly disconnected island (e.g. Anoint/thread) -> pick closest deterministic node
+                _place(min(rem))
+                continue
+
+            # Prefer nearest Notable (2), Keystone (3), or Jewel (4) in `pool`, continuing current branch on ties
+            landmarks = [n for n in reachable if kinds.get(n, 0) in (2, 3, 4)]
+            targets = landmarks if landmarks else reachable
+            best = min(targets, key=lambda n: (dist[n], recency.get(n, 9999), n))
+            path: list[int] = []
+            cur = best
+            while cur not in roots:
+                path.append(cur)
+                cur = parent[cur]
+            path.reverse()
+            for step_n in path:
+                _place(step_n)
+
+    core_pool = alloc_set - deferred
+    _fill_pool(core_pool)
+    _fill_pool(alloc_set)
     return order
 
 
@@ -734,6 +788,7 @@ def build_guide_tree_payload(
     prev_asc_order: list[int] | None = None
     prev_asc_set: set[int] = set()
 
+    node_kinds_map = {nid: n["kind_code"] for nid, n in nodes.items()}
     for alloc_ids, asc_name, attr_map, authored_all, ws1, ws2 in raw_stage_allocs:
         main_alloc = [nid for nid in alloc_ids if not nodes[nid]["asc"]]
         asc_alloc = [nid for nid in alloc_ids if nodes[nid]["asc"]]
@@ -746,6 +801,8 @@ def build_guide_tree_payload(
             class_start_id,
             prev_order=prev_main_order,
             authored_order=authored_main,
+            node_kinds=node_kinds_map,
+            deferred_ids=set(ws1) | set(ws2),
         )
         new_in_stage = [nid for nid in main_order if nid not in prev_main_set]
 
@@ -757,6 +814,7 @@ def build_guide_tree_payload(
             asc_start_id,
             prev_order=prev_asc_order if asc_alloc else None,
             authored_order=authored_asc if asc_alloc else None,
+            node_kinds=node_kinds_map,
         )
         main_paid_count = sum(1 for nid in main_alloc if nodes[nid]["kind"] != "start")
         asc_paid_count = sum(1 for nid in asc_alloc if nodes[nid]["kind"] != "asc_start")
