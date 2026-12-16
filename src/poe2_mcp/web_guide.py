@@ -2193,7 +2193,7 @@ __EXTRA_CSS__
         ctx.lineTo(n2.x, n2.y);
       }
       ctx.strokeStyle = color;
-      ctx.lineWidth = Math.max(worldWidth, 1.35 / cam.zoom);
+      ctx.lineWidth = Math.max(worldWidth, 0.85 / cam.zoom);
       ctx.lineCap = "round";
       ctx.stroke();
     };
@@ -2275,37 +2275,38 @@ __EXTRA_CSS__
       const locked = isNodeLocked(n, state.activeSet);
       const attrCode = state.attrMap[String(n.id)];
 
-      // True PoE2 world-space node radii (scaled cleanly with zoom + readable floor)
-      let worldR = 37;
-      if (n.isAsc) worldR = (n.kind === 2 || n.kind === 3) ? 62 : (n.kind === 6 ? 44 : 46);
-      else if (n.kind === 3) worldR = 78;
-      else if (n.kind === 2 || n.kind === 4) worldR = 54;
-      else if (n.kind === 5) worldR = 54;
-      const r = clamp(worldR * cam.zoom, n.kind >= 2 ? 6.5 : 3.8, 34.0);
-      screenNodes.push({ n, sx, sy, r: Math.max(r + 4, 10) });
+      // True PoE2 world-space node scaling: nodes shrink smoothly as you zoom out (never inflate/overlap!)
+      let worldR = 35;
+      if (n.isAsc) worldR = (n.kind === 2 || n.kind === 3) ? 58 : (n.kind === 6 ? 40 : 42);
+      else if (n.kind === 3) worldR = 72;
+      else if (n.kind === 2 || n.kind === 4) worldR = 50;
+      else if (n.kind === 5) worldR = 50;
+      const r = clamp(worldR * cam.zoom, n.kind >= 2 ? 2.4 : 1.3, 46.0);
+      screenNodes.push({ n, sx, sy, r: Math.max(r + 3, 7) });
 
-      // Search & hover/weapon-set rings
+      // Search & hover/weapon-set rings (scale cleanly with r)
+      const haloPad = Math.max(1.5, r * 0.32);
       if (isMatch) {
         ctx.beginPath();
-        ctx.arc(sx, sy, r + 6.5, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r + Math.max(4, haloPad * 1.8), 0, Math.PI * 2);
         ctx.fillStyle = "rgba(250, 204, 21, 0.22)";
         ctx.fill();
         ctx.strokeStyle = "#fde047";
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = Math.max(1.4, r * 0.16);
         ctx.stroke();
       }
       if (isWs1 || isWs2) {
         ctx.beginPath();
-        ctx.arc(sx, sy, r + 3.2, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r + haloPad, 0, Math.PI * 2);
         ctx.strokeStyle = isWs1 ? "rgba(248, 113, 113, 0.85)" : "rgba(74, 222, 128, 0.85)";
-        ctx.lineWidth = 2.0;
+        ctx.lineWidth = Math.max(1.0, r * 0.15);
         ctx.stroke();
       }
       if (isSel || isPrev) {
         ctx.beginPath();
-        ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+        ctx.arc(sx, sy, r + haloPad * 1.35, 0, Math.PI * 2);
         ctx.strokeStyle = isSel ? "#fff6d6" : (allocMode === 1 ? "#fca5a5" : (allocMode === 2 ? "#86efac" : "#7dd3fc"));
-        ctx.lineWidth = 2.1;
+        ctx.lineWidth = Math.max(1.2, r * 0.16);
         ctx.stroke();
       }
 
@@ -2380,21 +2381,28 @@ __EXTRA_CSS__
       }
 
       // Attribute Choice gemstone badge (Str / Dex / Int)
-      if (n.kind === 1 && isAct && attrCode && r >= 4.2) {
+      if (n.kind === 1 && isAct && attrCode) {
         const bCol = attrCode === "D" ? "#22c55e" : (attrCode === "I" ? "#38bdf8" : "#ef4444");
-        const br = clamp(r * 0.62, 4.2, 9.0);
-        ctx.beginPath();
-        ctx.arc(sx, sy, br, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
-        ctx.fill();
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = bCol;
-        ctx.stroke();
-        ctx.fillStyle = "#ffffff";
-        ctx.font = "bold " + Math.round(clamp(br * 1.4, 7, 11)) + "px sans-serif";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(attrCode, sx, sy + 0.5);
+        if (r >= 5.2) {
+          const br = clamp(r * 0.62, 4.2, 9.5);
+          ctx.beginPath();
+          ctx.arc(sx, sy, br, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = bCol;
+          ctx.stroke();
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "bold " + Math.round(clamp(br * 1.4, 7, 11)) + "px sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(attrCode, sx, sy + 0.5);
+        } else {
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(1.8, r * 0.85), 0, Math.PI * 2);
+          ctx.fillStyle = bCol;
+          ctx.fill();
+        }
       }
     });
 
