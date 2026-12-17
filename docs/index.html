@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-4CaGozNhz/raBbOeQoI1dvpxN60zsvqh/5Vjry6AisA='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 :root {
@@ -93,10 +94,6 @@ html, body {
   color: #b7b0a0;
   font-size: 13px;
   max-width: 740px;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 .hero-mechanic {
   margin: 0 0 12px 0;
@@ -262,6 +259,13 @@ html, body {
 .notice summary { cursor: pointer; font-weight: 600; }
 .notice ul { margin: 8px 0 0 0; padding-left: 18px; }
 .notice li { margin-bottom: 4px; overflow-wrap: anywhere; }
+.notice.glossary { border-color: var(--border-gold); }
+.glossary dl { margin: 8px 0 0 0; }
+.glossary dt { font-weight: 600; margin-top: 6px; }
+.glossary dd { margin: 0; color: var(--muted-foreground); }
+.author-notes { margin-top: 14px; font-size: 11.5px; color: var(--muted-foreground); }
+.author-notes summary { cursor: pointer; }
+.author-notes li { overflow-wrap: anywhere; }
 .dmg-row { padding: 8px 0; border-top: 1px solid #292620; font-size: 12.5px; line-height: 1.5; }
 .dmg-row:first-of-type { border-top: 0; }
 .dmg-meta { color: var(--muted-foreground); }
@@ -1258,7 +1262,19 @@ ul.clean li { margin-bottom: 5px; }
   }
   .pd-gloves, .pd-boots { width: 76px; }
   .pd-belt { height: 42px; }
+  .pd-slot { min-width: 0; }
+  .ep-row { flex-wrap: wrap; }
+  .ep-row-info { flex: 1 1 0; min-width: 0; }
+  .ep-row-stats { flex: 1 1 100%; justify-content: flex-start; min-width: 0; }
 }
+@media (max-width: 400px) {
+  .pd-grid { grid-template-columns: 60px 36px 68px 36px 60px; gap: 4px; }
+  .pd-gloves, .pd-boots { width: 66px; }
+}
+.start-here { border-color: var(--primary); }
+.start-here ul { margin: 6px 0 8px; }
+.stats-caption { font-size: 12px; color: var(--muted-foreground); margin: 0 0 6px; }
+.stage-change { font-size: 12.5px; margin-bottom: 8px; }
 /* Collapsible Equipment Priority Drawer */
 .ep-panel {
   background: linear-gradient(180deg, #131723 0%, #0d1019 100%);
@@ -1272,6 +1288,10 @@ ul.clean li { margin-bottom: 5px; }
   align-items: center;
   gap: 8px;
   cursor: pointer;
+}
+@media (max-width: 700px) {
+  .ep-head { flex-wrap: wrap; }
+  .ep-head .pd-hint { order: 3; flex-basis: 100%; }
 }
 .ep-title {
   font-size: 12.5px;
@@ -1522,6 +1542,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   margin: 24px auto;
 }
 .paste-box {
+  box-sizing: border-box;
   width: 100%;
   min-height: 112px;
   background: #090b12;
@@ -1593,21 +1614,24 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
 <div id="landingRoot" class="landing-wrap">
   <div class="card hero-card">
-    <h1 class="title" style="margin-bottom:6px;">PoE2 Patch 1.0 Interactive Build Viewer</h1>
+    <h1 class="title" style="margin-bottom:6px;">Path of Exile 2 Build Guides</h1>
     <p class="subtitle" style="margin-bottom:10px;max-width:100%;">
-      Zero-backend shareable viewer for <strong>poe2-theorycraft-mcp</strong>. Open any <code>#POE2VIEW1:</code> / <code>#POE2GUIDE1:</code> link or paste a code from Antigravity, Claude, ChatGPT, or Codex below.
+      What to take, what to wear and which buttons to press, for Patch 1.0. Pick a guide below.
     </p>
-    <textarea id="pasteInput" class="paste-box" placeholder="Paste a POE2GUIDE1:... or POE2VIEW1:... code (or a full agent share message)..."></textarea>
-    <div id="errBanner" class="err-banner"></div>
-    <div class="toolbar">
-      <button type="button" class="btn primary" id="btnOpenPaste">Open Interactive Guide</button>
-      <button type="button" class="btn" id="btnMakeLink">Copy Shareable Public Link</button>
-      <span class="toast" id="landingToast"></span>
-    </div>
   </div>
   <div class="card">
-    <div class="section-title">Featured Patch 1.0 Guides</div>
+    <div class="section-title">Guides</div>
     <div id="featuredGrid" class="featured-grid"></div>
+  </div>
+  <div class="card">
+    <div class="section-title">Open a Guide Someone Sent You</div>
+    <textarea id="pasteInput" class="paste-box" placeholder="Paste the code or the whole message. Codes start with POE2GUIDE1: or POE2VIEW1:"></textarea>
+    <div id="errBanner" class="err-banner"></div>
+    <div class="toolbar">
+      <button type="button" class="btn primary" id="btnOpenPaste">Open Guide</button>
+      <button type="button" class="btn" id="btnMakeLink">Copy Link to This Guide</button>
+      <span class="toast" id="landingToast"></span>
+    </div>
   </div>
 </div>
 
@@ -1615,18 +1639,10 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
 <script>
 (function() {
-  const GUIDE_MARKUP_TEMPLATE = "<div class=\"outer\">\n  <div class=\"card hero-card\">\n    <div class=\"hero\">\n      <div>\n        <h1 class=\"title\">__TITLE_ESC__</h1>\n        <p class=\"subtitle\">__SUBTITLE_ESC__</p>\n        __HERO_MECHANIC_HTML__\n        <div class=\"badges\">\n          <span class=\"badge accent\">Patch __PATCH_ESC__</span>\n          <span class=\"badge\">__CLASS_ESC__ &rarr; __ASC_ESC__</span>\n          <span class=\"badge\">Budget: __BUDGET_ESC__</span>\n          __PIVOT_BADGE__\n          __TAGS_HTML__\n        </div>\n      </div>\n      <div class=\"grade-box\">\n        <div class=\"grade-letter\">__GRADE_ESC__</div>\n        <div class=\"grade-sub\">__OVERALL_SCORE__ / 10 Feel</div>\n      </div>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn primary\" id=\"btnCopyPob\" type=\"button\">Copy PoB2 Code</button>\n      <button class=\"btn primary\" id=\"btnDownloadBuild\" type=\"button\">Save In-Game .build</button>\n      <button class=\"btn\" id=\"btnCopyPublicUrl\" type=\"button\">Copy Public Link</button>\n      <button class=\"btn\" id=\"btnShareAgent\" type=\"button\">Share to Agent (Copy POE2GUIDE1)</button>\n      <button class=\"btn\" id=\"btnResetProgress\" type=\"button\">Reset Checklists</button>\n      <span class=\"toast\" id=\"toastMsg\"></span>\n    </div>\n    <div class=\"share-drawer\" id=\"shareDrawer\">\n      <div style=\"font-size:11px;color:var(--muted-foreground);margin-bottom:4px;\">Paste this into any PoE2-MCP agent (or send to a friend) to load the full guide &amp; live PoB2 stages:</div>\n      <textarea class=\"share-textarea\" id=\"shareBox\" readonly></textarea>\n    </div>\n  </div>\n\n  <div class=\"card\">\n    <div class=\"section-title\" id=\"mainSectionTitle\">__MAIN_SECTION_TITLE__</div>\n    <div class=\"tabs\" id=\"stageTabs\"></div>\n    <div class=\"sec-pills\" id=\"sectionPills\"></div>\n    <div id=\"stageBody\"></div>\n  </div>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Build Feel Scorecard &amp; Gates</span>\n      <span class=\"fold-summary-meta\">\n        <span class=\"badge accent\">__GRADE_ESC__ (__OVERALL_SCORE__/10)</span>\n        <span>Click to expand radar &amp; playability gates &#9662;</span>\n      </span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div class=\"score-grid\">\n        <div class=\"radar-wrap\">__RADAR_SVG__</div>\n        <div class=\"bars-wrap\">__BARS_HTML__</div>\n      </div>\n      <div style=\"margin-top:8px;font-size:12px;color:var(--muted-foreground);\">__VERDICT_ESC__</div>\n      <div class=\"gates\">__GATES_HTML__</div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Deep Dive: Mechanics, Pros &amp; Cons</span>\n      <span class=\"fold-summary-meta\">Optional math &amp; tradeoffs &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <p style=\"margin:0 0 10px 0;font-size:12.5px;color:#c9c2b2;\">__OVERVIEW_ESC__</p>\n      <div class=\"two-col\">\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Mechanic Proof</h4>\n          <ul class=\"clean\">__MECH_LI__</ul>\n        </div>\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Pros &amp; Cons</h4>\n          <ul class=\"clean\">\n            __PROS_LI__\n            __CONS_LI__\n          </ul>\n        </div>\n      </div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>2-Minute In-Game Verification Tracker</span>\n      <span class=\"fold-summary-meta\">Optional mechanic checks &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div id=\"verifyList\"></div>\n    </div>\n  </details>\n  <div id=\"poe2HoverTip\" class=\"poe-tip\" aria-hidden=\"true\"></div>\n</div>";
+  const GUIDE_MARKUP_TEMPLATE = "<div class=\"outer\">\n  <div class=\"card hero-card\">\n    <div class=\"hero\">\n      <div>\n        <h1 class=\"title\">__TITLE_ESC__</h1>\n        <p class=\"subtitle\">__SUBTITLE_ESC__</p>\n        __HERO_MECHANIC_HTML__\n        <div class=\"badges\">\n          <span class=\"badge accent\">Patch __PATCH_ESC__</span>\n          <span class=\"badge\">__CLASS_ESC__ &rarr; __ASC_ESC__</span>\n          __BUDGET_HTML__\n          __PIVOT_BADGE__\n          __TAGS_HTML__\n        </div>\n      </div>\n      <div class=\"grade-box\">\n        <div class=\"grade-letter\" id=\"gradeLetter\"></div>\n        <div class=\"grade-sub\" id=\"gradeSub\"></div>\n      </div>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn primary\" id=\"btnCopyPob\" type=\"button\">Copy PoB2 Code</button>\n      <button class=\"btn primary\" id=\"btnDownloadBuild\" type=\"button\">Save In-Game .build</button>\n      <button class=\"btn\" id=\"btnCopyPublicUrl\" type=\"button\">Copy Public Link</button>\n      <button class=\"btn\" id=\"btnShareAgent\" type=\"button\">Copy for an AI Assistant</button>\n      <button class=\"btn\" id=\"btnResetProgress\" type=\"button\">Reset Checklists</button>\n      <span class=\"toast\" id=\"toastMsg\"></span>\n    </div>\n    <div class=\"share-drawer\" id=\"shareDrawer\">\n      <div style=\"font-size:11px;color:var(--muted-foreground);margin-bottom:4px;\">Paste this to an AI assistant that has the poe2-theorycraft tools. It loads the whole guide, so you can ask questions or change the build:</div>\n      <textarea class=\"share-textarea\" id=\"shareBox\" readonly></textarea>\n    </div>\n  </div>\n\n  <div class=\"card\">\n    <div class=\"section-title\" id=\"mainSectionTitle\">__MAIN_SECTION_TITLE__</div>\n    <div class=\"tabs\" id=\"stageTabs\"></div>\n    <div class=\"sec-pills\" id=\"sectionPills\"></div>\n    <div id=\"stageBody\"></div>\n  </div>\n\n  <details class=\"fold-card\" id=\"scoreCard\">\n    <summary>\n      <span id=\"scoreTitle\">How It Plays: Scores and Checks</span>\n      <span class=\"fold-summary-meta\">\n        <span class=\"badge accent\" id=\"scoreBadge\"></span>\n        <span>Show scores &#9662;</span>\n      </span>\n    </summary>\n    <div class=\"fold-inner\" id=\"scoreBody\"></div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>Deep Dive: Mechanics, Pros &amp; Cons</span>\n      <span class=\"fold-summary-meta\">Optional math &amp; tradeoffs &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <p style=\"margin:0 0 10px 0;font-size:12.5px;color:#c9c2b2;\">__OVERVIEW_ESC__</p>\n      <div class=\"two-col\">\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Mechanic Proof</h4>\n          <ul class=\"clean\">__MECH_LI__</ul>\n        </div>\n        <div class=\"subpanel\" style=\"margin-bottom:0;\">\n          <h4>Pros &amp; Cons</h4>\n          <ul class=\"clean\">\n            __PROS_LI__\n            __CONS_LI__\n          </ul>\n        </div>\n      </div>\n    </div>\n  </details>\n\n  <details class=\"fold-card\">\n    <summary>\n      <span>2-Minute In-Game Verification Tracker</span>\n      <span class=\"fold-summary-meta\">Optional mechanic checks &#9662;</span>\n    </summary>\n    <div class=\"fold-inner\">\n      <div id=\"verifyList\"></div>\n    </div>\n  </details>\n  <div id=\"poe2HoverTip\" class=\"poe-tip\" aria-hidden=\"true\"></div>\n</div>";
   const PUBLIC_BASE_URL = "https://2kew.github.io/poe2-theorycraft-mcp/";
+  const BUDGET_LABELS = {"league_start": "cheap, works on day one", "budget": "cheap", "mid_budget": "medium", "high_budget": "expensive", "mirror": "extremely expensive"};
   const CODE_RE = /POE2(GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)/;
-  const RADAR_AXES = [
-    ["clear_speed", "Clear"],
-    ["boss_dps", "Boss"],
-    ["survivability", "Defense"],
-    ["recovery_sustain", "Sustain"],
-    ["button_comfort", "Comfort"],
-    ["budget_accessibility", "Budget"]
-  ];
-
   let cachedTree = null;
   let cachedGems = null;
   let cachedItems = null;
@@ -1862,37 +1878,6 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return { treeDb: t, gemDb: g, itemDb: it };
   }
 
-  function buildRadarSvg(scores) {
-    const cx = 160, cy = 110, r = 68, n = RADAR_AXES.length;
-    const rings = [0.25, 0.5, 0.75, 1.0].map(frac => {
-      const pts = [];
-      for (let i = 0; i < n; i++) {
-        const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
-        pts.push((cx + r * frac * Math.cos(ang)).toFixed(1) + "," + (cy + r * frac * Math.sin(ang)).toFixed(1));
-      }
-      return '<polygon points="' + pts.join(" ") + '" fill="none" stroke="var(--border)" stroke-width="1" opacity="0.65"/>';
-    });
-    const spokes = [], labels = [], dataPts = [], dots = [];
-    RADAR_AXES.forEach(([key, label], i) => {
-      const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
-      spokes.push('<line x1="' + cx + '" y1="' + cy + '" x2="' + (cx + r * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r * Math.sin(ang)).toFixed(1) + '" stroke="var(--border)" stroke-width="1" opacity="0.65"/>');
-      const val = Number((scores && scores[key] && scores[key].score) || 0);
-      const frac = Math.max(0.05, Math.min(1.0, val / 10.0));
-      const dx = (cx + r * frac * Math.cos(ang)).toFixed(1);
-      const dy = (cy + r * frac * Math.sin(ang)).toFixed(1);
-      dataPts.push(dx + "," + dy);
-      dots.push('<circle cx="' + dx + '" cy="' + dy + '" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>');
-      const lx = (cx + (r + 14) * Math.cos(ang)).toFixed(1);
-      const ly = (cy + (r + 16) * Math.sin(ang) + 4).toFixed(1);
-      const anchor = Math.cos(ang) > 0.35 ? "start" : (Math.cos(ang) < -0.35 ? "end" : "middle");
-      labels.push('<text x="' + lx + '" y="' + ly + '" text-anchor="' + anchor + '" fill="var(--foreground)" font-size="11" font-weight="600">' + escHtml(label) + ' ' + val.toFixed(1) + '</text>');
-    });
-    return '<svg viewBox="0 0 320 220" width="320" height="220" role="img" aria-label="Build feel radar">' +
-      rings.join("") + spokes.join("") +
-      '<polygon points="' + dataPts.join(" ") + '" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>' +
-      dots.join("") + labels.join("") + '</svg>';
-  }
-
   function computeConnectedOrder(allocIds, adjMap, startId, prevOrder, authoredOrder, nodeMapById, deferredIds) {
     const allocSet = new Set(allocIds.map(Number));
     if (!allocSet.size) return [];
@@ -2009,7 +1994,15 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return order;
   }
 
-  async function buildTreePayloadForSpec(spec, treeDb) {
+  async function buildTreePayloadForSpec(spec, fullTree) {
+    const forClass = part => Object.assign({}, part, { nodes: (part.nodes || []).map(r => {
+      const own = r[7] && r[7].cls && r[7].cls[spec.base_class];
+      return own ? [r[0], r[1], r[2], r[3], own[0], own[1], own[2] >= 0 ? own[2] : r[6], r[7]] : r;
+    }) });
+    const treeDb = Object.assign({}, fullTree, {
+      main: forClass(fullTree.main),
+      ascendancies: Object.fromEntries(Object.entries(fullTree.ascendancies || {}).map(([name, part]) => [name, forClass(part)]))
+    });
     const mainNodesById = new Map();
     const mainAdjMap = new Map();
     (treeDb.main.nodes || []).forEach(r => { mainNodesById.set(r[0], r); mainAdjMap.set(r[0], []); });
@@ -2172,21 +2165,13 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return String(v).trim();
   }
 
-  // The stored scorecard calls its input "effective DPS", but it can be a different PoB2 metric from the stage panel.
-  function alignDpsLabel(text) {
-    return plainText(text).replace(/\beffective DPS\b/gi, "PoB2 scorecard DPS");
-  }
-
   // Rotations may be one string, a list of strings, or a list of objects limited to certain stages.
   function normalizeHowToPlay(raw, stages) {
     const htp = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
-    const labels = {};
-    (stages || []).filter(Boolean).forEach(st => { labels[String(st.stage_id)] = plainText(st.label) || String(st.stage_id); });
     const toSteps = (v) => (Array.isArray(v) ? v : [v]).map(step => {
       if (!step || typeof step !== "object" || Array.isArray(step)) return plainText(step);
-      const scope = [].concat(step.stages || step.stage || []).map(s => labels[String(s)] || plainText(s)).filter(Boolean);
-      const prefix = (scope.length ? "[" + scope.join(", ") + " only] " : "") + (step.optional === true ? "[Optional] " : "");
-      return { skill: plainText(step.skill), weapon_set: plainText(step.weapon_set), detail: prefix + plainText(step.detail) };
+      const scope = [].concat(step.stages || step.stage || []).map(plainText).filter(Boolean); // an unknown stage hides the step instead of showing it everywhere
+      return { skill: plainText(step.skill), weapon_set: plainText(step.weapon_set), detail: plainText(step.detail), stages: scope, optional: step.optional === true };
     }).filter(step => typeof step === "string" ? step : (step.skill || step.detail));
     return {
       mapping: toSteps(htp.mapping),
@@ -2210,16 +2195,24 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         variant: plainText(p.variant),
         enemy: plainText(p.enemy),
         assumptions: (Array.isArray(p.assumptions) ? p.assumptions : [p.assumptions]).map(plainText).filter(Boolean),
-        method: plainText(p.method)
+        method: plainText(p.method),
+        total_damage: p.total_damage
       };
     });
+    const gaps = (Array.isArray(st.damage_gaps) ? st.damage_gaps : []).filter(isObj).map(g => ({
+      mechanic: plainText(g.mechanic) || "Unnamed mechanic",
+      effect: plainText(g.effect),
+      handled: plainText(g.handled),
+      counted_in: plainText(g.counted_in),
+      adds: g.adds
+    }));
     const upkeep = (Array.isArray(st.mechanic_upkeep) ? st.mechanic_upkeep : []).filter(isObj).map(u => ({
       mechanic: plainText(u.mechanic) || "Unnamed mechanic",
       source: plainText(u.source),
       action: plainText(u.action) || "action not stated",
       when: plainText(u.when)
     }));
-    return Object.assign({}, st, { damage_profiles: profiles, mechanic_upkeep: upkeep, simulation_only: st.simulation_only === true });
+    return Object.assign({}, st, { damage_profiles: profiles, mechanic_upkeep: upkeep, damage_gaps: gaps, simulation_only: st.simulation_only === true });
   }
 
   function normalizeFindings(raw) {
@@ -2230,7 +2223,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       severity: f.severity === "error" ? "error" : "warning",
       code: plainText(f.code),
       path: plainText(f.path),
-      message: plainText(f.message)
+      message: plainText(f.message),
+      ...(f.player === undefined ? {} : { player: plainText(f.player) })
     }));
   }
 
@@ -2282,6 +2276,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   let mainAdj = new Map();
   let ascAdj = new Map();
   let screenNodes = [];
+  let treeEditing = false;
 
   // Load real PoE2 sprite sheets (frame.webp, skills.webp, class medallion, group-background.webp)
   const ASSETS = DATA.treeAssets || {};
@@ -2511,6 +2506,21 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  // "Both Sets" only says something when another skill is tied to one set.
+  const usesSets = DATA.stages.some(s => (s.skills || []).some(sk => /[12]/.test(String(sk.weapon_set || ""))));
+
+  // A gem picture that does not load gives way to its coloured dot.
+  document.addEventListener("error", ev => {
+    const img = ev.target;
+    if (!img.classList || !img.classList.contains("gem-art-img")) return;
+    if (img.nextElementSibling) img.nextElementSibling.style.display = "inline-block";
+    img.remove();
+  }, true);
+
+  // Shared codes are written by strangers, so a rarity is one of these words or nothing.
+  const RARITIES = ["normal", "magic", "rare", "unique", "empty"];
+  const rarityOf = r => { const low = String(r || "").toLowerCase(); return RARITIES.includes(low) ? low : "rare"; };
 
   function renderTabs() {
     const copyBtn = document.getElementById("btnCopyPob");
@@ -3345,7 +3355,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const url = (gm && gm.iconUrl) || "";
     if (url) {
       return '<span class="gem-art-wrap ' + clr + '">' +
-        '<img class="gem-art-img" src="' + esc(url) + '" alt="' + esc(rawGem) + '" onerror="this.style.display=String.fromCharCode(110,111,110,101);if(this.nextElementSibling)this.nextElementSibling.style.display=String.fromCharCode(105,110,108,105,110,101,45,98,108,111,99,107);">' +
+        '<img class="gem-art-img" src="' + esc(url) + '" alt="' + esc(rawGem) + '">' +
         '<span class="sock-dot ' + clr + '" style="display:none;"></span>' +
       '</span>';
     }
@@ -3368,7 +3378,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       ].filter(Boolean).join(" ");
       const artBox = '<div class="gem-detail-art">' +
         (gm.iconUrl
-          ? '<img class="gem-art-img" src="' + esc(gm.iconUrl) + '" alt="' + esc(rawGem) + '" onerror="this.remove()">'
+          ? '<img class="gem-art-img" src="' + esc(gm.iconUrl) + '" alt="' + esc(rawGem) + '">'
           : '<span class="sock-dot c-' + (gm.color || "hyb") + '"></span>') +
       '</div>';
       htmlOut =
@@ -3449,10 +3459,28 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         }
       }
       hoverPathIds = [];
+      selectNode(node);
+    };
+    const selectNode = node => {
       selectedNodeId = node.id;
       drawTree();
       updateNodeInspector(node.id);
     };
+    const showNodeTip = (node, x, y) => {
+      if (!tipEl) return;
+      tipEl.innerHTML = formatPoE2TooltipHtml(node, getActiveTreeState(), hoverPathIds);
+      const W = canvas.clientWidth || 760;
+      const H = canvas.clientHeight || 540;
+      tipEl.style.display = "block";
+      const tw = tipEl.offsetWidth || 260;
+      const th = tipEl.offsetHeight || 110;
+      tipEl.style.left = clamp(x + 16, 8, Math.max(8, W - tw - 8)) + "px";
+      tipEl.style.top = clamp(y + 14, 8, Math.max(8, H - th - 8)) + "px";
+    };
+    document.getElementById("btnTreeEdit")?.addEventListener("click", () => {
+      treeEditing = !treeEditing;
+      renderStage(false);
+    });
 
     let drag = { active: false, moved: false, btn: 0, sx: 0, sy: 0, cx: 0, cy: 0 };
     canvas.addEventListener("pointerdown", e => {
@@ -3464,7 +3492,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     canvas.addEventListener("contextmenu", e => {
       e.preventDefault();
       const { node } = hitTest(e.clientX, e.clientY);
-      if (node) toggleNodeAllocation(node, true);
+      if (node && treeEditing) toggleNodeAllocation(node, true);
     });
     canvas.addEventListener("pointermove", e => {
       if (drag.active) {
@@ -3483,30 +3511,25 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       if (nextHover !== hoveredNodeId) {
         hoveredNodeId = nextHover;
         const st = getActiveTreeState();
-        hoverPathIds = (node && !st.activeSet.has(node.id))
+        hoverPathIds = (treeEditing && node && !st.activeSet.has(node.id))
           ? findShortestTreePath(node.id, st)
           : [];
         drawTree();
       }
       if (node && tipEl) {
-        const st = getActiveTreeState();
-        tipEl.innerHTML = formatPoE2TooltipHtml(node, st, hoverPathIds);
-        const W = canvas.clientWidth || 760;
-        const H = canvas.clientHeight || 540;
-        tipEl.style.display = "block";
-        const tw = tipEl.offsetWidth || 260;
-        const th = tipEl.offsetHeight || 110;
-        tipEl.style.left = clamp(x + 16, 8, Math.max(8, W - tw - 8)) + "px";
-        tipEl.style.top = clamp(y + 14, 8, Math.max(8, H - th - 8)) + "px";
+        showNodeTip(node, x, y);
       } else if (tipEl) {
         tipEl.style.display = "none";
       }
     });
     const endDrag = e => {
       if (drag.active && !drag.moved) {
-        const { node } = hitTest(e.clientX, e.clientY);
-        if (node) {
+        const { node, x, y } = hitTest(e.clientX, e.clientY);
+        if (node && treeEditing) {
           toggleNodeAllocation(node, false);
+        } else if (node) {
+          selectNode(node);
+          showNodeTip(node, x, y);
         } else {
           selectedNodeId = null;
           drawTree();
@@ -3520,8 +3543,9 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       canvas.classList.remove("dragging");
     };
     canvas.addEventListener("pointerup", endDrag);
-    canvas.addEventListener("pointerleave", () => {
+    canvas.addEventListener("pointerleave", e => {
       drag.active = false;
+      if (e.pointerType === "touch") return; // lifting the finger must not close what it just opened
       hoveredNodeId = null;
       hoverPathIds = [];
       canvas.classList.remove("dragging");
@@ -3705,6 +3729,18 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return null;
   }
 
+  // The item classes a recommendation names, by base ("Antler Focus (Lv 10), if you stop dual wielding") or just by kind ("any Focus").
+  const ITEM_CLASSES = new Set(Object.values(ITEM_META).map(m => m && m.itemClass).filter(Boolean));
+  function classesNamedIn(text) {
+    const byBase = [];
+    for (const part of String(text || "").split(/\s*(?:\u2192|->|[,;/([+\u00d7]|\bor\b|\bonly\b|\bx\d)\s*/i)) {
+      const hit = ITEM_META[part.trim().toLowerCase()];
+      if (hit && hit.itemClass) byBase.push(hit.itemClass);
+    }
+    const words = " " + String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
+    return byBase.length ? byBase : [...ITEM_CLASSES].filter(c => words.includes(" " + c.toLowerCase() + " "));
+  }
+
   function buildItemTipHtml(item) {
     if (!item) return "";
     const eq = item.eq || null;
@@ -3797,90 +3833,100 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       );
     }
 
-    blocks.push('<div class="poe-tip-trade-hint">&#9878; Click item to search similar on PoE2 Trade</div>');
+    if (buildPoE2TradeUrl(item)) {
+      const search = (eq && eq.trade) || {};
+      const budget = search.weights && Number(search.max);
+      blocks.push('<div class="poe-tip-trade-hint">&#9878; ' + (budget
+        ? "Click for the best on PoE2 Trade for up to " + budget + " Exalted. Other bases are fine too"
+        : "Click for the best matches on PoE2 Trade") + ' (log in there first)</div>');
+    }
     return headHtml + '<div class="poe-tip-body">' + blocks.join("") + '</div>';
   }
 
+  // Guides come from share codes, so an author's link is only used when it opens a search on the official trade site.
+  function safeTradeUrl(raw) {
+    let url;
+    try { url = new URL(String(raw || "")); } catch (err) { return ""; }
+    const host = url.hostname === "www.pathofexile.com" || url.hostname === "pathofexile.com";
+    const ok = url.protocol === "https:" && host && !url.port && !url.username && !url.password && url.pathname.startsWith("/trade2/search/");
+    return ok ? url.href : "";
+  }
+
+  // The highest level requirement the stage's character can meet, or 0 when the guide does not say.
+  function stageLevel(stage) {
+    const live = Number((((stage || {}).live_stats || {}).character || {}).level || 0);
+    if (live > 0) return live;
+    const stored = Math.max(0, ...Object.values(stage.trade_searches || {}).map(s => Number((s || {}).lvl) || 0));
+    if (stored > 0) return stored;
+    const named = (String(stage.level_range || "").match(/\d+/g) || []).map(Number).filter(n => n <= 100);
+    return Math.max(0, ...named);
+  }
+
+  // Publishing measures what each stat is worth on this build and stores one search per item in trade_searches.
+  // Guides without them can only be searched by name or item type.
   function buildPoE2TradeUrl(item) {
     if (!item) return "";
-    if (item.gp && item.gp.trade_url) return item.gp.trade_url;
-    const league = DATA.tradeLeague || "Conquerors of Wraeclast";
-    const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(league);
-    const q = { status: { option: "online" }, filters: {} };
+    const own = safeTradeUrl(item.gp && item.gp.trade_url);
+    if (own) return own;
+    if (item.otherKind) return ""; // nothing was measured for it, and a search by type alone finds poor items
+    const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(DATA.tradeLeague);
+    const lvl = stageLevel(DATA.stages[activeIdx] || {});
+    const cap = lvl > 0 && lvl < 100 ? { lvl } : {};
+    const link = s => baseUrl + "?q=" + encodeURIComponent(JSON.stringify(tradeQuery({ ...cap, ...s })));
 
-    const uniqueName = (item.rarity === "unique")
-      ? ((item.eq && item.eq.r === "unique" && item.eq.n) || (item.gp && item.gp.unique_option) || item.displayName || "")
-      : "";
+    const wanted = (item.gp && item.gp.unique_option) || "";
+    const measured = item.eq && item.eq.trade;
+    // The priority list can name a unique the build does not wear yet. Search that, not the worn item.
+    if (measured && (!wanted || item.rarity !== "unique" || item.eq.r === "unique")) return link(measured);
+
+    const uniqueName = (item.rarity === "unique") ? ((item.eq && item.eq.r === "unique" && item.eq.n) || wanted || item.displayName || "") : "";
     if (uniqueName) {
-      q.name = uniqueName;
-      return baseUrl + "?q=" + encodeURIComponent(JSON.stringify({ query: q, sort: { price: "asc" } }));
+      // Older guides list alternatives in one field, such as "Snakebite / Darkray Vectors (budget)".
+      return link({ name: ITEM_META[uniqueName.toLowerCase()] ? uniqueName : uniqueName.split(/[,/(]/)[0].trim() });
     }
+    const slotTxt = String(item.slotLabel || (item.gp && item.gp.slot) || item.key || "").toLowerCase();
+    const cats = [["helm", "armour.helmet"], ["body", "armour.chest"], ["chest", "armour.chest"], ["glove", "armour.gloves"],
+      ["boot", "armour.boots"], ["amulet", "accessory.amulet"], ["ring", "accessory.ring"], ["belt", "accessory.belt"]];
+    const cat = cats.find(c => slotTxt.includes(c[0]));
+    const s = {};
+    if (cat) s.category = cat[1];
+    else if (ITEM_META[String(item.baseName || "").toLowerCase()]) s.type = item.baseName;
+    else s.category = slotTxt.includes("jewel") ? "jewel" : "weapon";
+    return link(s);
+  }
 
-    const slotTxt = String((item.gp && item.gp.slot) || item.slotLabel || item.key || "").toLowerCase();
-    const baseTxt = String(item.baseName || (item.gp && item.gp.target_base) || "").trim();
-    const bLow = baseTxt.toLowerCase();
-    let cat = "";
-    if (slotTxt.includes("jewel")) cat = "jewel";
-    else if (slotTxt.includes("flask")) cat = "flask";
-    else if (slotTxt.includes("charm")) cat = "charm";
-    else if (slotTxt.includes("helm")) cat = "armour.helmet";
-    else if (slotTxt.includes("body") || slotTxt.includes("chest") || slotTxt.includes("armour")) cat = "armour.chest";
-    else if (slotTxt.includes("glove")) cat = "armour.gloves";
-    else if (slotTxt.includes("boot")) cat = "armour.boots";
-    else if (slotTxt.includes("amulet")) cat = "accessory.amulet";
-    else if (slotTxt.includes("ring")) cat = "accessory.ring";
-    else if (slotTxt.includes("belt")) cat = "accessory.belt";
-    else if (bLow.includes("dagger") || bLow.includes("blade") || bLow.includes("knife") || bLow.includes("cinquedea") || bLow.includes("kris") || bLow.includes("dirk")) cat = "weapon.dagger";
-    else if (bLow.includes("bow")) cat = "weapon.bow";
-    else if (bLow.includes("quiver")) cat = "armour.quiver";
-    else if (bLow.includes("wand")) cat = "weapon.wand";
-    else if (bLow.includes("staff")) cat = "weapon.staff";
-    else if (bLow.includes("shield") || bLow.includes("buckler")) cat = "armour.shield";
-    else if (slotTxt.includes("mainhand") || slotTxt.includes("offhand") || slotTxt.includes("weapon")) cat = "weapon.dagger";
+  // The last stage's links chase the guide's own items. Every earlier stage's links are open to other bases.
+  function tradeNote(stage) {
+    const searches = Object.values(stage.trade_searches || {}).filter(s => s && s.weights);
+    if (!searches.length) return "Trade links need you logged in to pathofexile.com";
+    const budget = Math.max(0, ...searches.map(s => Number(s.max) || 0));
+    return (budget
+      ? "The bases named here are the goal, not a must. Trade links show the best items of any base for up to " + budget + " Exalted each. Change the price there to fit your budget."
+      : "Trade links look for the guide's own items, best first and at any price.")
+      + " Log in to pathofexile.com first.";
+  }
 
-    if (cat) {
-      q.filters.type_filters = { filters: { category: { option: cat } } };
+  // Expand a stored search (see trade_search.py) into the trade site's own format.
+  function tradeQuery(s) {
+    const atLeast = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { min: v }]));
+    const query = { status: { option: "securable" }, filters: {}, stats: [] };
+    if (s.name) query.name = s.name;
+    if (s.type) query.type = s.type;
+    const kind = s.name ? {} : { rarity: { option: "nonunique" } };
+    if (s.category) kind.category = { option: s.category };
+    query.filters.type_filters = { filters: kind };
+    if (s.lvl) query.filters.req_filters = { filters: { lvl: { max: s.lvl } } };
+    if (s.max) query.filters.trade_filters = { filters: { price: { max: s.max } } };
+    if (s.equipment) query.filters.equipment_filters = { filters: atLeast(s.equipment) };
+    if (s.weights) {
+      query.stats.push({ type: "weight", value: { min: s.min }, filters: s.weights.split(" ").map(w => {
+        const [id, weight] = w.split(":");
+        return { id: id[0] === "i" ? "implicit.stat_" + id.slice(1) : "explicit.stat_" + id, value: { weight: Number(weight) } };
+      }) });
     }
-    if ((cat === "jewel" || cat === "charm" || cat === "flask") && baseTxt && !baseTxt.includes("/") && !baseTxt.includes("+")) {
-      q.type = baseTxt;
-    }
-
-    // Map priority stats + equipped mod hints to verified PoE2 Trade2 stat filter IDs
-    const statBlob = (
-      ((item.gp && item.gp.priority_stats) || []).join(" | ") + " | " +
-      ((item.eq && item.eq.mods) || []).slice(0, 4).join(" | ")
-    ).toLowerCase();
-    const statRules = [
-      [/melee\s*skill|\+\d*\s*melee/i, "explicit.stat_9187492", null],
-      [/projectile\s*skill/i, "explicit.stat_1202301673", null],
-      [/movement\s*speed|\bms\b/i, "pseudo.pseudo_increased_movement_speed", { min: 25 }],
-      [/chaos\s*res/i, "explicit.stat_2923486259", { min: 15 }],
-      [/ele\s*res|elemental\s*res|fire\s*res|cold\s*res|lightning\s*res|resists/i, "pseudo.pseudo_total_elemental_resistance", { min: 45 }],
-      [/maximum\s*life|\blife\b/i, "pseudo.pseudo_total_life", { min: 70 }],
-      [/flat\s*phys|added\s*.*phys|physical\s*damage\s*to\s*attack/i, "explicit.stat_3032590688", null],
-      [/impale/i, "explicit.stat_859094198", null],
-      [/projectile\s*damage/i, "explicit.stat_1839076647", null],
-      [/crit.*damage|crit.*bonus|crit.*multi/i, "explicit.stat_3556824919", null],
-      [/crit.*chance|local\s*crit/i, "explicit.stat_587431675", null],
-      [/attack\s*speed|\bas\b/i, cat.startsWith("weapon.") ? "explicit.stat_210067635" : "explicit.stat_681332047", null],
-      [/\bspirit\b/i, "explicit.stat_3981240776", null],
-    ];
-    const filters = [];
-    const usedIds = new Set();
-    statRules.forEach(([re, sid, val]) => {
-      if (re.test(statBlob) && !usedIds.has(sid) && filters.length < 5) {
-        usedIds.add(sid);
-        const f = { id: sid, disabled: false };
-        if (val && cat !== "jewel" && cat !== "flask" && cat !== "charm") f.value = val;
-        filters.push(f);
-      }
-    });
-    if (filters.length >= 2) {
-      q.stats = [{ type: "count", value: { min: Math.min(2, filters.length) }, filters }];
-    } else if (filters.length === 1) {
-      q.stats = [{ type: "and", filters }];
-    }
-    return baseUrl + "?q=" + encodeURIComponent(JSON.stringify({ query: q, sort: { price: "asc" } }));
+    const needed = Object.entries(s.stats || {});
+    if (needed.length) query.stats.push({ type: "and", filters: needed.map(([id, min]) => ({ id, value: { min } })) });
+    return { query, sort: s.weights ? { "statgroup.0": "desc" } : { price: "asc" } };
   }
 
   function detectSkillWeaponSet(sk) {
@@ -3955,18 +4001,33 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         bossSteps.push({ skill: mains[0].gems[0], weapon_set: detectSkillWeaponSet(mains[0]) === 2 ? "Set 2" : "Set 1", detail: mains[0].notes || ("Execute boss damage with " + mains[0].gems[0] + ".") });
       }
     }
+    // A step can be limited to some stages (by id or label). Show only what the open stage has.
+    const inStage = (step) => {
+      const scope = [].concat((step && (step.stages || step.stage)) || []).map(s => String(s).trim().toLowerCase());
+      return !scope.length || scope.includes(String(st.stage_id || "").toLowerCase()) || scope.includes(String(st.label || "").toLowerCase());
+    };
+    mapSteps = mapSteps.filter(inStage);
+    bossSteps = bossSteps.filter(inStage);
     if (!mapSteps.length && !bossSteps.length) return "";
+
+    // Weapon set labels only help when the build really swaps.
+    const setOf = (step) => { const m = /[12]/.exec(String((step && step.weapon_set) || "")); return m ? m[0] : ""; };
+    const swaps = [...mapSteps, ...bossSteps].some(s => setOf(s) === "2");
+    const setPill = (steps) => {
+      const order = steps.map(setOf).filter((s, i, all) => s && all.indexOf(s) === i);
+      if (!swaps || !order.length) return "";
+      return '<span class="ws-pill ws-' + order[order.length - 1] + '">' + order.map(s => "Set " + s).join(" &rarr; ") + '</span>';
+    };
 
     const renderStepList = (arr) => arr.map((step, i) => {
       const sObj = (typeof step === "string") ? { detail: step } : (step || {});
       const gName = sObj.skill || "";
-      const scope = [].concat(sObj.stages || sObj.stage || []).map(s => ((DATA.stages || []).find(x => x.stage_id === s) || {}).label || String(s));
-      const stepNote = (scope.length ? "[" + scope.join(", ") + " only] " : "") + (sObj.optional === true ? "[Optional] " : "");
+      const stepNote = (sObj.optional === true && !/^\W*optional/i.test(sObj.detail || "")) ? "[Optional] " : "";
       const gm = gName ? (GEM_META[gName] || { color: "hyb" }) : null;
       const wsRaw = String(sObj.weapon_set || "").toLowerCase();
       const wsBadge = /1/.test(wsRaw)
         ? '<span class="ws-pill ws-1">Set 1</span>'
-        : (/2/.test(wsRaw) ? '<span class="ws-pill ws-2">Set 2</span>' : (wsRaw ? '<span class="ws-pill ws-both">' + esc(sObj.weapon_set) + '</span>' : ''));
+        : (/2/.test(wsRaw) ? '<span class="ws-pill ws-2">Set 2</span>' : (wsRaw && usesSets ? '<span class="ws-pill ws-both">' + esc(sObj.weapon_set) + '</span>' : ''));
       const gemBtn = gName
         ? '<button type="button" class="gem-socket sm-pick c-' + (gm.color || "hyb") + '" data-gem="' + esc(gName) + '">' + renderGemArtHtml(gName, gm) + '<span>' + esc(gName) + '</span></button>'
         : '';
@@ -3987,11 +4048,11 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       '<h4>How to Play &mdash; Mapping &amp; Bossing Rotations</h4>' +
       '<div class="htp-grid">' +
         '<div class="htp-col htp-map">' +
-          '<div class="htp-col-head"><span class="htp-col-title">Mapping Rotation</span><span class="ws-pill ws-1">Weapon Set 1</span></div>' +
+          '<div class="htp-col-head"><span class="htp-col-title">Mapping Rotation</span>' + setPill(mapSteps) + '</div>' +
           '<div class="htp-steps">' + renderStepList(mapSteps) + '</div>' +
         '</div>' +
         '<div class="htp-col htp-boss">' +
-          '<div class="htp-col-head"><span class="htp-col-title">Boss Damage Rotation</span><span class="ws-pill ws-2">Set 1 &rarr; Set 2 Burst</span></div>' +
+          '<div class="htp-col-head"><span class="htp-col-title">Boss Damage Rotation</span>' + setPill(bossSteps) + '</div>' +
           '<div class="htp-steps">' + renderStepList(bossSteps) + '</div>' +
         '</div>' +
       '</div>' +
@@ -4114,8 +4175,9 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   }
 
   function renderPdSlotHtml(item, extraCls, regKey) {
+    item.rarity = rarityOf(item.rarity);
     hoverRegistry[regKey] = item;
-    const rCls = "r-" + (item.rarity || "empty");
+    const rCls = "r-" + item.rarity;
     const artHtml = item.iconUrl
       ? '<img src="' + esc(item.iconUrl) + '" alt="' + esc(item.displayName) + '">'
       : '<span class="pd-fallback">' + esc(item.slotLabel) + '</span>';
@@ -4130,6 +4192,16 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   }
   function hasDps(n) { return typeof n === "number" && isFinite(n) && n > 0; }
   function fmtDps(n) { return hasDps(n) ? fmtNum(n) : "Not modeled"; }
+  // A positive number or [low, high]; anything else is unknown.
+  function dmgRange(v) {
+    const r = Array.isArray(v) ? v : [v, v];
+    return r.length === 2 && r.every(hasDps) && r[0] <= r[1] ? r : null;
+  }
+  function fmtRange(v) {
+    const r = dmgRange(v);
+    const show = n => n < 10 ? String(Number(n.toPrecision(2))) : fmtNum(n);
+    return !r ? "" : show(r[0]) === show(r[1]) ? show(r[0]) : show(r[0]) + " to " + show(r[1]);
+  }
   const DMG_KEYS = [["ordinary", "Ordinary"], ["buffed", "Buffed"], ["rotation", "Rotation"]];
 
   function getDamageProfiles(st) {
@@ -4142,10 +4214,10 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     if (!rows.length) return "";
     return '<div class="subpanel"><h4>Damage Estimates</h4>' + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
-      return '<div class="dmg-row"><strong>' + label + ': ' + fmtDps(p.dps) + (hasDps(p.dps) ? ' DPS' : '') + '</strong>' +
+      return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
-        '<div class="dmg-meta">Assumes: ' + esc(asList(p.assumptions).join("; ") || "not stated") + '</div>' +
-        '<div class="dmg-meta">Method: ' + esc(p.method || "not stated") + '</div></div>';
+        (asList(p.assumptions).length ? '<div class="dmg-meta">Assumes: ' + esc(asList(p.assumptions).join("; ")) + '</div>' : '') +
+        (p.method ? '<div class="dmg-meta">Method: ' + esc(p.method) + '</div>' : '') + '</div>';
     }).join("") + '</div>';
   }
 
@@ -4158,8 +4230,80 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     ).join("") + '</div>';
   }
 
+  function renderGapsHtml(st) {
+    const rows = Array.isArray(st.damage_gaps) ? st.damage_gaps : [];
+    if (!rows.length) return "";
+    // The counted/not counted line comes from the checked fields, so the text next to it cannot contradict it unnoticed.
+    const figures = st.damage_profiles || {};
+    const figureOf = g => dmgRange(g.adds) && DMG_KEYS.find(([k]) => k === g.counted_in && figures[k] && (hasDps(figures[k].dps) || dmgRange(figures[k].total_damage)));
+    const list = (title, some) => !some.length ? "" : '<div class="dmg-row"><strong>' + title + '</strong></div>' + some.map(g => {
+      const figure = figureOf(g);
+      return '<div class="dmg-row"><strong>' + esc(g.mechanic) + '</strong>: ' + esc(g.effect) + '<div class="dmg-meta">' +
+        (figure ? '<strong>About ' + fmtRange(g.adds) + ' of the ' + figure[1] + ' figure.</strong> ' : '') + esc(g.handled) + '</div></div>';
+    }).join("");
+    return '<div class="subpanel"><h4>Damage Path of Building Does Not Count</h4>' +
+      list("Estimated and included above", rows.filter(figureOf)) + list("Not included in any number above", rows.filter(g => !figureOf(g))) + '</div>';
+  }
+
+  const GLOSSARY = [["Skill Gem", "An attack or spell you can use. You find an Uncut Skill Gem, use it, and pick a skill from the list. The level of the uncut gem is the level of the skill."], ["Support Gem", "An upgrade placed in the sockets of one Skill Gem. It changes that skill only and is not a button."], ["Spirit", "A fixed budget for skills that stay switched on. It does not drain in a fight. Each of these skills keeps part of it for as long as it is on."], ["Passive tree", "The big web of bonuses. You get one point per level and more from quests. Type a name from this guide into its search box to find it."], ["Ascendancy", "A specialisation of your class with its own small tree. You unlock it by finishing your first Trial of Ascendancy."], ["Weapon Set", "You can wear two sets of weapons and tie skills to one of them. The game swaps to the right set when you use the skill."], ["Flask and Charm", "Flasks refill life or mana when you press their key, and recharge as you kill. Charms go off by themselves, for example when you get frozen."], ["Resistance", "Cuts fire, cold, lightning or chaos damage, normally up to 75%. The game lowers it as you get further, so keep finding more on your gear."], ["Energy Shield", "A second health bar that is used up before life. It comes back when you have not been hit for a moment."], ["Dodge roll", "The quick roll that gets you out of the way of attacks. Use it when a boss winds up a big hit."], ["DPS", "Damage per second. Useful for comparing two setups, not a promise of what you will see in a fight."]];
+  const SCORE_AXES = [["clear_speed", "Clear"], ["bossing", "Bossing"], ["survivability", "Tank"], ["button_comfort", "Comfort"], ["sustain", "Sustain"], ["swap_smoothness", "Swap"]];
+  const FIRST_STEPS = [["Learn a skill", "Right-click an Uncut Skill Gem in your inventory (I) and choose the skill. Then open the skills panel (G) and make sure the skill is on one of your action buttons."], ["Make a skill stronger", "Right-click an uncut gem of a higher level and choose the skill you already have. The skill goes up to that level. You do not need a second copy."], ["Add a support", "Right-click an Uncut Support Gem and choose the support. Put it in one of the small sockets next to the skill in the skills panel (G), not in your gear. Each skill starts with two of these sockets. Jeweller's Orbs add more."], ["Switch on an always-on skill", "Find it in the skills panel (G) and right-click it. If it will not switch on, you need more free Spirit. The campaign bosses that give Spirit are named in the steps."], ["Spend passive points", "Open the passive tree (P). A point can only go next to one you already have, so walk towards the names in this guide. On the small Attribute points, choose the attribute your next gem or item asks for. The Hooded One in town takes points back for gold."], ["Choose an Ascendancy", "A quest in Act 2 leads to your first Trial of Ascendancy. Finish the trial and use the altar at the end. If you fail, you can try again."], ["Judge an item", "For a weapon, compare the damage per second shown on it. For armour, look for life and for the resistance that is furthest below 75%. Your resistances are on the character sheet (C)."], ["Open your first map", "After the campaign, put a Waystone into the Map Device and pick a map next to where you are on the Atlas. Start with the lowest tier you have."], ["Keys", "On a PC, Space rolls, 1 drinks the life flask and 2 the mana flask unless you changed them. The options menu lists every key."]];
+
+  // Each stage has its own scorecard: a level 5 player must not be told that the endgame version is too weak.
+  const stageAudit = st => (st.feel_audit && st.feel_audit.scores) ? st.feel_audit : (DATA.scorecard || {});
+
+  function radarSvg(scores) {
+    const cx = 160, cy = 110, r = 68, n = SCORE_AXES.length;
+    const at = (i, radius, dy) => {
+      const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+      return [(cx + radius * Math.cos(ang)).toFixed(1), (cy + radius * Math.sin(ang) + (dy || 0)).toFixed(1), Math.cos(ang)];
+    };
+    const ring = frac => '<polygon points="' + SCORE_AXES.map((_, i) => at(i, r * frac).slice(0, 2).join(",")).join(" ") + '" fill="none" stroke="var(--border)" opacity="0.65"/>';
+    const val = key => Number((scores[key] || {}).score || 0);
+    const dots = SCORE_AXES.map(([key], i) => at(i, r * clamp(val(key) / 10, 0.05, 1)));
+    return '<svg viewBox="0 0 320 220" width="290" height="200" role="img" aria-label="Scores">' + [0.25, 0.5, 0.75, 1].map(ring).join("") +
+      SCORE_AXES.map((_, i) => { const p = at(i, r); return '<line x1="' + cx + '" y1="' + cy + '" x2="' + p[0] + '" y2="' + p[1] + '" stroke="var(--border)" opacity="0.65"/>'; }).join("") +
+      '<polygon points="' + dots.map(p => p[0] + "," + p[1]).join(" ") + '" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>' +
+      dots.map(p => '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>').join("") +
+      SCORE_AXES.map(([key, label], i) => {
+        const p = at(i, r + 15, 4);
+        return '<text x="' + p[0] + '" y="' + p[1] + '" text-anchor="' + (p[2] > 0.35 ? "start" : p[2] < -0.35 ? "end" : "middle") + '" fill="var(--foreground)" font-size="11" font-weight="600">' + esc(label) + ' ' + val(key).toFixed(1) + '</text>';
+      }).join("") + '</svg>';
+  }
+
+  function renderScores(st) {
+    const fa = stageAudit(st), scores = fa.scores || {};
+    const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    const card = document.getElementById("scoreCard"), hasScores = Object.keys(scores).length > 0;
+    if (card) card.style.display = hasScores ? "" : "none";
+    document.querySelectorAll(".grade-box").forEach(el => { el.style.display = hasScores ? "" : "none"; });
+    if (!hasScores) return;
+    const total = Number(fa.overall_score || 0).toFixed(1);
+    set("gradeLetter", fa.grade || "");
+    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? ", " + st.label : ""));
+    set("scoreTitle", "How It Plays: Scores and Checks" + (DATA.stages.length > 1 ? " for " + st.label : ""));
+    set("scoreBadge", (fa.grade || "") + " (" + total + "/10)");
+    const body = document.getElementById("scoreBody");
+    if (body) body.innerHTML = '<div class="score-grid"><div class="radar-wrap">' + radarSvg(scores) + '</div><div class="bars-wrap">' +
+      SCORE_AXES.filter(([key]) => scores[key]).map(([key, label]) => {
+        const val = Number(scores[key].score || 0);
+        return '<div class="bar-row"><div class="bar-head"><span>' + esc(label) + '</span><span>' + val.toFixed(1) + ' / 10</span></div>' +
+          '<div class="bar-track"><div class="bar-fill" style="width:' + clamp(val * 10, 0, 100).toFixed(1) + '%"></div></div>' +
+          '<div class="bar-note">' + esc(scores[key].note || "") + '</div></div>';
+      }).join("") + '</div></div>' +
+      '<div style="margin-top:8px;font-size:12px;color:var(--muted-foreground);">' + esc(fa.verdict || "") + '</div>' +
+      '<div class="gates">' + (fa.gates || []).map(g => '<span class="gate ' + esc(g.status || "PASS") + '">[' + esc(g.status || "PASS") + '] ' + esc(g.category || "") + ': ' + esc(g.message || "") + '</span>').join("") + '</div>';
+  }
+
   function renderNoticesHtml(st) {
     let out = "";
+    // A failed check changes whether the build is worth starting, so it is never folded away.
+    const gates = stageAudit(st).gates || [];
+    const failed = gates.filter(g => g.status === "FAIL");
+    if (failed.length) {
+      out += '<div class="notice is-error"><strong>Weak spot' + (failed.length > 1 ? 's' : '') + ' of this stage</strong><ul>' +
+        failed.map(g => '<li>' + esc(g.message) + '</li>').join("") + '</ul></div>';
+    }
     if (st.simulation_only) {
       out += '<div class="notice"><strong>Simulation only.</strong> This stage uses hypothetical gear. Do not treat it as a shopping list.</div>';
     }
@@ -4168,16 +4312,31 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       const m = /^stages\[(\d+)\]/.exec(String(f.path || ""));
       return !m || Number(m[1]) === activeIdx;
     });
-    if (mine.length) {
-      const errs = mine.filter(f => f.severity === "error").length;
+    // "player" is the note in words for someone following the guide; "" means only its author can act on it.
+    const forPlayer = [], forAuthor = [], seen = {};
+    gates.filter(g => g.status === "WARN").forEach(g => { if (g.message && !seen[g.message]) { seen[g.message] = true; forPlayer.push({ text: g.message }); } });
+    mine.filter(f => f.code !== "feel_audit_failed").forEach(f => {
+      const text = f.player === undefined ? f.message : f.player;
+      if (!text) forAuthor.push(f);
+      else if (!seen[text]) { seen[text] = true; forPlayer.push({ text: text, error: f.severity === "error" }); }
+    });
+    if (forPlayer.length) {
+      const errs = forPlayer.filter(n => n.error).length;
       const head = errs
-        ? errs + (errs === 1 ? ' problem' : ' problems') + ' and ' + (mine.length - errs) + ' warnings from guide checks'
-        : mine.length + (mine.length === 1 ? ' warning' : ' warnings') + ' from guide checks';
+        ? errs + (errs === 1 ? ' problem' : ' problems') + ' found in this stage'
+        : 'Know before you build: ' + forPlayer.length + (forPlayer.length === 1 ? ' note' : ' notes');
       out += '<details class="notice' + (errs ? ' is-error' : '') + '"' + (errs ? ' open' : '') + '><summary>' + head + '</summary><ul>' +
-        mine.map(f => '<li>' + (f.severity === "error" ? '<strong>Problem:</strong> ' : '') + esc(f.message) +
-          ' <span class="dmg-meta">(' + esc(f.path) + ')</span></li>').join("") + '</ul></details>';
+        forPlayer.map(n => '<li>' + (n.error ? '<strong>Problem:</strong> ' : '') + esc(n.text) + '</li>').join("") + '</ul></details>';
     }
-    return out;
+    if (isLevelingStage(st)) {
+      const defs = rows => '<dl>' + rows.map(([term, text]) => '<dt>' + esc(term) + '</dt><dd>' + esc(text) + '</dd>').join("") + '</dl></details>';
+      out += '<details class="notice glossary"><summary>New to the game? How to do each step</summary>' + defs(FIRST_STEPS) +
+        '<details class="notice glossary"><summary>New to the game? What the words in this guide mean</summary>' + defs(GLOSSARY);
+    }
+    return { top: out, bottom: forAuthor.length
+      ? '<details class="author-notes"><summary>' + forAuthor.length + (forAuthor.length === 1 ? ' note' : ' notes') + ' for whoever maintains this guide</summary><ul>' +
+        forAuthor.map(f => '<li>' + esc(f.message) + ' <span class="dmg-meta">(' + esc(f.path) + ')</span></li>').join("") + '</ul></details>'
+      : "" };
   }
 
   function renderStage(refitTree) {
@@ -4197,9 +4356,13 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const pool = (dfn.life || 0) + (dfn.energy_shield || 0);
     const spTot = dfn.spirit || 0;
     const spUnres = dfn.spirit_unreserved != null ? dfn.spirit_unreserved : spTot;
-    const mh = Math.min(dfn.phys_max_hit || 0, dfn.fire_max_hit || 0, dfn.cold_max_hit || 0, dfn.lightning_max_hit || 0);
-    const chaosMh = dfn.chaos_max_hit || 0;
-    const resStr = Math.round(dfn.fire_res || 0) + " / " + Math.round(dfn.cold_res || 0) + " / " + Math.round(dfn.lightning_res || 0) + " / " + Math.round(dfn.chaos_res || 0);
+    // null means immune: PoB2 has no largest hit for damage that never hurts.
+    const hitOf = k => dfn[k] === null ? Infinity : (dfn[k] || 0);
+    const hitText = v => v === Infinity ? "immune" : fmtNum(v);
+    const eleMh = Math.min(hitOf("fire_max_hit"), hitOf("cold_max_hit"), hitOf("lightning_max_hit"));
+    const chaosMh = dfn.chaos_inoculation ? Infinity : hitOf("chaos_max_hit");
+    const resStr = [["Fire", "fire_res"], ["Cold", "cold_res"], ["Lightning", "lightning_res"], ["Chaos", "chaos_res"]]
+      .map(([name, key]) => name + " " + Math.round(dfn[key] || 0) + "%").join(" &bull; ");
 
     // Name the PoB2 metric that is shown; never blend several metrics into one number.
     const pobMetric = [["combined_dps", "PoB Combined DPS"], ["full_dps", "PoB Full DPS"], ["total_dps", "PoB Hit DPS"], ["total_dot_dps", "PoB DoT DPS"]]
@@ -4209,7 +4372,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     let dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">' + (pobMetric ? pobMetric[1] : 'DPS') + '</div><div class="stat-v">' + fmtDps(dps) + '</div></div>';
     if (dmgProfiles.length) {
       dpsBoxesHtml = dmgProfiles.map(({ label, p }) =>
-        '<div class="stat-box"><div class="stat-k">' + label + ' DPS</div><div class="stat-v">' + fmtDps(p.dps) + '</div></div>'
+        '<div class="stat-box"><div class="stat-k">' + label + (!hasDps(p.dps) && dmgRange(p.total_damage) ? ' Damage per Combo' : ' DPS') + '</div><div class="stat-v">' + (hasDps(p.dps) ? fmtDps(p.dps) : fmtRange(p.total_damage) || fmtDps(p.dps)) + '</div></div>'
       ).join("");
     } else if (mapS || bossS) {
       const clearDps = mapS ? mapS.combined_dps : null;
@@ -4234,6 +4397,18 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     let defaultDetailGem = selectedGemKey || (stageSkills.length && stageSkills[0].gems && stageSkills[0].gems.length ? stageSkills[0].gems[0] : null);
     const rawSteps = st.leveling_steps || [];
     let levelingSectionHtml = "";
+    let startHtml = "";
+    const nextIdx = rawSteps.findIndex(lv => !lsGet("poe2guide:" + DATA.slug + ":" + st.stage_id + ":step:" + lv.id));
+    if (activeSection === "all" && isLevelingStage(st) && nextIdx >= 0) {
+      const lv = rawSteps[nextIdx];
+      const actions = [
+        ["Gear", lv.gear_or_vendor_tip], ["Gems", (lv.uncut_picks || []).join(", ")], ["Passives", lv.passive_tip], ["Play", lv.combat_tip]
+      ].filter(([, text]) => text);
+      startHtml = '<div class="notice start-here"><strong>' + (nextIdx === 0 ? 'Start here: ' : 'Do this next: ') + esc(lv.headline) + '</strong> ' +
+        '<span class="lvl-badge">' + esc(lv.level) + '</span>' +
+        '<ul>' + actions.map(([name, text]) => '<li><strong>' + name + ':</strong> ' + esc(text) + '</li>').join("") + '</ul>' +
+        '<button type="button" class="btn sm" data-open-steps="1">Show all ' + rawSteps.length + ' steps</button></div>';
+    }
     if (showSteps && rawSteps.length) {
       let stepsDone = 0;
       let firstOpenIdx = -1;
@@ -4328,6 +4503,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           '<div class="tree-group">' +
             '<input id="treeSearchInput" class="tree-search" type="search" placeholder="Search passive / anoint..." value="' + esc(treeSearch) + '">' +
             '<button type="button" class="btn sm" id="btnTreeResetCustom" style="display:none;border-color:var(--accent);color:#8ad8fa;">Reset to Guide</button>' +
+            '<button type="button" class="btn sm' + (treeEditing ? ' active' : '') + '" id="btnTreeEdit">' + (treeEditing ? 'Stop Editing' : 'Edit Tree') + '</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomIn">+</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomOut">&minus;</button>' +
             '<button type="button" class="btn sm" id="btnTreeFit">Fit Build</button>' +
@@ -4349,7 +4525,9 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
             '<span><span class="leg-dot" style="background:#f2cf7e;"></span>Main</span>' +
             '<span><span class="leg-dot" style="background:#ef4444;"></span>Weapon Set I</span>' +
             '<span><span class="leg-dot" style="background:#22c55e;"></span>Weapon Set II</span>' +
-            '<span>Hover node for tooltip &bull; Left-click allocate / cycle Attr &bull; Right-click refund &bull; Scroll zoom &bull; Drag pan</span>' +
+            '<span>' + (treeEditing
+              ? 'Click or tap to take a passive or change an Attribute &bull; Right-click, or click again, to remove it &bull; The saved .build file includes your changes'
+              : 'Click or tap a passive to read it &bull; Scroll or use + and &minus; to zoom &bull; Drag to move') + '</span>' +
           '</div>' +
         '</div>' +
         '<div id="treeInspector" class="tree-inspector"></div>' +
@@ -4396,7 +4574,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       const wsCls = ws === 1 ? " ws-1" : (ws === 2 ? " ws-2" : "");
       const wsPill = ws === 1
         ? '<span class="ws-pill ws-1">Set 1</span>'
-        : (ws === 2 ? '<span class="ws-pill ws-2">Set 2</span>' : '<span class="ws-pill ws-both">Both Sets</span>');
+        : (ws === 2 ? '<span class="ws-pill ws-2">Set 2</span>' : (usesSets ? '<span class="ws-pill ws-both">Both Sets</span>' : ''));
       return '<div class="skill-row role-' + esc(sk.role || "Main") + wsCls + '">' +
         '<div class="skill-row-head">' +
           '<div><span class="role-tag">' + esc(sk.role || "Main") + '</span>' + wsPill + ' <strong style="margin-left:5px;">' + esc(sk.label) + '</strong></div>' +
@@ -4409,12 +4587,21 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
     const howToPlaySectionHtml = showPlay ? renderHowToPlayHtml(st) : "";
 
+    const mainGems = s => Array.from(new Set(((s && s.skills) || []).map(sk => (sk.gems || [])[0]).filter(Boolean)));
+    const before = activeIdx > 0 ? mainGems(DATA.stages[activeIdx - 1]) : [], now = mainGems(st);
+    const takeOut = before.filter(g => !now.includes(g)), putIn = before.length ? now.filter(g => !before.includes(g)) : [];
+    const stageChangeHtml = (takeOut.length || putIn.length)
+      ? '<div class="stage-change"><strong>Changed since ' + esc(DATA.stages[activeIdx - 1].label) + '.</strong>' +
+        (takeOut.length ? ' Take out: ' + esc(takeOut.join(", ")) + '.' : '') + (putIn.length ? ' Put in: ' + esc(putIn.join(", ")) + '.' : '') + '</div>'
+      : '';
+
     const skillsSectionHtml = showSkills ? (
       '<div class="subpanel">' +
         '<h4>Skill Links &amp; Support Priority Order</h4>' +
+        stageChangeHtml +
         '<div class="spirit-bar">' +
           '<div style="font-size:12px;"><strong>Spirit:</strong> <span style="color:var(--primary-bright);">' + totalSkillSpirit + ' / ' + Math.round(spTot) + '</span> <span style="color:var(--muted-foreground);">(' + Math.round(spUnres) + ' free)</span>' +
-            ' <span class="ws-pill ws-1">Set 1</span><span class="ws-pill ws-2">Set 2</span><span class="ws-pill ws-both">Both</span>' +
+            (usesSets ? ' <span class="ws-pill ws-1">Set 1</span><span class="ws-pill ws-2">Set 2</span><span class="ws-pill ws-both">Both</span>' : '') +
           '</div>' +
           '<div class="tree-group">' + roleFilterHtml + '</div>' +
         '</div>' +
@@ -4447,6 +4634,9 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const stageEq = EQUIPPED_BY_STAGE[activeIdx] || st.equipped || { slots: {}, jewels: [] };
     const eqSlots = stageEq.slots || {};
     const eqJewels = stageEq.jewels || [];
+    const searches = st.trade_searches || {};
+    Object.keys(eqSlots).forEach(s => { eqSlots[s].trade = searches[s]; });
+    eqJewels.forEach(j => { j.trade = searches["Jewel " + j.nodeId]; });
     const hasSet2 = !!(eqSlots["Weapon 1 Swap"] || eqSlots["Weapon 2 Swap"] || gearList.some(g => /set\s*2|swap/i.test(String(g.slot || ""))));
     const curWs = hasSet2 ? activeWeaponSet : 1;
 
@@ -4527,7 +4717,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       '<div class="pd-shell">' +
         '<div class="pd-top-bar">' +
           setToggleHtml +
-          '<span class="pd-hint">Hover any item, jewel, or skill gem to inspect stats &amp; mods</span>' +
+          '<span class="pd-hint">Hover over an item or gem to see its stats, or tap it</span>' +
         '</div>' +
         '<div class="pd-grid">' +
           renderPdSlotHtml(pdMh, "pd-mh", "pd_mh") +
@@ -4555,8 +4745,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const epEntries = gearList.map((g, idx) => {
       const sl = String(g.slot || "");
       let linkedEq = null;
-      if (/main\s*hand|weapon\s*1\b/i.test(sl)) linkedEq = eqSlots["Weapon 1"] || null;
-      else if (/off\s*hand|weapon\s*2/i.test(sl)) linkedEq = (/set\s*2|boss|swap/i.test(sl) ? (eqSlots["Weapon 2 Swap"] || eqSlots["Weapon 2"]) : eqSlots["Weapon 2"]) || null;
+      if (/off[\s-]*hand|weapon\s*2|quiver|shield|focus|buckler/i.test(sl)) linkedEq = (/set\s*2|boss|swap/i.test(sl) ? (eqSlots["Weapon 2 Swap"] || eqSlots["Weapon 2"]) : eqSlots["Weapon 2"]) || null;
+      else if (/main[\s-]*hand|weapon|bow|staff|wand|sceptre|dagger|claw|spear|sword|mace|axe|flail/i.test(sl)) linkedEq = (/set\s*2|swap/i.test(sl) ? (eqSlots["Weapon 1 Swap"] || eqSlots["Weapon 1"]) : eqSlots["Weapon 1"]) || null;
       else if (/helm/i.test(sl)) linkedEq = eqSlots["Helmet"] || null;
       else if (/body|chest|armour/i.test(sl)) linkedEq = eqSlots["Body Armour"] || null;
       else if (/glove/i.test(sl)) linkedEq = eqSlots["Gloves"] || null;
@@ -4565,6 +4755,15 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       else if (/ring/i.test(sl)) linkedEq = (/2/i.test(sl) && !/x2/i.test(sl) ? eqSlots["Ring 2"] : eqSlots["Ring 1"]) || null;
       else if (/belt/i.test(sl)) linkedEq = eqSlots["Belt"] || null;
       else if (/jewel/i.test(sl)) linkedEq = eqJewels[0] || null;
+      else if (/(charm|flask)\s*\d/i.test(sl)) {
+        const named = sl.match(/(charm|flask)\s*(\d)/i);
+        linkedEq = eqSlots[(named[1].toLowerCase() === "charm" ? "Charm " : "Flask ") + named[2]] || null;
+      }
+
+      // A row can recommend another kind of item than the one worn, such as a focus instead of a second dagger.
+      const wanted = classesNamedIn(g.target_base), wornMeta = linkedEq && lookupItemMeta(linkedEq.b);
+      const otherKind = !g.unique_option && !!(wanted.length && wornMeta && wornMeta.itemClass && !wanted.includes(wornMeta.itemClass));
+      if (otherKind) linkedEq = null;
 
       const meta = (g.unique_option && lookupItemMeta(g.unique_option))
         || (linkedEq && lookupItemMeta(linkedEq.n))
@@ -4572,7 +4771,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         || lookupItemMeta(g.target_base)
         || null;
       const baseMeta = lookupItemMeta(g.target_base) || (linkedEq && lookupItemMeta(linkedEq.b)) || null;
-      const rarity = g.unique_option ? "unique" : (linkedEq ? (linkedEq.r || "rare") : "rare");
+      const rarity = g.unique_option ? "unique" : (linkedEq ? rarityOf(linkedEq.r) : "rare");
       const dispName = g.unique_option
         ? (g.target_base ? g.unique_option + " (" + g.target_base + ")" : g.unique_option)
         : (g.target_base || (linkedEq && linkedEq.b) || "Rare");
@@ -4590,6 +4789,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         meta,
         baseMeta,
         labelText: dispName,
+        otherKind,
       };
       hoverRegistry["ep_" + idx] = entryObj;
       return entryObj;
@@ -4613,7 +4813,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           '<div class="ep-row-name">' + esc(e.labelText) + '</div>' +
         '</div>' +
         '<div class="ep-row-stats">' + statsPills + runeChip + '</div>' +
-        '<a class="ep-trade-btn" href="' + esc(buildPoE2TradeUrl(e)) + '" target="_blank" rel="noopener" onclick="event.stopPropagation();">&#9878; Trade</a>' +
+        (buildPoE2TradeUrl(e) ? '<a class="ep-trade-btn" href="' + esc(buildPoE2TradeUrl(e)) + '" target="_blank" rel="noopener" title="Log in to pathofexile.com first. The trade site only runs weighted searches for logged-in players.">&#9878; Trade</a>' : '') +
       '</div>';
     }).join("") + '</div>';
 
@@ -4621,6 +4821,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       '<div class="ep-panel">' +
         '<div class="ep-head" id="epToggleHead">' +
           '<span class="ep-title">Equipment Priority</span>' +
+          '<span class="pd-hint">' + tradeNote(st) + '</span>' +
           '<button type="button" class="ep-toggle" id="btnEpToggle">' + (epExpanded ? 'Collapse Priority &#9652;' : 'Expand Priority &#9662;') + '</button>' +
         '</div>' +
         (epExpanded ? epListHtml : epStripHtml) +
@@ -4674,24 +4875,34 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       '</details>'
     ) : "");
 
+    const notices = renderNoticesHtml(st);
+    renderScores(st);
+    const charLevel = Number((ls.character || {}).level || 0);
+    const damageHtml = renderUpkeepHtml(st) + renderDamageProfilesHtml(st) + renderGapsHtml(st);
+    const leveling = isLevelingStage(st);
     bodyEl.innerHTML =
-      renderNoticesHtml(st) +
+      notices.top +
+      startHtml +
+      (charLevel ? '<div class="stats-caption">Example character: level ' + charLevel + ', wearing the gear shown below.</div>' : '') +
       '<div class="stats-grid">' +
         dpsBoxesHtml +
-        '<div class="stat-box"><div class="stat-k">Crit / Speed</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Life + ES</div><div class="stat-v">' + fmtNum(pool) + ' (' + fmtNum(dfn.life) + '/' + fmtNum(dfn.energy_shield) + ')</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Max Hit</div><div class="stat-v">' + fmtNum(mh) + (chaosMh ? ' <span style="font-size:11px;color:var(--muted-foreground);">(Ch ' + fmtNum(chaosMh) + ')</span>' : '') + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Res (F/C/L/Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Crit Chance, Uses per Second</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Life + Energy Shield</div><div class="stat-v">' + fmtNum(pool) + (dfn.energy_shield ? ' <span style="font-size:11px;color:var(--muted-foreground);">' + fmtNum(dfn.life) + ' + ' + fmtNum(dfn.energy_shield) + '</span>' : '') + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Biggest Hit Survived</div><div class="stat-v">' + hitText(hitOf("phys_max_hit")) + ' <span style="font-size:11px;color:var(--muted-foreground);">physical</span><div style="font-size:11px;color:var(--muted-foreground);">' + hitText(eleMh) + ' elemental, ' + hitText(chaosMh) + ' chaos</div></div></div>' +
+        '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spTot) + ' <span style="font-size:11px;color:var(--muted-foreground);">' + Math.round(spUnres) + ' free</span></div></div>' +
+        '<div class="stat-box"><div class="stat-k">Resistances</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
       '</div>' +
-      renderDamageProfilesHtml(st) +
-      renderUpkeepHtml(st) +
-      treeSectionHtml +
       howToPlaySectionHtml +
-      skillsSectionHtml +
-      gearSectionHtml +
-      levelingSectionHtml +
-      checklistSectionHtml;
+      (leveling
+        ? levelingSectionHtml + skillsSectionHtml + gearSectionHtml + treeSectionHtml + checklistSectionHtml + damageHtml
+        : damageHtml + treeSectionHtml + skillsSectionHtml + gearSectionHtml + levelingSectionHtml + checklistSectionHtml) +
+      notices.bottom;
+
+    bodyEl.querySelector('[data-open-steps]')?.addEventListener("click", () => {
+      activeSection = "leveling";
+      renderSectionPills();
+      renderStage(true);
+    });
 
     bodyEl.querySelectorAll('[data-toggle-step]').forEach(el => {
       el.addEventListener("click", () => {
@@ -4761,7 +4972,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       });
       el.addEventListener("mousemove", positionHoverTip);
       el.addEventListener("mouseleave", hideHoverTip);
-      el.addEventListener("click", () => {
+      el.addEventListener("click", ev => {
+        if (ev.target.closest("a")) return;
         const it = hoverRegistry[rk];
         if (!it || it.rarity === "empty") return;
         const url = buildPoE2TradeUrl(it);
@@ -4833,25 +5045,6 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       const shareCode = rawShareCode || viewToken;
       const agentSnippet = "Load this PoE2 " + (spec.patch || "1.0.0") + " build guide ('" + spec.title + "' - " + spec.base_class + "/" + spec.ascendancy + ") via `import_build_guide` so we can track, customize, or simulate it live:\n" + shareCode;
 
-      const scorecard = spec.scorecard || ((spec.stages && spec.stages.length) ? (spec.stages[spec.stages.length - 1].feel_audit || {}) : {});
-      const overallScore = Number(scorecard.overall_score || 0);
-      const grade = String(scorecard.grade || "A");
-      const scores = scorecard.scores || {};
-      const radarSvg = buildRadarSvg(scores);
-
-      const barsHtml = RADAR_AXES.map(([key, label]) => {
-        const entry = scores[key] || {};
-        const val = Number(entry.score || 0);
-        const pct = Math.max(0, Math.min(100, val * 10));
-        return '<div class="bar-row"><div class="bar-top"><span>' + escHtml(label) + '</span><span>' + val.toFixed(1) + '/10</span></div>' +
-          '<div class="bar-track"><div class="bar-fill" style="width:' + pct.toFixed(1) + '%;"></div></div>' +
-          '<div class="bar-note">' + escHtml(alignDpsLabel(entry.note)) + '</div></div>';
-      }).join("");
-
-      const gatesHtml = (scorecard.gates || []).map(g =>
-        '<span class="gate ' + escHtml(g.status || "PASS") + '">[' + escHtml(g.status || "PASS") + '] ' + escHtml(g.category || "") + ': ' + escHtml(alignDpsLabel(g.message)) + '</span>'
-      ).join("");
-
       const tagsHtml = (spec.playstyle_tags || []).map(t => '<span class="badge">' + escHtml(t) + '</span>').join("");
       const pivotBadge = spec.endgame_pivot_ascendancy ? '<span class="badge accent">Optional Pivot: ' + escHtml(spec.endgame_pivot_ascendancy) + '</span>' : "";
       const heroMechText = String(spec.core_mechanic || spec.overview || "").trim();
@@ -4866,18 +5059,12 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         "__SUBTITLE_ESC__": escHtml(spec.subtitle || String(spec.overview || "").slice(0, 160)),
         "__HERO_MECHANIC_HTML__": heroMechHtml,
         "__MAIN_SECTION_TITLE__": mainSecTitle,
-        "__PATCH_ESC__": escHtml(spec.patch || "1.0.0"),
+        "__PATCH_ESC__": escHtml(String(spec.patch || "1.0.0").replace(/^patch\s+/i, "")),
         "__CLASS_ESC__": escHtml(spec.base_class || ""),
         "__ASC_ESC__": escHtml(spec.ascendancy || ""),
-        "__BUDGET_ESC__": escHtml(spec.budget || "not stated"),
+        "__BUDGET_HTML__": spec.budget ? `<span class="badge">Cost: ${escHtml(BUDGET_LABELS[String(spec.budget).trim().toLowerCase().replace(/[- ]/g, "_")] || spec.budget)}</span>` : "",
         "__PIVOT_BADGE__": pivotBadge,
         "__TAGS_HTML__": tagsHtml,
-        "__GRADE_ESC__": escHtml(grade),
-        "__OVERALL_SCORE__": overallScore.toFixed(1),
-        "__RADAR_SVG__": radarSvg,
-        "__BARS_HTML__": barsHtml,
-        "__VERDICT_ESC__": escHtml(scorecard.verdict || ""),
-        "__GATES_HTML__": gatesHtml,
         "__OVERVIEW_ESC__": escHtml(spec.overview || ""),
         "__MECH_LI__": (spec.mechanic_proof || []).map(m => "<li>" + escHtml(m) + "</li>").join(""),
         "__PROS_LI__": (spec.pros || []).map(p => "<li>" + escHtml(p) + "</li>").join(""),
@@ -4900,6 +5087,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         stages: (spec.stages || []).map(normalizeStage),
         validationFindings: normalizeFindings(spec.validation_findings),
         verificationTests: spec.verification_tests || [],
+        scorecard: spec.scorecard || null,
         tree: treePayload,
         treeAssets,
         gemMeta,
@@ -4933,7 +5121,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           '<div class="feat-sub">' + escHtml(g.subtitle) + '</div>' +
           '<div class="badges">' +
             '<span class="badge accent">' + escHtml(g.base_class) + ' &rarr; ' + escHtml(g.ascendancy) + '</span>' +
-            '<span class="badge">Feel ' + escHtml(g.grade) + ' (' + escHtml(g.score) + ')</span>' +
+            '<span class="badge">Final version: ' + escHtml(g.grade) + ' (' + escHtml(g.score) + '/10)</span>' +
             '<span class="badge">Patch ' + escHtml(g.patch) + '</span>' +
           '</div>' +
         '</button>'
@@ -4972,7 +5160,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
           if (!r.ok) throw new Error("Guide '" + slug + "' not found");
           return r.json();
         });
-        await mountGuide(payload.spec || payload, payload.share_code || "", payload.share_url || window.location.href);
+        await mountGuide(payload.spec || payload, payload.share_code || "", PUBLIC_BASE_URL + "?g=" + slug);
         return;
       } catch (e) {
         document.getElementById("loadingBox").style.display = "none";

@@ -259,6 +259,104 @@ local function installRefreshAddon()
 		return true
 	end
 
+	-- The character service can leave the campaign rewards out of `quest_stats`. PoB2 then switches every
+	-- reward off, which drops up to 100 Spirit and a lot of resistance and life. When no reward line was
+	-- sent, switch on the fixed rewards the character's level says are done, and name the choice rewards.
+	local function fillMissingQuestRewards(build, charData)
+		local configTab = build.configTab
+		local rewards = type(data) == "table" and data.questRewards
+		local level = tonumber(charData.level)
+		if type(configTab) ~= "table" or type(configTab.input) ~= "table" or type(rewards) ~= "table" or not level then
+			return nil
+		end
+		local passives = type(charData.passives) == "table" and charData.passives or {}
+		for _, line in ipairs(type(passives.quest_stats) == "table" and passives.quest_stats or {}) do
+			if not tostring(line):lower():find("broken boss faces", 1, true) then
+				return nil
+			end
+		end
+		local assumed, unknown = makeJsonArray({}), makeJsonArray({})
+		for _, quest in ipairs(rewards) do
+			if quest.useConfig == true and level >= (tonumber(quest.AreaLevel) or 100) + 3 then
+				local label = quest.Area .. " (" .. quest.Info .. ")"
+				if quest.Stat then
+					configTab.input["quest" .. quest.Description .. quest.Area .. quest.Info] = true
+					assumed[#assumed + 1] = { quest = label, reward = quest.Stat }
+				elseif quest.Options then
+					unknown[#unknown + 1] = label
+				end
+			end
+		end
+		if #assumed == 0 and #unknown == 0 then
+			return nil
+		end
+		configTab:BuildModList()
+		configTab.modFlag = true
+		build.buildFlag = true
+		return { assumed = assumed, unknown_choices = unknown }
+	end
+
+	-- Equipment the character service sent that PoB2 dropped without a word (it has no base for it).
+	local function findDroppedItems(build, charData)
+		local itemsTab = build.itemsTab
+		if type(itemsTab) ~= "table" or type(itemsTab.items) ~= "table" or type(charData.equipment) ~= "table" then
+			return nil
+		end
+		local imported = {}
+		for _, item in pairs(itemsTab.items) do
+			if item.uniqueID then imported[item.uniqueID] = true end
+		end
+		local dropped = makeJsonArray({})
+		for _, item in ipairs(charData.equipment) do
+			if item.id and not imported[item.id] and item.inventoryId ~= "Chakra" then
+				local mods = makeJsonArray({})
+				for _, field in ipairs({ "implicitMods", "enchantMods", "runeMods", "fracturedMods", "explicitMods", "desecratedMods" }) do
+					for _, line in ipairs(type(item[field]) == "table" and item[field] or {}) do
+						local text = type(line) == "table" and line.description or line
+						if type(text) == "string" then mods[#mods + 1] = text end
+					end
+				end
+				for _, skill in ipairs(type(item.grantedSkills) == "table" and item.grantedSkills or {}) do
+					local values = skill.values and skill.values[1] and skill.values[1][1]
+					mods[#mods + 1] = tostring(skill.name or "Grants Skill") .. (values and ": " .. tostring(values) or "")
+				end
+				dropped[#dropped + 1] = {
+					slot = tostring(item.inventoryId or ""),
+					name = tostring(item.name or ""),
+					base = tostring(item.typeLine or item.baseType or ""),
+					mods = mods,
+				}
+			end
+		end
+		return #dropped > 0 and dropped or nil
+	end
+
+	-- A weapon worn in both sets is sent once, so the other set arrives with an off hand and no main hand. Its attacks
+	-- would show close to no damage and PoB2 would assign them to the wrong set. Send the weapon for both sets.
+	local function shareMainHand(charData)
+		if type(charData.equipment) ~= "table" then
+			return nil
+		end
+		local sent = {}
+		for _, item in ipairs(charData.equipment) do
+			if item.inventoryId then sent[item.inventoryId] = item end
+		end
+		local empty = makeJsonArray({})
+		for set, slots in ipairs({ { "Weapon", "Offhand", "Weapon2" }, { "Weapon2", "Offhand2", "Weapon" } }) do
+			if sent[slots[2]] and not sent[slots[1]] then
+				local other = sent[slots[3]]
+				if other then
+					local shared = {}
+					for key, value in pairs(other) do shared[key] = value end
+					shared.inventoryId = slots[1]
+					charData.equipment[#charData.equipment + 1] = shared
+				end
+				empty[#empty + 1] = { set = set, filled = other ~= nil }
+			end
+		end
+		return #empty > 0 and empty or nil
+	end
+
 	local function handleCharacterData(build, importTab)
 		local charData = state.characterData
 		if type(charData) ~= "table" then
@@ -275,11 +373,18 @@ local function installRefreshAddon()
 			fail("character_import_failed", build)
 			return
 		end
+		local notes = {}
+		local okHands, hands = pcall(shareMainHand, charData)
+		notes.empty_main_hands = okHands and hands or nil
 		local okItems = pcall(importTab.ImportItemsAndSkills, importTab, charData)
 		if not okItems then
 			fail("character_import_failed", build)
 			return
 		end
+		local okQuests, quests = pcall(fillMissingQuestRewards, build, charData)
+		notes.quest_rewards = okQuests and quests or nil
+		local okDropped, dropped = pcall(findDroppedItems, build, charData)
+		notes.dropped_items = okDropped and dropped or nil
 		local okSave, xmlText = pcall(build.SaveDB, build, "code")
 		if not okSave or type(xmlText) ~= "string" or #xmlText == 0 then
 			fail("save_build_failed", build)
@@ -289,7 +394,11 @@ local function installRefreshAddon()
 			fail("save_build_failed", build)
 			return
 		end
-		finish({ ok = true, characters = state.characters or makeJsonArray({}) }, build)
+		finish({
+			ok = true,
+			characters = state.characters or makeJsonArray({}),
+			import_notes = next(notes) and notes or nil,
+		}, build)
 	end
 
 	local function handleSelectChar(build, importTab)

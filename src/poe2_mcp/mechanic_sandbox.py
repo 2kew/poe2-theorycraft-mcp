@@ -579,6 +579,23 @@ def _simulate_custom_override(
     }
 
 
+# What each model reads. Any other name would be ignored without a word, so it is refused.
+HYPOTHESIS_PARAMS: dict[str, frozenset[str]] = {
+    "delayed_reinflict_dot": frozenset({
+        "reinflict_chance", "reinflict_duration_s", "non_necrotic_duration_s", "pob_assumed_stacks", "optimistic_snapshot_mult",
+        "single_stack_dot_dps", "apply_cadence_s",
+    }),
+    "multi_hit_overlap": frozenset({"min_overlaps", "expected_overlaps", "max_overlaps", "applies_to"}),
+    "trigger_chain_loop": frozenset({
+        "trigger_name", "trigger_on", "energy_per_event", "energy_threshold", "icd_ms", "trigger_mana_cost", "trigger_hit_damage",
+        "hits_per_cast", "mana_on_hit", "crit_chance", "ailment_chance",
+    }),
+    "custom_override": frozenset({
+        "dps_mult", "poison_dps_mult", "ehp_mult", "max_hit_mult", "added_dps", "added_ehp", "notes",
+    }),
+}  # fmt: skip
+
+
 def simulate_mechanic_hypothesis(
     client: PoB2Client,
     build_id: str,
@@ -595,6 +612,8 @@ def simulate_mechanic_hypothesis(
     duration_s = max(2.0, min(120.0, float(duration_s)))
     p = dict(params or {})
     m = (model or "").strip().lower()
+    if m in HYPOTHESIS_PARAMS and (unknown := sorted(set(p) - HYPOTHESIS_PARAMS[m])):
+        raise ValueError(f"Unknown params for {m}: {', '.join(unknown)}. Use: {', '.join(sorted(HYPOTHESIS_PARAMS[m]))}.")
     stats = client.call("get_stats", build_id=build_id)["stats"]
     floor = _baseline_snapshot(stats)
     lbl = label or f"{m} hypothesis"

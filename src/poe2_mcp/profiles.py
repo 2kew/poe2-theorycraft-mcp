@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import difflib
+import math
 import re
 import uuid
 from pathlib import Path
@@ -102,8 +104,10 @@ PROGRESSION_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
-def load_quest_rewards(pob2_src_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Parse upstream PoB2 `src/Data/QuestRewards.lua` into config-addressable quest rewards."""
+def load_quest_rewards(pob2_src_dir: Path | None = None, include_passive_points: bool = False) -> list[dict[str, Any]]:
+    """Parse upstream PoB2 `src/Data/QuestRewards.lua` into config-addressable quest rewards.
+
+    Rewards that give passive points are not config options, so they are left out unless asked for."""
     qr_path = Path(pob2_src_dir or POB2_SRC_DIR) / "Data" / "QuestRewards.lua"
     if not qr_path.exists():
         return []
@@ -155,7 +159,7 @@ def load_quest_rewards(pob2_src_dir: Path | None = None) -> list[dict[str, Any]]
         num_fields = {m.group("k"): float(m.group("v")) for m in _NUM_FIELD_RE.finditer(block)}
         bool_fields = {m.group("k"): (m.group("v") == "true") for m in _BOOL_FIELD_RE.finditer(block)}
 
-        if bool_fields.get("useConfig") is False:
+        if bool_fields.get("useConfig") is False and not include_passive_points:
             continue
 
         desc = str_fields.get("Description", "")
@@ -164,8 +168,13 @@ def load_quest_rewards(pob2_src_dir: Path | None = None) -> list[dict[str, Any]]
         if not (desc and area and info):
             continue
 
+        listed = re.search(r'\["Options"\]\s*=\s*\{(.*?)\n\s*\}', block, re.S)
         entries.append(
             {
+                "options": [
+                    ", ".join(part.strip() for part in re.split(r"\\[nt]", o) if part.strip())
+                    for o in re.findall(r'"((?:[^"\\]|\\.)*)"', listed.group(1) if listed else "")
+                ],
                 "act": int(num_fields.get("Act", 0)),
                 "area_level": int(num_fields.get("AreaLevel", 0)),
                 "description": desc,
@@ -177,6 +186,14 @@ def load_quest_rewards(pob2_src_dir: Path | None = None) -> list[dict[str, Any]]
             }
         )
     return entries
+
+
+def campaign_rewards() -> list[str]:
+    """Permanent campaign rewards in the order the areas unlock, one line each, for authors of leveling guides."""
+    return [
+        f"{r['description']}, {r['area']} (area level {r['area_level']}): {r['info']} gives {r['stat'] or 'a choice of ' + ' OR '.join(r['options'])}"
+        for r in sorted(load_quest_rewards(include_passive_points=True), key=lambda r: (r["area_level"], r["act"]))
+    ]
 
 
 def build_progression_config(
@@ -210,6 +227,56 @@ def build_progression_config(
     return cfg
 
 
+_CONFIG_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
+_CONFIG_FILLER = frozenset({"condition", "multiplier", "use", "is", "active", "have", "has", "the", "in", "on", "recently", "enemy", "count", "stacks"})
+
+
+def _config_type_problem(kind: str | None, value: Any) -> str | None:
+    """What a PoB2 config input of this type needs instead of `value`, or None when it fits."""
+    if kind == "check":
+        return None if isinstance(value, bool) else "true or false"
+    if kind in ("count", "countAllowZero", "integer", "float"):
+        number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        if not number:
+            return "a number"
+        if kind != "float" and value != int(value):
+            return "a whole number"
+        if kind == "count" and value < 0:
+            return "0 or more"
+    return None
+
+
+def check_config_inputs(config: dict[str, Any], options: list[dict[str, Any]]) -> list[str]:
+    """Explain each config input PoB2 would silently ignore: unknown names, and values its lists do not offer."""
+    known = {o["var"]: o for o in options}
+    problems: list[str] = []
+    for key, value in config.items():
+        opt = known.get(key)
+        if opt is None and key == "customMods":
+            problems.append("'customMods' is not a config input here. Use set_custom_mods to add modifier text.")
+        elif opt is None:
+            words = {w.lower() for w in _CONFIG_WORD_RE.findall(key)}
+            words = (words - _CONFIG_FILLER) or words
+            scored = []
+            for var, o in known.items():
+                text = f"{' '.join(_CONFIG_WORD_RE.findall(var))} {o.get('label') or ''}".lower()
+                shared = sum(1 for w in words if re.search(rf"\b{re.escape(w)}", text))
+                close = difflib.SequenceMatcher(None, key.lower(), var.lower()).ratio()
+                if shared or close >= 0.7:
+                    scored.append((shared + close, var, (o.get("label") or "").rstrip(":")))
+            best = [f"{var} ({label})" if label else var for _, var, label in sorted(scored, reverse=True)[:4]]
+            problems.append(f"Unknown config input '{key}'." + (f" Did you mean: {', '.join(best)}?" if best else ""))
+        # Python counts True as 1, but PoB2 would store it as a different kind of value.
+        elif value is not None and opt.get("values") and not any(
+            value == offered and isinstance(value, bool) == isinstance(offered, bool) for offered in opt["values"]
+        ):
+            problems.append(f"'{key}' does not accept {value!r}. Use one of: {', '.join(repr(v) for v in opt['values'])}.")
+        elif value is not None and (wanted := _config_type_problem(opt.get("type"), value)):
+            # Lua would take the text "false" as true, and drop text given for a number.
+            problems.append(f"'{key}' does not accept {value!r}. Use {wanted}, or null to reset it.")
+    return problems
+
+
 def _summarize_scenario(stats: dict[str, Any], cfg_used: dict[str, Any]) -> dict[str, Any]:
     off = stats.get("offense", {})
     dfn = stats.get("defense", {})
@@ -220,9 +287,12 @@ def _summarize_scenario(stats: dict[str, Any], cfg_used: dict[str, Any]) -> dict
         "available_stat_sets": off.get("available_stat_sets", []),
         "combined_dps": float(off.get("combined_dps", 0) or 0),
         "sustained_dps": float(off.get("combined_dps", 0) or 0),
+        "total_dps": float(off.get("total_dps", 0) or 0),
+        "total_dot_dps": float(off.get("total_dot_dps", 0) or 0),
         "full_dps": float(off.get("full_dps", 0) or 0),
         "full_dps_breakdown": off.get("full_dps_breakdown", []),
         "average_damage": float(off.get("average_damage", 0) or 0),
+        **({"shows_average_damage": off["shows_average_damage"]} if "shows_average_damage" in off else {}),
         "speed": float(off.get("speed", 0) or 0),
         "crit_chance": float(off.get("crit_chance", 0) or 0),
         "crit_multiplier": float(off.get("crit_multiplier", 0) or 0),

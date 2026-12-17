@@ -1,0 +1,199 @@
+"""Which parts of a build's damage PoB2 leaves out, short enough that a model reads it next to the DPS number.
+
+`audit_unparsed_mods` lists every ignored line (often over 100, charms included). This keeps the lines that change
+outgoing damage, merges repeats and groups them by mechanic.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from poe2_mcp import keywords
+
+# A line belongs to every named mechanic it mentions, and to a general one only when it names none.
+_NAMED: tuple[tuple[str, str], ...] = (
+    ("Impale", r"impale"),
+    ("Neurotoxin", r"neurotoxin"),
+    ("Poison", r"poison|festering"),
+    ("Bleeding", r"bleed|blood loss|corrupted blood|haemorr"),
+    ("Ignite", r"ignite|burning"),
+    ("Shock", r"\bshock(?!wave)"),
+    ("Elemental build-up", r"freeze|frozen|chill|electrocut"),
+    ("Exposure and Penetration", r"exposure|penetrat"),
+    ("Armour Break", r"armour break|breaks? (?:up to )?(?:[\d.]+%? (?:more )?)?armour|break .*armour|broken armour"),
+    ("Curses and Marks", r"curse|hex\b|\bmark"),
+    ("Ambush", r"ambush|from stealth"),
+    ("Darkness", r"darkness"),
+    ("Stolen Sight", r"stolen sight"),
+    ("Triggered damage", r"trigger|shockwave|wind blade|wildshard|fissure|flame pillar"),
+    ("Empowering buffs", r"boosted|empower|unholy might|archon|honed edge|intimidat|soul eater|perfection\b|overchannel|arcane surge|frenzy charge|power charge|\brage\b"),
+)  # fmt: skip
+_GENERAL: tuple[tuple[str, str], ...] = (
+    ("Critical Hits", r"critical"),
+    ("Extra hits", r"projectile|chain|fork|split|aftershock|repeat|twice|hits? again|additional (?:time|hit|trap|bolt)|echo|cascade|explo|melee splash|rearm|splinter"),
+    ("Speed", r"(?:attack|cast|skill) speed|cooldown"),
+    ("Damage", r"damage|culling|magnitude"),
+)  # fmt: skip
+# "16% increased Damage if your Hits have Extracted Impale": a bonus with a condition, not the Impale mechanic.
+_CONDITIONAL_DAMAGE_RE = re.compile(r"^\d+% (?:increased|more) damage (?:if|when|while|against)", re.IGNORECASE)
+_NAMED_RES = tuple((name, re.compile(pattern, re.IGNORECASE)) for name, pattern in _NAMED)
+_GENERAL_RES = tuple((name, re.compile(pattern, re.IGNORECASE)) for name, pattern in _GENERAL)
+MECHANIC_NAMES = tuple(name for name, _ in _NAMED + _GENERAL)
+
+# Lines that are about the player's defence, recovery or upkeep rather than the damage they deal.
+_NOT_DAMAGE_RE = re.compile(
+    r"damage taken (?:from|recouped|is|gained)|(?:less|reduced) damage taken|\byou take\b|\btaken as\b|damage from (?:hits|enemies)"
+    r"|\bused when\b|\bwhen used|\brecover|\brecoup|\bleech|regenerat|\bblock|\bdeflect|\bavoid|\bimmun|\b(?:ailment|stun) threshold|\bon you\b|\byour .*resistance"
+    r"|\bguard\b|charges? (?:gained|used)|\breservation|\bcosts?\b|\brequires?\b|movement speed|\bendurance charge|flask"
+    r"|slow magnitude|\bhinder|\bmaim|immobilisation|limit \d+ marked|corresponding debuff|resets this skill's cooldown"
+    r"|^socketed curse skills apply in an aura|^grants item|^supported skills cannot|\bunusable\b|^conditional requirements",
+    re.IGNORECASE,
+)
+# Plain damage wins over the exclusions above, so "deals 30% more Damage and costs more Mana" stays in.
+_DEALS_RE = re.compile(
+    r"\bdeals?\b|(?:more|increased) (?:\w+ )?damage\b(?! taken)|increases? (?:\w+ )?damage taken"
+    r"|\bboosted\b|\bto trigger\b|^triggers\b|\bto break .*armour",
+    re.IGNORECASE,
+)
+# Skill variants that use something up, e.g. "Fire-Infused" or "Frenzy-Charged". PoB2 never checks the supply.
+_FUELLED_RE = re.compile(r"infused|charged\b|empowered|perfect|vs frozen|combo", re.IGNORECASE)
+MAX_ENEMY_LEVEL = 85
+_LEVEL_CAP_RE = re.compile(r"does not apply to enemies above level (\d+)", re.IGNORECASE)
+_RULE_TERMS = (
+    "Impale", "Spectral Impale", "Electrified Impale", "Neurotoxin", "Necrotic Poison", "Festering Wounds", "Surpassing Chance",
+    "Ambushing", "Corrupted Blood", "Empowered", "Aftershocks", "Critical Weakness", "Withered", "Darkness", "Stolen Sight", "Blood Loss",
+)  # fmt: skip
+
+
+def mechanics_of(line: str) -> tuple[str, ...]:
+    """The damage mechanics a line belongs to. Empty when it does not change outgoing damage.
+
+    "Recover Life when you Extract an Impale" names a damage mechanic but is not damage."""
+    if _NOT_DAMAGE_RE.search(line) and not _DEALS_RE.search(line):
+        return ()
+    if _CONDITIONAL_DAMAGE_RE.search(line):
+        return ("Damage",)
+    # "Impale Magnitude per Necrotic Poison" is about Impales; the Poison only sets how much.
+    subject = re.sub(r"\bper\b.*", "", line, flags=re.IGNORECASE)
+    named = tuple(name for name, pattern in _NAMED_RES if pattern.search(subject)) or tuple(name for name, pattern in _NAMED_RES if pattern.search(line))
+    return named or next(((name,) for name, pattern in _GENERAL_RES if pattern.search(line)), ())
+
+
+def _join_wrapped(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Some unique item lines wrap: "... inflict Corrupted Blood on" / "Hit equal to 25% of Damage dealt"."""
+    out: list[dict[str, Any]] = []
+    for issue in items:
+        before = out[-1] if out else {}
+        if before.get("slot") == issue.get("slot") and str(before.get("line") or "").endswith((" on", " to", " of")):
+            before["line"] = f"{before['line']} {issue.get('line')}"
+        else:
+            out.append(dict(issue))
+    return out
+
+
+def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, Any]:
+    """Group an `audit_unparsed_mods` result. `needs_answer` marks mechanics a guide must account for."""
+    stats = audit.get("stats") or {}
+    counted = {int((stats.get("offense") or {}).get("main_socket_group") or 1)}
+    counted |= {int(g["index"]) for g in stats.get("skills") or [] if g.get("include_in_full_dps") and g.get("enabled", True)}
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
+    level = int(((audit.get("stats") or {}).get("character") or {}).get("level") or 0)
+    enemy_level = int((audit.get("build_context") or {}).get("enemy_level") or min(level, MAX_ENEMY_LEVEL))
+    no_effect: list[str] = []
+
+    def add(line: Any, source: str, core: bool, key: bool = False) -> None:
+        text = " ".join(str(line or "").split())
+        for mechanic in mechanics_of(text):
+            row = merged.setdefault((mechanic, text, source), {"line": text, "source": source, "times": 0, "core": False, "key": False})
+            row["times"] += 1
+            row["key"] = row["key"] or key
+            row["core"] = row["core"] or core
+
+    for issue in audit.get("gems") or []:
+        cap = _LEVEL_CAP_RE.search(str(issue.get("line") or ""))
+        if cap:
+            # PoB2 counts the curse on every enemy, whatever its level.
+            if int(cap.group(1)) < enemy_level:
+                no_effect.append(
+                    f"{issue.get('gem_name')} does nothing to enemies above level {cap.group(1)}, but PoB2 counts it. "
+                    f"The enemy here is level {enemy_level}, so raise the gem to level 18, where this limit is gone, or turn it off."
+                )
+            continue
+        main = int(issue.get("group_index") or 0) in counted
+        add(issue.get("line"), str(issue.get("gem_name") or "gem"), main, main)
+    for issue in audit.get("passives") or []:
+        add(issue.get("line"), str(issue.get("node_name") or "passive").strip(), True, bool(issue.get("ascendancy")) or issue.get("node_type") in ("Notable", "Keystone"))
+    for issue in _join_wrapped(audit.get("items") or []):
+        if not re.match(r"(?:Flask|Charm)", str(issue.get("slot") or "")):
+            add(issue.get("line"), str(issue.get("item_name") or issue.get("base_name") or "item"), True, str(issue.get("rarity")).upper() == "UNIQUE")
+
+    for block in audit.get("custom_mod_blocks") or []:
+        if block.get("enabled"):
+            for issue in block.get("unparsed_lines") or []:
+                add(issue.get("line"), f"custom modifiers: {block.get('title') or 'Default'}", True, True)
+
+    # Every Ambush spends Darkness, whether or not a skill mentions it.
+    if any(mechanic == "Ambush" and row["core"] for (mechanic, _, _), row in merged.items()):
+        rule = "Ambushing Attacks spend all your Darkness for 2% more damage each, with up to 30 by default"
+        merged["Darkness", rule, ""] = {"line": rule, "source": "game rule", "times": 1, "core": True, "key": True}
+    # A line such as "Empowers your next 4 Attacks to Trigger Virulent Burst" needs one answer, not two.
+    lines_of = {name: {text for mechanic, text, _ in merged if mechanic == name} for name in ("Triggered damage", "Empowering buffs")}
+    if lines_of["Empowering buffs"] <= lines_of["Triggered damage"]:
+        merged = {k: row for k, row in merged.items() if k[0] != "Empowering buffs"}
+
+    groups: list[dict[str, Any]] = []
+    for name in MECHANIC_NAMES:
+        rows = [row for (mechanic, _, _), row in merged.items() if mechanic == name]
+        if not rows:
+            continue
+        # What defines the build (main skill, notables, uniques) comes before small passives that repeat.
+        rows.sort(key=lambda r: (not r["core"], not r["key"], -r["times"], r["line"]))
+        shown = []
+        for r in rows[:lines_per_mechanic]:
+            repeat = f", x{r['times']}" if r["times"] > 1 else ""
+            shown.append(f"{r['line']} ({r['source']}{repeat})")
+        group: dict[str, Any] = {"mechanic": name, "needs_answer": any(r["core"] for r in rows), "lines": shown}
+        if len(rows) > lines_per_mechanic:
+            group["more_lines"] = len(rows) - lines_per_mechanic
+        terms = keywords.mentioned(" ".join(f"{r['line']} {r['source']}" for r in rows), _RULE_TERMS)
+        if terms:
+            group["look_up"] = terms
+        groups.append(group)
+    groups.sort(key=lambda g: not g["needs_answer"])
+    out: dict[str, Any] = {}
+    offense = stats.get("offense") or {}
+    variant = str(offense.get("main_skill_stat_set_label") or "")
+    if _FUELLED_RE.search(variant):
+        out["counted_on_every_use"] = [
+            f"PoB2 treats every {offense.get('main_skill_name')} as '{variant}'. Work out how often the build can really pay for that "
+            "(infusions, charges, cooldown, mana) and give the damage of the whole cycle, not this DPS."
+        ]
+    if charge := offense.get("charged_in_stages"):
+        most = charge.get("max_stages") if isinstance(charge, dict) else None
+        held = f" This build is measured at {charge.get('stages') or 1:g} of {most:g} stages; set `stage_count` on the gem to change that." if most else (
+            " PoB2 does not model the stages of this skill at all, so its hit is the one without extra stages."
+        )
+        out.setdefault("counted_on_every_use", []).append(
+            f"{offense.get('main_skill_name')} is held down to build up stages. PoB2 counts quick uses at {offense.get('speed') or 0:.2f} per second, which "
+            f"makes its DPS and any Bleed or Poison from repeated hits wrong for a charged hit. Work out one full charge: damage at full stages, seconds to charge, then the wait until the next one.{held}"
+        )
+    if any(block.get("enabled") for block in audit.get("custom_mod_blocks") or []):
+        out["custom_modifiers_active"] = True
+    if no_effect:
+        out["counted_but_has_no_effect"] = list(dict.fromkeys(no_effect))
+    if groups:
+        out["mechanics"] = groups
+    return out
+
+
+def for_build(client: Any, build_id: str) -> dict[str, Any]:
+    """The damage PoB2 leaves out of this build, or {} when it counts everything."""
+    return summarize(client.call("audit_unparsed_mods", build_id=build_id))
+
+
+NOTE = (
+    "PoB2 ignores these, so the DPS above leaves them out. Read the rule with explain_keywords before describing one, "
+    "estimate it (estimate_impale_combo for Impale), and record each in the stage's damage_gaps. "
+    "audit_unparsed_mods has the full list, including lines this summary leaves out because they do not look like damage."
+)

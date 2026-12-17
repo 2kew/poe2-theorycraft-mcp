@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import difflib
 import math
+import re
 import sqlite3
 from typing import Any
 
@@ -64,6 +66,80 @@ STAGE_TARGETS: dict[str, dict[str, float]] = {
         "ms_good": 1.25,
     },
 }
+
+STAGE_TYPES: tuple[str, ...] = tuple(STAGE_TARGETS)
+
+# Highest character level still scored as Acts 1-2, and as entry mapping, when only "campaign" or "maps" is given.
+_CAMPAIGN_EARLY_MAX_LEVEL = 33
+_EARLY_MAPS_MAX_LEVEL = 84
+
+_STAGE_ALIASES: dict[str, str] = {
+    "early_campaign": "campaign_early",
+    "late_campaign": "campaign_late",
+    "interlude": "campaign_late",
+    "interludes": "campaign_late",
+    "early_mapping": "early_maps",
+    "early_map": "early_maps",
+    "late_maps": "endgame",
+    "end_game": "endgame",
+    "pinnacle_boss": "pinnacle",
+    "pinnacle_bosses": "pinnacle",
+    "uber": "pinnacle",
+    "ubers": "pinnacle",
+}
+_LEVEL_DEPENDENT_STAGES: dict[str, tuple[int, str, str]] = {
+    **{
+        name: (_CAMPAIGN_EARLY_MAX_LEVEL, "campaign_early", "campaign_late")
+        for name in ("campaign", "leveling", "levelling", "acts")
+    },
+    **{name: (_EARLY_MAPS_MAX_LEVEL, "early_maps", "endgame") for name in ("maps", "map", "mapping")},
+}
+# "act1", "Act 3", "campaign_act_2" and progression profile names such as "act2_trial1".
+_ACT_RE = re.compile(r"(?:campaign_)?act_?([1-9])(?:_(?:early|end|trial_?\d))?")
+
+
+def resolve_stage_type(stage_type: str, character_level: float | None = None) -> str:
+    """Return the canonical scoring stage for a stage name or common alias; raise ValueError for anything else."""
+    norm = re.sub(r"[\s\-]+", "_", stage_type.strip().lower()) if isinstance(stage_type, str) else ""
+    if norm in STAGE_TARGETS:
+        return norm
+    if norm in _STAGE_ALIASES:
+        return _STAGE_ALIASES[norm]
+    act = _ACT_RE.fullmatch(norm)
+    if act:
+        return "campaign_early" if int(act.group(1)) <= 2 else "campaign_late"
+    accepted = f"Accepted stages: {', '.join(STAGE_TYPES)}."
+    if norm in _LEVEL_DEPENDENT_STAGES:
+        max_level, lower, upper = _LEVEL_DEPENDENT_STAGES[norm]
+        if not character_level:
+            raise ValueError(
+                f"stage_type '{stage_type}' needs a character level to choose between '{lower}' and '{upper}'. {accepted}"
+            )
+        return lower if float(character_level) <= max_level else upper
+    close = difflib.get_close_matches(norm, [*STAGE_TYPES, *_STAGE_ALIASES], n=1, cutoff=0.6)
+    hint = f" Did you mean '{_STAGE_ALIASES.get(close[0], close[0])}'?" if close else ""
+    raise ValueError(f"Unknown stage_type {stage_type!r}.{hint} {accepted}")
+
+
+def select_dps_metric(offense: dict[str, Any]) -> tuple[str, float]:
+    """Pick the main skill's own DPS: Combined DPS, else hit DPS, else DoT DPS.
+
+    Full DPS is never graded: it adds up every enabled skill, as if all of them were used at once.
+    Guides saved before the worker corrected "average damage" skills hold one hit as Combined DPS. Their hit and
+    DoT DPS add up to more than that, so the sum is graded.
+    """
+    rated = float(offense.get("total_dps", 0) or 0) + float(offense.get("total_dot_dps", 0) or 0)
+    combined = float(offense.get("combined_dps", 0) or 0)
+    if "shows_average_damage" not in offense and combined > 0 and rated > combined * 1.001:
+        return "hit_plus_dot_dps", rated
+    for metric in ("combined_dps", "total_dps", "total_dot_dps"):
+        value = float(offense.get(metric, 0) or 0)
+        if value > 0:
+            return metric, value
+    return "combined_dps", 0.0
+
+
+_DPS_METRIC_LABELS = {"combined_dps": "Combined DPS", "total_dps": "Hit DPS", "total_dot_dps": "DoT DPS", "hit_plus_dot_dps": "Hit + DoT DPS"}
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 10.0) -> float:
@@ -129,6 +205,33 @@ def _infer_clear_tags(stats: dict[str, Any], conn: sqlite3.Connection | None = N
     return sorted(tags)
 
 
+# How the stage is named in text that players read.
+STAGE_NAMES = {
+    "campaign_early": "the early campaign",
+    "campaign_late": "the late campaign",
+    "early_maps": "early maps",
+    "endgame": "endgame maps",
+    "pinnacle": "pinnacle bosses",
+}
+_SCORE_NAMES = {
+    "clear_speed": "clearing packs", "bossing": "boss damage", "survivability": "surviving hits",
+    "button_comfort": "number of buttons", "sustain": "mana and Spirit", "swap_smoothness": "requirements and gear",
+}  # fmt: skip
+_GATE_NAMES = {
+    "DPS": "damage", "1-Shot Safety": "surviving big hits", "Resists": "elemental resistances", "Spirit": "Spirit",
+    "Pool": "life or mana left after reservations", "Combat Loop": "mana for the rotation", "Attributes": "attribute requirements",
+}  # fmt: skip
+
+
+def _join(parts: list[str]) -> str:
+    return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+
+
+def _hit(value: Any) -> str:
+    """PoB2 gives no number for damage the character is immune to."""
+    return "immune" if value == math.inf else f"{value:,.0f}"
+
+
 def _grade_from_score(score: float, fail_count: int) -> str:
     if fail_count >= 2 and score > 6.4:
         score = 6.4
@@ -153,13 +256,22 @@ def audit_build_feel(
     active_buttons: int = 2,
     clear_tags: list[str] | None = None,
     ramp_time_s: float = 1.0,
+    guide_dps: tuple[float, str] | None = None,
     combat_sim_result: dict[str, Any] | None = None,
-    mandatory_uniques: int = 0,
+    mandatory_uniques: int | None = None,
     conn: sqlite3.Connection | None = None,
     boss_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates."""
-    st_key = stage_type if stage_type in STAGE_TARGETS else "endgame"
+    """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates.
+
+    ``stage_type`` accepts ``STAGE_TYPES`` and the aliases in ``resolve_stage_type``; other names raise ValueError.
+    ``dps`` in the result names the graded metric, so a guide can print the same number.
+    """
+    if combat_sim_result and not combat_sim_result.get("bottleneck_diagnosis"):
+        raise ValueError(
+            "combat_sim_result has no 'bottleneck_diagnosis'. Pass the whole simulate_combat_loop result."
+        )
+    st_key = resolve_stage_type(stage_type, (stats.get("character") or {}).get("level"))
     tgt = STAGE_TARGETS[st_key]
 
     char = stats.get("character", {})
@@ -169,36 +281,52 @@ def audit_build_feel(
 
     inferred_tags = clear_tags if clear_tags is not None else _infer_clear_tags(stats, conn=conn)
     gates: list[dict[str, str]] = []
+    place = STAGE_NAMES.get(st_key, st_key)
 
-    # 1. Effective DPS & Bossing (prefer sustained boss stats over conditional full_dps)
-    if boss_stats is not None:
-        boff = boss_stats.get("offense", {})
-        eff_dps = float(boff.get("combined_dps", 0) or 0)
-        if eff_dps <= 0:
-            eff_dps = float(boff.get("total_dps", 0) or 0) + float(boff.get("total_dot_dps", 0) or 0)
-    else:
-        breakdown = list(off.get("full_dps_breakdown") or [])
-        has_triggered = any(item.get("trigger") for item in breakdown)
-        comb = float(off.get("combined_dps", 0) or 0)
-        if has_triggered and comb > 0:
-            eff_dps = comb
-        else:
-            eff_dps = max(
-                comb,
-                float(off.get("full_dps", 0) or 0),
-                float(off.get("total_dps", 0) or 0) + float(off.get("total_dot_dps", 0) or 0),
-            )
+    # 1. Main-skill DPS & Bossing (sustained boss stats when supplied)
+    graded_off = boss_stats.get("offense", {}) if boss_stats is not None else off
+    dps_metric, eff_dps = select_dps_metric(graded_off)
+    pob_dps = eff_dps
+    # The guide's own figure adds what PoB2 keeps apart (poison) and leaves out what the rotation cannot keep up.
+    # Grade that one: two different numbers for one build only confuse the reader.
+    if guide_dps:
+        eff_dps = float(guide_dps[0])
+    full_dps = float(graded_off.get("full_dps", 0) or 0)
     boss_raw = _log_curve(eff_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"])
     ramp_penalty = max(0.0, (float(ramp_time_s) - 1.5) * 0.8)
     boss_score = _clamp(boss_raw - ramp_penalty)
 
-    dps_label = "Sustained Boss DPS" if boss_stats is not None else "Effective DPS"
+    metric_label = _DPS_METRIC_LABELS[dps_metric]
+    dps_label = f"Sustained Boss {metric_label}" if boss_stats is not None else metric_label
+    if guide_dps:
+        dps_label = guide_dps[1]
+    enemy = graded_off.get("enemy")
+    against = {"None": " against normal monsters", "Boss": " against a map boss", "Pinnacle": " against a pinnacle boss", "Uber": " against an uber boss"}.get(str(enemy), "")
+    dps_report: dict[str, Any] = {
+        "metric": dps_metric,
+        "label": dps_label,
+        "value": round(eff_dps, 1),
+        "skill": off.get("main_skill_name") or None,
+        "scope": "boss_sustained" if boss_stats is not None else "current_config",
+        "full_dps": round(full_dps, 1),
+    }
+    if guide_dps:
+        dps_report["note"] = f"The guide's own figure is graded. PoB2's {metric_label} is {pob_dps:,.0f}."
+    elif graded_off.get("shows_average_damage") or dps_metric == "hit_plus_dot_dps":
+        dps_report["note"] = (
+            "PoB2 shows this skill as average damage per use. This per-second figure assumes back-to-back uses at its "
+            "attack or cast speed, so charge-up, cooldown or setup time lowers it."
+        )
+    elif eff_dps <= 0:
+        dps_report["note"] = "PoB2 reports no DPS for the main skill. Check the main skill and weapon, or treat it as not modeled."
+    elif full_dps > eff_dps * 1.05:
+        dps_report["note"] = "Full DPS adds up several skills, so it is shown for reference and not graded."
     if eff_dps < tgt["dps_floor"]:
-        gates.append({"status": "FAIL", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is below {st_key} floor ({tgt['dps_floor']:,.0f})."})
+        gates.append({"status": "FAIL", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."})
     elif eff_dps < tgt["dps_good"]:
-        gates.append({"status": "WARN", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) clears {st_key} floor, below smooth target ({tgt['dps_good']:,.0f})."})
+        gates.append({"status": "WARN", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is enough for {place}, but fights are slow below {tgt['dps_good']:,.0f}."})
     else:
-        gates.append({"status": "PASS", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) meets/exceeds {st_key} benchmark ({tgt['dps_good']:,.0f})."})
+        gates.append({"status": "PASS", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is comfortable for {place} ({tgt['dps_good']:,.0f} or more)."})
 
     # 2. Clear Speed
     ms = float(dfn.get("movement_speed_mod", 1.0) or 1.0)
@@ -210,48 +338,57 @@ def audit_build_feel(
     clear_score = _clamp(ms_pts + spd_pts + cov_pts)
 
     # 3. Survivability
-    phys_mh = float(dfn.get("phys_max_hit", 0) or 0)
-    ele_mh = min(
-        float(dfn.get("fire_max_hit", 0) or 0),
-        float(dfn.get("cold_max_hit", 0) or 0),
-        float(dfn.get("lightning_max_hit", 0) or 0),
-    )
-    chaos_mh = float(dfn.get("chaos_max_hit", 0) or 0)
+    def max_hit(kind: str) -> float:
+        # PoB2 has an infinite maximum hit for damage the character is immune to, which arrives as None.
+        value = dfn.get(f"{kind}_max_hit", 0)
+        return math.inf if value is None else float(value)
+
+    phys_mh = max_hit("phys")
+    ele_mh = min(max_hit("fire"), max_hit("cold"), max_hit("lightning"))
+    chaos_mh = math.inf if dfn.get("chaos_inoculation") else max_hit("chaos")
     worst_mh = min(phys_mh, ele_mh) if (phys_mh > 0 and ele_mh > 0) else max(phys_mh, ele_mh)
     mh_score = _log_curve(worst_mh, tgt["max_hit_floor"], tgt["max_hit_good"], tgt["max_hit_great"])
 
+    ignored_res = {str(r).lower() for r in dfn.get("resists_ignored") or []}
     min_ele_res = min(
-        float(dfn.get("fire_res", -50) or 0),
-        float(dfn.get("cold_res", -50) or 0),
-        float(dfn.get("lightning_res", -50) or 0),
+        (float(dfn.get(f"{e}_res", -50) or 0) for e in ("fire", "cold", "lightning") if e not in ignored_res),
+        default=tgt["ele_res_floor"],
     )
     chaos_res = 100.0 if dfn.get("chaos_inoculation") else float(dfn.get("chaos_res", 0) or 0)
     res_pen = 0.0
     if min_ele_res < tgt["ele_res_floor"]:
         deficit = tgt["ele_res_floor"] - min_ele_res
         res_pen += min(3.5, deficit / 15.0)
-        gates.append({"status": "FAIL" if deficit >= 20 else "WARN", "category": "Resists", "message": f"Min elemental resist is {min_ele_res:.0f}% (target {tgt['ele_res_floor']:.0f}%)."})
+        gates.append({"status": "FAIL" if deficit >= 20 else "WARN", "category": "Resists", "message": f"Lowest elemental resistance is {min_ele_res:.0f}%. Aim for {tgt['ele_res_floor']:.0f}%."})
     else:
-        gates.append({"status": "PASS", "category": "Resists", "message": f"Elemental resistances meet {st_key} cap ({min_ele_res:.0f}%)."})
+        gates.append({"status": "PASS", "category": "Resists", "message": f"Elemental resistances are high enough for {place} ({min_ele_res:.0f}%)."})
 
     if chaos_res < tgt["chaos_res_floor"]:
         res_pen += min(1.5, (tgt["chaos_res_floor"] - chaos_res) / 25.0)
-        gates.append({"status": "WARN", "category": "Chaos Res", "message": f"Chaos resist is {chaos_res:.0f}% (target {tgt['chaos_res_floor']:.0f}%+)."})
+        gates.append({"status": "WARN", "category": "Chaos Res", "message": f"Chaos resistance is {chaos_res:.0f}%. Aim for {tgt['chaos_res_floor']:.0f}% or more."})
 
     rec_total = (
         float(dfn.get("net_life_regen", 0) or 0)
         + float(dfn.get("net_es_regen", 0) or 0)
         + float(dfn.get("life_leech_rate", 0) or 0)
     )
+    # Life spent on skills is recovery that does not heal the character.
+    life_spend_ps = float(off.get("life_cost", 0) or 0) * max(0.5, spd) + float(off.get("life_cost_per_s", 0) or 0)
+    life_rec = float(dfn.get("net_life_regen", 0) or 0) + float(dfn.get("life_leech_rate", 0) or 0)
+    rec_total -= life_spend_ps
     rec_bonus = 0.7 if rec_total >= 100 else (0.3 if rec_total > 0 else -0.5)
     surv_score = _clamp(mh_score - res_pen + rec_bonus)
 
-    if worst_mh < tgt["max_hit_floor"]:
-        gates.append({"status": "FAIL", "category": "1-Shot Safety", "message": f"Phys/Ele Max Hit ({worst_mh:,.0f}, Chaos {chaos_mh:,.0f}) is below {st_key} safety floor ({tgt['max_hit_floor']:,.0f})."})
-    elif worst_mh < tgt["max_hit_good"]:
-        gates.append({"status": "WARN", "category": "1-Shot Safety", "message": f"Phys/Ele Max Hit ({worst_mh:,.0f}, Chaos {chaos_mh:,.0f}) is playable but below comfortable ({tgt['max_hit_good']:,.0f})."})
+    if chaos_mh == math.inf:
+        hits = f"Survives a hit of {_hit(phys_mh)} physical or {_hit(ele_mh)} elemental damage, and is immune to chaos damage"
     else:
-        gates.append({"status": "PASS", "category": "1-Shot Safety", "message": f"Phys/Ele Max Hit ({worst_mh:,.0f}, Chaos {chaos_mh:,.0f}) clears {st_key} comfort floor."})
+        hits = f"Survives a hit of {_hit(phys_mh)} physical, {_hit(ele_mh)} elemental or {_hit(chaos_mh)} chaos damage"
+    if worst_mh < tgt["max_hit_floor"]:
+        gates.append({"status": "FAIL", "category": "1-Shot Safety", "message": f"{hits}. That is too low for {place}, where {tgt['max_hit_floor']:,.0f} is the minimum."})
+    elif worst_mh < tgt["max_hit_good"]:
+        gates.append({"status": "WARN", "category": "1-Shot Safety", "message": f"{hits}. Playable, but {tgt['max_hit_good']:,.0f} would be comfortable."})
+    else:
+        gates.append({"status": "PASS", "category": "1-Shot Safety", "message": f"{hits}. Comfortable for {place}."})
 
     # 4. Button Comfort
     btns = max(1, int(active_buttons))
@@ -269,7 +406,7 @@ def audit_build_feel(
         btn_base += 0.5
     comfort_score = _clamp(btn_base)
     if btns >= 4:
-        gates.append({"status": "WARN", "category": "Comfort", "message": f"{btns} active combat buttons risks piano-rotation fatigue."})
+        gates.append({"status": "WARN", "category": "Comfort", "message": f"{btns} buttons to press in a fight, which is a lot to keep track of."})
 
     # 5. Resource & Spirit Sustain
     spirit_unres = float(dfn.get("spirit_unreserved", 0) or 0)
@@ -277,38 +414,47 @@ def audit_build_feel(
     life_unres = float(dfn.get("life_unreserved", 0) or 0)
     mana_cost = float(off.get("mana_cost", 0) or 0)
     mana_rec = float(dfn.get("mana_regen", 0) or 0) + float(dfn.get("mana_leech_rate", 0) or 0)
-    mana_spend_ps = mana_cost * max(0.5, spd)
+    mana_spend_ps = mana_cost * max(0.5, spd) + float(off.get("mana_cost_per_s", 0) or 0)
 
     sustain_score = 8.8
     spirit_tot = float(dfn.get("spirit", 0) or 0)
     char_level = float(char.get("level", 90) or 90)
+    # Gear and ascendancies can add Spirit early; only quest rewards can come from a later act.
+    quest_raw = dfn.get("spirit_from_quests")
+    quest_spirit = spirit_tot if quest_raw is None else float(quest_raw)
     if spirit_unres < 0:
         sustain_score -= 4.5
-        gates.append({"status": "FAIL", "category": "Spirit", "message": f"Unreserved Spirit is negative ({spirit_unres:.0f}). Persistent buffs won't stay active."})
-    elif st_key in ("campaign_early", "campaign_late") and char_level < 60 and spirit_tot >= 100:
+        gates.append({"status": "FAIL", "category": "Spirit", "message": f"Short of {-spirit_unres:.0f} Spirit, so not all of the always-on skills can be active together."})
+    elif st_key in ("campaign_early", "campaign_late") and char_level < 60 and quest_spirit >= 100:
         sustain_score -= 1.2
-        gates.append({"status": "WARN", "category": "Campaign Spirit", "message": f"Character Lv {char_level:.0f} has {spirit_tot:.0f} Spirit (future quest Spirit defaults likely enabled; Acts 1-2 have 30 Spirit, Acts 3-4 have 60)."})
+        gates.append({"status": "WARN", "category": "Campaign Spirit", "message": f"Character Lv {char_level:.0f} has {quest_spirit:.0f} Spirit from quests (future quest Spirit defaults likely enabled; Acts 1-2 have 30 Spirit, Acts 3-4 have 60)."})
     else:
-        gates.append({"status": "PASS", "category": "Spirit", "message": f"Spirit budget valid ({spirit_unres:.0f} unreserved / {spirit_tot:.0f} total)."})
+        gates.append({"status": "PASS", "category": "Spirit", "message": f"Enough Spirit for every always-on skill ({spirit_unres:.0f} of {spirit_tot:.0f} left)."})
 
     if mana_unres < 0 or life_unres <= 0:
         sustain_score -= 4.0
         gates.append({"status": "FAIL", "category": "Pool", "message": "Unreserved Mana or Life is invalid."})
     elif mana_spend_ps > 0 and mana_rec < mana_spend_ps * 0.75:
         sustain_score -= 2.0
-        gates.append({"status": "WARN", "category": "Mana Sustain", "message": f"Mana spend ({mana_spend_ps:.1f}/s) exceeds regen/leech ({mana_rec:.1f}/s); requires flask or on-hit/kill mana."})
+        gates.append({"status": "WARN", "category": "Mana Sustain", "message": f"Holding the main skill down spends {mana_spend_ps:.0f} mana per second and {mana_rec:.0f} comes back. Pause, or use a mana flask."})
+
+    if life_spend_ps > life_rec:
+        sustain_score -= 2.0
+        gates.append({"status": "WARN", "category": "Life Sustain", "message": f"Skills cost {life_spend_ps:,.0f} Life/s, but regen and leech return {life_rec:,.0f}/s. Say what refills the rest."})
+    elif life_spend_ps > 0:
+        gates.append({"status": "PASS", "category": "Life Sustain", "message": f"Regen and leech ({life_rec:,.0f}/s) cover the {life_spend_ps:,.0f} Life/s that skills cost, leaving {life_rec - life_spend_ps:,.0f}/s to heal. Leech stops when nothing is hit."})
 
     if combat_sim_result:
         diag = str(combat_sim_result.get("bottleneck_diagnosis", ""))
         if diag == "Sustainable loop":
             sustain_score = max(sustain_score, 9.2)
-            gates.append({"status": "PASS", "category": "Combat Loop", "message": "33ms tick simulation confirmed sustainable trigger & resource loop."})
+            gates.append({"status": "PASS", "category": "Combat Loop", "message": "Combat simulation confirmed sustainable trigger & resource loop."})
         elif diag in ("Mana starved", "Charge limited"):
             sustain_score = min(sustain_score, 4.5)
-            gates.append({"status": "FAIL", "category": "Combat Loop", "message": f"33ms tick simulation flagged '{diag}'."})
+            gates.append({"status": "FAIL", "category": "Combat Loop", "message": f"Combat simulation flagged '{diag}'."})
         elif diag:
             sustain_score = min(sustain_score, 6.8)
-            gates.append({"status": "WARN", "category": "Combat Loop", "message": f"33ms tick simulation flagged '{diag}'."})
+            gates.append({"status": "WARN", "category": "Combat Loop", "message": f"Combat simulation flagged '{diag}'."})
     sustain_score = _clamp(sustain_score)
 
     # 6. Swap & Gear Smoothness
@@ -321,10 +467,11 @@ def audit_build_feel(
     else:
         gates.append({"status": "PASS", "category": "Attributes", "message": "All attribute requirements met."})
 
-    if st_key in ("campaign_early", "campaign_late") and mandatory_uniques > 0:
-        swap_score -= min(3.5, mandatory_uniques * 1.8)
-        gates.append({"status": "WARN", "category": "SSF/Campaign", "message": f"Relies on {mandatory_uniques} mandatory unique(s) during campaign."})
-    elif mandatory_uniques >= 4:
+    uniques = mandatory_uniques or 0
+    if st_key in ("campaign_early", "campaign_late") and uniques > 0:
+        swap_score -= min(3.5, uniques * 1.8)
+        gates.append({"status": "WARN", "category": "SSF/Campaign", "message": f"Relies on {uniques} mandatory unique(s) during campaign."})
+    elif uniques >= 4:
         swap_score -= 1.2
     swap_score = _clamp(swap_score)
 
@@ -338,28 +485,39 @@ def audit_build_feel(
         1,
     )
     fail_cnt = sum(1 for g in gates if g["status"] == "FAIL")
-    grade = _grade_from_score(overall, fail_cnt)
+    by_name = {
+        "clear_speed": clear_score, "bossing": boss_score, "survivability": surv_score,
+        "button_comfort": comfort_score, "sustain": sustain_score, "swap_smoothness": swap_score,
+    }  # fmt: skip
+    weak = [_SCORE_NAMES[k] for k, v in sorted(by_name.items(), key=lambda kv: kv[1]) if v < 5.0]
+    # One good average must not hide a weak spot, so a build with one is not graded above B.
+    grade = _grade_from_score(min(overall, 7.3) if weak else overall, fail_cnt)
 
-    if fail_cnt == 0 and overall >= 8.2:
-        verdict = f"Feels great for {st_key}: snappy clear, smooth {btns}-button loop, and solid {st_key} defenses."
-    elif fail_cnt == 0:
-        verdict = f"Playable and balanced for {st_key}; check WARN tags to push into S-tier comfort."
+    if fail_cnt:
+        broken = list(dict.fromkeys(_GATE_NAMES.get(g["category"], g["category"]) for g in gates if g["status"] == "FAIL"))
+        verdict = f"Risky for {place}. Below the safe minimum: {_join(broken)}."
+    elif weak:
+        verdict = f"Works for {place}, but has a weak spot: {_join(weak)}."
+    elif overall >= 8.2:
+        verdict = f"Strong in {place}, with no weak spot in these checks."
     else:
-        verdict = f"Do NOT ship/swap yet: {fail_cnt} critical gate(s) failed for {st_key}."
+        verdict = f"Works for {place}. The checks below show what to improve."
 
     return {
         "stage_type": st_key,
+        "stage_type_input": stage_type,
         "overall_score": overall,
         "grade": grade,
         "verdict": verdict,
+        "dps": dps_report,
         "clear_tags": inferred_tags,
         "scores": {
-            "clear_speed": {"score": clear_score, "note": f"MS {(ms*100):.0f}%, Speed {spd:.2f}/s, tags: {', '.join(inferred_tags) or 'Single-target'}"},
-            "bossing": {"score": boss_score, "note": f"{eff_dps:,.0f} {'sustained boss' if boss_stats is not None else 'effective'} DPS (ramp {ramp_time_s:.1f}s)"},
-            "survivability": {"score": surv_score, "note": f"Phys/Ele Max Hit {worst_mh:,.0f}, Chaos {chaos_mh:,.0f}, Min Ele Res {min_ele_res:.0f}%, Chaos {chaos_res:.0f}%"},
-            "button_comfort": {"score": comfort_score, "note": f"{btns} active button(s), Speed {spd:.2f}/s"},
-            "sustain": {"score": sustain_score, "note": f"Spirit unreserved {spirit_unres:.0f}, Mana regen+leech {mana_rec:.1f}/s vs ~{mana_spend_ps:.1f}/s"},
-            "swap_smoothness": {"score": swap_score, "note": f"{len(attr_warns)} attr warning(s), {mandatory_uniques} mandatory unique(s)"},
+            "clear_speed": {"score": clear_score, "note": f"Movement speed {(ms*100):.0f}%, {spd:.2f} uses per second, {', '.join(inferred_tags) or 'single target'}"},
+            "bossing": {"score": boss_score, "note": f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "")},
+            "survivability": {"score": surv_score, "note": f"{hits}. Lowest elemental resistance {min_ele_res:.0f}%, chaos {_hit(math.inf) if dfn.get('chaos_inoculation') else f'{chaos_res:.0f}%'}"},
+            "button_comfort": {"score": comfort_score, "note": f"{btns} button{'s' * (btns != 1)} to press, {spd:.2f} uses per second"},
+            "sustain": {"score": sustain_score, "note": f"{spirit_unres:.0f} Spirit left. Mana: {mana_rec:.0f} back per second, {mana_spend_ps:.0f} spent while holding the skill down"},
+            "swap_smoothness": {"score": swap_score, "note": ("Attribute requirements met" if not attr_warns else f"{len(attr_warns)} attribute requirement{'s' * (len(attr_warns) != 1)} not met") + ("" if mandatory_uniques is None else f", {uniques} required unique{'s' * (uniques != 1)}")},
         },
         "gates": gates,
     }

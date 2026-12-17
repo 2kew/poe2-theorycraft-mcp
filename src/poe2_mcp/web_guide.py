@@ -5,20 +5,41 @@ from __future__ import annotations
 import base64
 import html
 import http.server
+import itertools
 import json
 import math
+import os
 import re
 import shutil
 import socketserver
 import sqlite3
+import struct
 import urllib.request
+import uuid
 import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from poe2_mcp import damage_coverage, privacy
 from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, POB2_DIR, USER_POB2_BUILDS_DIR, ensure_directories
-from poe2_mcp.feel_audit import audit_build_feel
+from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
+from poe2_mcp.guide_preflight import (
+    BLOCKING_CODES,
+    DAMAGE_PROFILE_KEYS,
+    GAP_FIELDS,
+    UPKEEP_FIELDS,
+    GuidePreflightError,
+    build_report,
+    check_authored_fields,
+    finding,
+    compare_with_rules,
+    damage_range,
+    figure_range,
+    is_valid_dps,
+    parse_guide_spec,
+    run_preflight,
+)
 from poe2_mcp.guide_schema import (
     BuildGuideSpec,
     decode_guide_share_code,
@@ -27,7 +48,9 @@ from poe2_mcp.guide_schema import (
     format_guide_share_url,
 )
 from poe2_mcp.pob_client import PoB2Client, get_pob_client
-from poe2_mcp.pob_codec import decode_pob_code
+from poe2_mcp.pob_codec import check_build_xml, decode_pob_code, drop_unequipped_items, encode_pob_code, strip_code_identifiers, strip_identifiers
+from poe2_mcp.rotation_cost import other_set_warnings
+from poe2_mcp.trade_search import TRADE_LEAGUE, build_trade_searches
 from poe2_mcp.tree_layout import build_guide_tree_payload
 
 
@@ -782,63 +805,6 @@ def _compact_stage_for_ui(st: Any) -> dict[str, Any]:
     return d
 
 
-def _render_radar_svg(scores: dict[str, Any]) -> str:
-    cx, cy, r = 160.0, 110.0, 68.0
-    n = len(_RADAR_AXES)
-    rings = []
-    for frac in (0.25, 0.5, 0.75, 1.0):
-        pts = []
-        for i in range(n):
-            ang = -math.pi / 2 + (2 * math.pi * i) / n
-            pts.append(f"{cx + r * frac * math.cos(ang):.1f},{cy + r * frac * math.sin(ang):.1f}")
-        rings.append(
-            f'<polygon points="{" ".join(pts)}" fill="none" stroke="var(--border)" stroke-width="1" opacity="0.65"/>'
-        )
-
-    spokes = []
-    labels = []
-    data_pts = []
-    dots = []
-    for i, (key, label) in enumerate(_RADAR_AXES):
-        ang = -math.pi / 2 + (2 * math.pi * i) / n
-        ex = cx + r * math.cos(ang)
-        ey = cy + r * math.sin(ang)
-        spokes.append(
-            f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" stroke="var(--border)" stroke-width="1" opacity="0.65"/>'
-        )
-
-        val = float((scores.get(key) or {}).get("score", 0.0))
-        frac = max(0.05, min(1.0, val / 10.0))
-        dx = cx + r * frac * math.cos(ang)
-        dy = cy + r * frac * math.sin(ang)
-        data_pts.append(f"{dx:.1f},{dy:.1f}")
-        dots.append(
-            f'<circle cx="{dx:.1f}" cy="{dy:.1f}" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>'
-        )
-
-        lx = cx + (r + 14.0) * math.cos(ang)
-        ly = cy + (r + 16.0) * math.sin(ang) + 4.0
-        anchor = "middle"
-        if math.cos(ang) > 0.35:
-            anchor = "start"
-        elif math.cos(ang) < -0.35:
-            anchor = "end"
-        labels.append(
-            f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" '
-            f'fill="var(--foreground)" font-size="11" font-weight="600">{html.escape(label)} {val:.1f}</text>'
-        )
-
-    return (
-        '<svg viewBox="0 0 320 220" width="290" height="200" role="img" aria-label="Playability Radar">'
-        + "".join(rings)
-        + "".join(spokes)
-        + f'<polygon points="{" ".join(data_pts)}" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>'
-        + "".join(dots)
-        + "".join(labels)
-        + "</svg>"
-    )
-
-
 _THEME_CSS = """:root {
   --background: #08090d;
   --foreground: #ece6d8;
@@ -974,10 +940,6 @@ _EXTRA_CSS = """
   color: #b7b0a0;
   font-size: 13px;
   max-width: 740px;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 .hero-mechanic {
   margin: 0 0 12px 0;
@@ -1131,6 +1093,28 @@ _EXTRA_CSS = """
 .bar-track { height: 7px; background: var(--secondary); border-radius: 999px; overflow: hidden; }
 .bar-fill { height: 100%; background: linear-gradient(90deg, #b88732, #f2cf7e); border-radius: 999px; }
 .gates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.notice {
+  border: 1px solid rgba(230, 162, 60, 0.65);
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.notice.is-error { border-color: rgba(224, 82, 82, 0.7); }
+.notice summary { cursor: pointer; font-weight: 600; }
+.notice ul { margin: 8px 0 0 0; padding-left: 18px; }
+.notice li { margin-bottom: 4px; overflow-wrap: anywhere; }
+.notice.glossary { border-color: var(--border-gold); }
+.glossary dl { margin: 8px 0 0 0; }
+.glossary dt { font-weight: 600; margin-top: 6px; }
+.glossary dd { margin: 0; color: var(--muted-foreground); }
+.author-notes { margin-top: 14px; font-size: 11.5px; color: var(--muted-foreground); }
+.author-notes summary { cursor: pointer; }
+.author-notes li { overflow-wrap: anywhere; }
+.dmg-row { padding: 8px 0; border-top: 1px solid #292620; font-size: 12.5px; line-height: 1.5; }
+.dmg-row:first-of-type { border-top: 0; }
+.dmg-meta { color: var(--muted-foreground); }
 .gate {
   font-size: 11px;
   padding: 3px 8px;
@@ -2124,7 +2108,19 @@ ul.clean li { margin-bottom: 5px; }
   }
   .pd-gloves, .pd-boots { width: 76px; }
   .pd-belt { height: 42px; }
+  .pd-slot { min-width: 0; }
+  .ep-row { flex-wrap: wrap; }
+  .ep-row-info { flex: 1 1 0; min-width: 0; }
+  .ep-row-stats { flex: 1 1 100%; justify-content: flex-start; min-width: 0; }
 }
+@media (max-width: 400px) {
+  .pd-grid { grid-template-columns: 60px 36px 68px 36px 60px; gap: 4px; }
+  .pd-gloves, .pd-boots { width: 66px; }
+}
+.start-here { border-color: var(--primary); }
+.start-here ul { margin: 6px 0 8px; }
+.stats-caption { font-size: 12px; color: var(--muted-foreground); margin: 0 0 6px; }
+.stage-change { font-size: 12.5px; margin-bottom: 8px; }
 /* Collapsible Equipment Priority Drawer */
 .ep-panel {
   background: linear-gradient(180deg, #131723 0%, #0d1019 100%);
@@ -2138,6 +2134,10 @@ ul.clean li { margin-bottom: 5px; }
   align-items: center;
   gap: 8px;
   cursor: pointer;
+}
+@media (max-width: 700px) {
+  .ep-head { flex-wrap: wrap; }
+  .ep-head .pd-hint { order: 3; flex-basis: 100%; }
 }
 .ep-title {
   font-size: 12.5px;
@@ -2381,26 +2381,26 @@ __EXTRA_CSS__
         <div class="badges">
           <span class="badge accent">Patch __PATCH_ESC__</span>
           <span class="badge">__CLASS_ESC__ &rarr; __ASC_ESC__</span>
-          <span class="badge">Budget: __BUDGET_ESC__</span>
+          __BUDGET_HTML__
           __PIVOT_BADGE__
           __TAGS_HTML__
         </div>
       </div>
       <div class="grade-box">
-        <div class="grade-letter">__GRADE_ESC__</div>
-        <div class="grade-sub">__OVERALL_SCORE__ / 10 Feel</div>
+        <div class="grade-letter" id="gradeLetter"></div>
+        <div class="grade-sub" id="gradeSub"></div>
       </div>
     </div>
     <div class="toolbar">
       <button class="btn primary" id="btnCopyPob" type="button">Copy PoB2 Code</button>
       <button class="btn primary" id="btnDownloadBuild" type="button">Save In-Game .build</button>
       <button class="btn" id="btnCopyPublicUrl" type="button">Copy Public Link</button>
-      <button class="btn" id="btnShareAgent" type="button">Share to Agent (Copy POE2GUIDE1)</button>
+      <button class="btn" id="btnShareAgent" type="button">Copy for an AI Assistant</button>
       <button class="btn" id="btnResetProgress" type="button">Reset Checklists</button>
       <span class="toast" id="toastMsg"></span>
     </div>
     <div class="share-drawer" id="shareDrawer">
-      <div style="font-size:11px;color:var(--muted-foreground);margin-bottom:4px;">Paste this into any PoE2-MCP agent (or send to a friend) to load the full guide &amp; live PoB2 stages:</div>
+      <div style="font-size:11px;color:var(--muted-foreground);margin-bottom:4px;">Paste this to an AI assistant that has the poe2-theorycraft tools. It loads the whole guide, so you can ask questions or change the build:</div>
       <textarea class="share-textarea" id="shareBox" readonly></textarea>
     </div>
   </div>
@@ -2412,22 +2412,15 @@ __EXTRA_CSS__
     <div id="stageBody"></div>
   </div>
 
-  <details class="fold-card">
+  <details class="fold-card" id="scoreCard">
     <summary>
-      <span>Build Feel Scorecard &amp; Gates</span>
+      <span id="scoreTitle">How It Plays: Scores and Checks</span>
       <span class="fold-summary-meta">
-        <span class="badge accent">__GRADE_ESC__ (__OVERALL_SCORE__/10)</span>
-        <span>Click to expand radar &amp; playability gates &#9662;</span>
+        <span class="badge accent" id="scoreBadge"></span>
+        <span>Show scores &#9662;</span>
       </span>
     </summary>
-    <div class="fold-inner">
-      <div class="score-grid">
-        <div class="radar-wrap">__RADAR_SVG__</div>
-        <div class="bars-wrap">__BARS_HTML__</div>
-      </div>
-      <div style="margin-top:8px;font-size:12px;color:var(--muted-foreground);">__VERDICT_ESC__</div>
-      <div class="gates">__GATES_HTML__</div>
-    </div>
+    <div class="fold-inner" id="scoreBody"></div>
   </details>
 
   <details class="fold-card">
@@ -2468,6 +2461,20 @@ __EXTRA_CSS__
 <script>
 (function() {
   const DATA = __DATA_JSON__;
+  if (DATA.shareUrlPrefix) DATA.shareUrl = DATA.shareUrlPrefix + DATA.shareCode;
+  if (DATA.tree?.main?.geometry) {
+    const main = DATA.tree.main;
+    const bytes = Uint8Array.from(atob(main.geometry), c => c.charCodeAt(0));
+    const view = new DataView(bytes.buffer);
+    let i = 0;
+    for (const node of main.nodes) {
+      node.unshift(view.getUint16(i), view.getInt16(i+2), view.getInt16(i+4));
+      i += 6;
+    }
+    main.edges = [];
+    for (; i < bytes.length; i += 5)
+      main.edges.push([view.getUint16(i), view.getUint16(i+2), view.getInt8(i+4)]);
+  }
   const TREE = DATA.tree || { orbitRadii: [], main: { nodes: [], edges: [] }, ascendancies: {}, stages: [] };
   const GEM_META = DATA.gemMeta || {};
   const ITEM_META = DATA.itemMeta || {};
@@ -2501,6 +2508,7 @@ __EXTRA_CSS__
   let mainAdj = new Map();
   let ascAdj = new Map();
   let screenNodes = [];
+  let treeEditing = false;
 
   // Load real PoE2 sprite sheets (frame.webp, skills.webp, class medallion, group-background.webp)
   const ASSETS = DATA.treeAssets || {};
@@ -2731,6 +2739,21 @@ __EXTRA_CSS__
   }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+  // "Both Sets" only says something when another skill is tied to one set.
+  const usesSets = DATA.stages.some(s => (s.skills || []).some(sk => /[12]/.test(String(sk.weapon_set || ""))));
+
+  // A gem picture that does not load gives way to its coloured dot.
+  document.addEventListener("error", ev => {
+    const img = ev.target;
+    if (!img.classList || !img.classList.contains("gem-art-img")) return;
+    if (img.nextElementSibling) img.nextElementSibling.style.display = "inline-block";
+    img.remove();
+  }, true);
+
+  // Shared codes are written by strangers, so a rarity is one of these words or nothing.
+  const RARITIES = ["normal", "magic", "rare", "unique", "empty"];
+  const rarityOf = r => { const low = String(r || "").toLowerCase(); return RARITIES.includes(low) ? low : "rare"; };
+
   function renderTabs() {
     const copyBtn = document.getElementById("btnCopyPob");
     const cur = DATA.stages[activeIdx];
@@ -2748,7 +2771,7 @@ __EXTRA_CSS__
     tabsEl.style.display = "flex";
     tabsEl.innerHTML = DATA.stages.map((st, idx) =>
       '<button type="button" class="tab ' + (idx === activeIdx ? "active" : "") + '" data-idx="' + idx + '">' +
-      esc(st.label) + (st.level_range ? ' (' + esc(st.level_range) + ')' : '') + '</button>'
+      esc(st.label) + (st.level_range ? ' (' + esc(st.level_range) + ')' : '') + (st.simulation_only ? ' &bull; Simulation only' : '') + '</button>'
     ).join("");
     tabsEl.querySelectorAll(".tab").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -3564,7 +3587,7 @@ __EXTRA_CSS__
     const url = (gm && gm.iconUrl) || "";
     if (url) {
       return '<span class="gem-art-wrap ' + clr + '">' +
-        '<img class="gem-art-img" src="' + esc(url) + '" alt="' + esc(rawGem) + '" onerror="this.style.display=String.fromCharCode(110,111,110,101);if(this.nextElementSibling)this.nextElementSibling.style.display=String.fromCharCode(105,110,108,105,110,101,45,98,108,111,99,107);">' +
+        '<img class="gem-art-img" src="' + esc(url) + '" alt="' + esc(rawGem) + '">' +
         '<span class="sock-dot ' + clr + '" style="display:none;"></span>' +
       '</span>';
     }
@@ -3587,7 +3610,7 @@ __EXTRA_CSS__
       ].filter(Boolean).join(" ");
       const artBox = '<div class="gem-detail-art">' +
         (gm.iconUrl
-          ? '<img class="gem-art-img" src="' + esc(gm.iconUrl) + '" alt="' + esc(rawGem) + '" onerror="this.remove()">'
+          ? '<img class="gem-art-img" src="' + esc(gm.iconUrl) + '" alt="' + esc(rawGem) + '">'
           : '<span class="sock-dot c-' + (gm.color || "hyb") + '"></span>') +
       '</div>';
       htmlOut =
@@ -3668,10 +3691,28 @@ __EXTRA_CSS__
         }
       }
       hoverPathIds = [];
+      selectNode(node);
+    };
+    const selectNode = node => {
       selectedNodeId = node.id;
       drawTree();
       updateNodeInspector(node.id);
     };
+    const showNodeTip = (node, x, y) => {
+      if (!tipEl) return;
+      tipEl.innerHTML = formatPoE2TooltipHtml(node, getActiveTreeState(), hoverPathIds);
+      const W = canvas.clientWidth || 760;
+      const H = canvas.clientHeight || 540;
+      tipEl.style.display = "block";
+      const tw = tipEl.offsetWidth || 260;
+      const th = tipEl.offsetHeight || 110;
+      tipEl.style.left = clamp(x + 16, 8, Math.max(8, W - tw - 8)) + "px";
+      tipEl.style.top = clamp(y + 14, 8, Math.max(8, H - th - 8)) + "px";
+    };
+    document.getElementById("btnTreeEdit")?.addEventListener("click", () => {
+      treeEditing = !treeEditing;
+      renderStage(false);
+    });
 
     let drag = { active: false, moved: false, btn: 0, sx: 0, sy: 0, cx: 0, cy: 0 };
     canvas.addEventListener("pointerdown", e => {
@@ -3683,7 +3724,7 @@ __EXTRA_CSS__
     canvas.addEventListener("contextmenu", e => {
       e.preventDefault();
       const { node } = hitTest(e.clientX, e.clientY);
-      if (node) toggleNodeAllocation(node, true);
+      if (node && treeEditing) toggleNodeAllocation(node, true);
     });
     canvas.addEventListener("pointermove", e => {
       if (drag.active) {
@@ -3702,30 +3743,25 @@ __EXTRA_CSS__
       if (nextHover !== hoveredNodeId) {
         hoveredNodeId = nextHover;
         const st = getActiveTreeState();
-        hoverPathIds = (node && !st.activeSet.has(node.id))
+        hoverPathIds = (treeEditing && node && !st.activeSet.has(node.id))
           ? findShortestTreePath(node.id, st)
           : [];
         drawTree();
       }
       if (node && tipEl) {
-        const st = getActiveTreeState();
-        tipEl.innerHTML = formatPoE2TooltipHtml(node, st, hoverPathIds);
-        const W = canvas.clientWidth || 760;
-        const H = canvas.clientHeight || 540;
-        tipEl.style.display = "block";
-        const tw = tipEl.offsetWidth || 260;
-        const th = tipEl.offsetHeight || 110;
-        tipEl.style.left = clamp(x + 16, 8, Math.max(8, W - tw - 8)) + "px";
-        tipEl.style.top = clamp(y + 14, 8, Math.max(8, H - th - 8)) + "px";
+        showNodeTip(node, x, y);
       } else if (tipEl) {
         tipEl.style.display = "none";
       }
     });
     const endDrag = e => {
       if (drag.active && !drag.moved) {
-        const { node } = hitTest(e.clientX, e.clientY);
-        if (node) {
+        const { node, x, y } = hitTest(e.clientX, e.clientY);
+        if (node && treeEditing) {
           toggleNodeAllocation(node, false);
+        } else if (node) {
+          selectNode(node);
+          showNodeTip(node, x, y);
         } else {
           selectedNodeId = null;
           drawTree();
@@ -3739,8 +3775,9 @@ __EXTRA_CSS__
       canvas.classList.remove("dragging");
     };
     canvas.addEventListener("pointerup", endDrag);
-    canvas.addEventListener("pointerleave", () => {
+    canvas.addEventListener("pointerleave", e => {
       drag.active = false;
+      if (e.pointerType === "touch") return; // lifting the finger must not close what it just opened
       hoveredNodeId = null;
       hoverPathIds = [];
       canvas.classList.remove("dragging");
@@ -3924,6 +3961,18 @@ __EXTRA_CSS__
     return null;
   }
 
+  // The item classes a recommendation names, by base ("Antler Focus (Lv 10), if you stop dual wielding") or just by kind ("any Focus").
+  const ITEM_CLASSES = new Set(Object.values(ITEM_META).map(m => m && m.itemClass).filter(Boolean));
+  function classesNamedIn(text) {
+    const byBase = [];
+    for (const part of String(text || "").split(/\\s*(?:\\u2192|->|[,;/([+\\u00d7]|\\bor\\b|\\bonly\\b|\\bx\\d)\\s*/i)) {
+      const hit = ITEM_META[part.trim().toLowerCase()];
+      if (hit && hit.itemClass) byBase.push(hit.itemClass);
+    }
+    const words = " " + String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
+    return byBase.length ? byBase : [...ITEM_CLASSES].filter(c => words.includes(" " + c.toLowerCase() + " "));
+  }
+
   function buildItemTipHtml(item) {
     if (!item) return "";
     const eq = item.eq || null;
@@ -4016,90 +4065,100 @@ __EXTRA_CSS__
       );
     }
 
-    blocks.push('<div class="poe-tip-trade-hint">&#9878; Click item to search similar on PoE2 Trade</div>');
+    if (buildPoE2TradeUrl(item)) {
+      const search = (eq && eq.trade) || {};
+      const budget = search.weights && Number(search.max);
+      blocks.push('<div class="poe-tip-trade-hint">&#9878; ' + (budget
+        ? "Click for the best on PoE2 Trade for up to " + budget + " Exalted. Other bases are fine too"
+        : "Click for the best matches on PoE2 Trade") + ' (log in there first)</div>');
+    }
     return headHtml + '<div class="poe-tip-body">' + blocks.join("") + '</div>';
   }
 
+  // Guides come from share codes, so an author's link is only used when it opens a search on the official trade site.
+  function safeTradeUrl(raw) {
+    let url;
+    try { url = new URL(String(raw || "")); } catch (err) { return ""; }
+    const host = url.hostname === "www.pathofexile.com" || url.hostname === "pathofexile.com";
+    const ok = url.protocol === "https:" && host && !url.port && !url.username && !url.password && url.pathname.startsWith("/trade2/search/");
+    return ok ? url.href : "";
+  }
+
+  // The highest level requirement the stage's character can meet, or 0 when the guide does not say.
+  function stageLevel(stage) {
+    const live = Number((((stage || {}).live_stats || {}).character || {}).level || 0);
+    if (live > 0) return live;
+    const stored = Math.max(0, ...Object.values(stage.trade_searches || {}).map(s => Number((s || {}).lvl) || 0));
+    if (stored > 0) return stored;
+    const named = (String(stage.level_range || "").match(/\\d+/g) || []).map(Number).filter(n => n <= 100);
+    return Math.max(0, ...named);
+  }
+
+  // Publishing measures what each stat is worth on this build and stores one search per item in trade_searches.
+  // Guides without them can only be searched by name or item type.
   function buildPoE2TradeUrl(item) {
     if (!item) return "";
-    if (item.gp && item.gp.trade_url) return item.gp.trade_url;
-    const league = DATA.tradeLeague || "Conquerors of Wraeclast";
-    const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(league);
-    const q = { status: { option: "online" }, filters: {} };
+    const own = safeTradeUrl(item.gp && item.gp.trade_url);
+    if (own) return own;
+    if (item.otherKind) return ""; // nothing was measured for it, and a search by type alone finds poor items
+    const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(DATA.tradeLeague);
+    const lvl = stageLevel(DATA.stages[activeIdx] || {});
+    const cap = lvl > 0 && lvl < 100 ? { lvl } : {};
+    const link = s => baseUrl + "?q=" + encodeURIComponent(JSON.stringify(tradeQuery({ ...cap, ...s })));
 
-    const uniqueName = (item.rarity === "unique")
-      ? ((item.eq && item.eq.r === "unique" && item.eq.n) || (item.gp && item.gp.unique_option) || item.displayName || "")
-      : "";
+    const wanted = (item.gp && item.gp.unique_option) || "";
+    const measured = item.eq && item.eq.trade;
+    // The priority list can name a unique the build does not wear yet. Search that, not the worn item.
+    if (measured && (!wanted || item.rarity !== "unique" || item.eq.r === "unique")) return link(measured);
+
+    const uniqueName = (item.rarity === "unique") ? ((item.eq && item.eq.r === "unique" && item.eq.n) || wanted || item.displayName || "") : "";
     if (uniqueName) {
-      q.name = uniqueName;
-      return baseUrl + "?q=" + encodeURIComponent(JSON.stringify({ query: q, sort: { price: "asc" } }));
+      // Older guides list alternatives in one field, such as "Snakebite / Darkray Vectors (budget)".
+      return link({ name: ITEM_META[uniqueName.toLowerCase()] ? uniqueName : uniqueName.split(/[,/(]/)[0].trim() });
     }
+    const slotTxt = String(item.slotLabel || (item.gp && item.gp.slot) || item.key || "").toLowerCase();
+    const cats = [["helm", "armour.helmet"], ["body", "armour.chest"], ["chest", "armour.chest"], ["glove", "armour.gloves"],
+      ["boot", "armour.boots"], ["amulet", "accessory.amulet"], ["ring", "accessory.ring"], ["belt", "accessory.belt"]];
+    const cat = cats.find(c => slotTxt.includes(c[0]));
+    const s = {};
+    if (cat) s.category = cat[1];
+    else if (ITEM_META[String(item.baseName || "").toLowerCase()]) s.type = item.baseName;
+    else s.category = slotTxt.includes("jewel") ? "jewel" : "weapon";
+    return link(s);
+  }
 
-    const slotTxt = String((item.gp && item.gp.slot) || item.slotLabel || item.key || "").toLowerCase();
-    const baseTxt = String(item.baseName || (item.gp && item.gp.target_base) || "").trim();
-    const bLow = baseTxt.toLowerCase();
-    let cat = "";
-    if (slotTxt.includes("jewel")) cat = "jewel";
-    else if (slotTxt.includes("flask")) cat = "flask";
-    else if (slotTxt.includes("charm")) cat = "charm";
-    else if (slotTxt.includes("helm")) cat = "armour.helmet";
-    else if (slotTxt.includes("body") || slotTxt.includes("chest") || slotTxt.includes("armour")) cat = "armour.chest";
-    else if (slotTxt.includes("glove")) cat = "armour.gloves";
-    else if (slotTxt.includes("boot")) cat = "armour.boots";
-    else if (slotTxt.includes("amulet")) cat = "accessory.amulet";
-    else if (slotTxt.includes("ring")) cat = "accessory.ring";
-    else if (slotTxt.includes("belt")) cat = "accessory.belt";
-    else if (bLow.includes("dagger") || bLow.includes("blade") || bLow.includes("knife") || bLow.includes("cinquedea") || bLow.includes("kris") || bLow.includes("dirk")) cat = "weapon.dagger";
-    else if (bLow.includes("bow")) cat = "weapon.bow";
-    else if (bLow.includes("quiver")) cat = "armour.quiver";
-    else if (bLow.includes("wand")) cat = "weapon.wand";
-    else if (bLow.includes("staff")) cat = "weapon.staff";
-    else if (bLow.includes("shield") || bLow.includes("buckler")) cat = "armour.shield";
-    else if (slotTxt.includes("mainhand") || slotTxt.includes("offhand") || slotTxt.includes("weapon")) cat = "weapon.dagger";
+  // The last stage's links chase the guide's own items. Every earlier stage's links are open to other bases.
+  function tradeNote(stage) {
+    const searches = Object.values(stage.trade_searches || {}).filter(s => s && s.weights);
+    if (!searches.length) return "Trade links need you logged in to pathofexile.com";
+    const budget = Math.max(0, ...searches.map(s => Number(s.max) || 0));
+    return (budget
+      ? "The bases named here are the goal, not a must. Trade links show the best items of any base for up to " + budget + " Exalted each. Change the price there to fit your budget."
+      : "Trade links look for the guide\'s own items, best first and at any price.")
+      + " Log in to pathofexile.com first.";
+  }
 
-    if (cat) {
-      q.filters.type_filters = { filters: { category: { option: cat } } };
+  // Expand a stored search (see trade_search.py) into the trade site's own format.
+  function tradeQuery(s) {
+    const atLeast = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { min: v }]));
+    const query = { status: { option: "securable" }, filters: {}, stats: [] };
+    if (s.name) query.name = s.name;
+    if (s.type) query.type = s.type;
+    const kind = s.name ? {} : { rarity: { option: "nonunique" } };
+    if (s.category) kind.category = { option: s.category };
+    query.filters.type_filters = { filters: kind };
+    if (s.lvl) query.filters.req_filters = { filters: { lvl: { max: s.lvl } } };
+    if (s.max) query.filters.trade_filters = { filters: { price: { max: s.max } } };
+    if (s.equipment) query.filters.equipment_filters = { filters: atLeast(s.equipment) };
+    if (s.weights) {
+      query.stats.push({ type: "weight", value: { min: s.min }, filters: s.weights.split(" ").map(w => {
+        const [id, weight] = w.split(":");
+        return { id: id[0] === "i" ? "implicit.stat_" + id.slice(1) : "explicit.stat_" + id, value: { weight: Number(weight) } };
+      }) });
     }
-    if ((cat === "jewel" || cat === "charm" || cat === "flask") && baseTxt && !baseTxt.includes("/") && !baseTxt.includes("+")) {
-      q.type = baseTxt;
-    }
-
-    // Map priority stats + equipped mod hints to verified PoE2 Trade2 stat filter IDs
-    const statBlob = (
-      ((item.gp && item.gp.priority_stats) || []).join(" | ") + " | " +
-      ((item.eq && item.eq.mods) || []).slice(0, 4).join(" | ")
-    ).toLowerCase();
-    const statRules = [
-      [/melee\\s*skill|\\+\\d*\\s*melee/i, "explicit.stat_9187492", null],
-      [/projectile\\s*skill/i, "explicit.stat_1202301673", null],
-      [/movement\\s*speed|\\bms\\b/i, "pseudo.pseudo_increased_movement_speed", { min: 25 }],
-      [/chaos\\s*res/i, "explicit.stat_2923486259", { min: 15 }],
-      [/ele\\s*res|elemental\\s*res|fire\\s*res|cold\\s*res|lightning\\s*res|resists/i, "pseudo.pseudo_total_elemental_resistance", { min: 45 }],
-      [/maximum\\s*life|\\blife\\b/i, "pseudo.pseudo_total_life", { min: 70 }],
-      [/flat\\s*phys|added\\s*.*phys|physical\\s*damage\\s*to\\s*attack/i, "explicit.stat_3032590688", null],
-      [/impale/i, "explicit.stat_859094198", null],
-      [/projectile\\s*damage/i, "explicit.stat_1839076647", null],
-      [/crit.*damage|crit.*bonus|crit.*multi/i, "explicit.stat_3556824919", null],
-      [/crit.*chance|local\\s*crit/i, "explicit.stat_587431675", null],
-      [/attack\\s*speed|\\bas\\b/i, cat.startsWith("weapon.") ? "explicit.stat_210067635" : "explicit.stat_681332047", null],
-      [/\\bspirit\\b/i, "explicit.stat_3981240776", null],
-    ];
-    const filters = [];
-    const usedIds = new Set();
-    statRules.forEach(([re, sid, val]) => {
-      if (re.test(statBlob) && !usedIds.has(sid) && filters.length < 5) {
-        usedIds.add(sid);
-        const f = { id: sid, disabled: false };
-        if (val && cat !== "jewel" && cat !== "flask" && cat !== "charm") f.value = val;
-        filters.push(f);
-      }
-    });
-    if (filters.length >= 2) {
-      q.stats = [{ type: "count", value: { min: Math.min(2, filters.length) }, filters }];
-    } else if (filters.length === 1) {
-      q.stats = [{ type: "and", filters }];
-    }
-    return baseUrl + "?q=" + encodeURIComponent(JSON.stringify({ query: q, sort: { price: "asc" } }));
+    const needed = Object.entries(s.stats || {});
+    if (needed.length) query.stats.push({ type: "and", filters: needed.map(([id, min]) => ({ id, value: { min } })) });
+    return { query, sort: s.weights ? { "statgroup.0": "desc" } : { price: "asc" } };
   }
 
   function detectSkillWeaponSet(sk) {
@@ -4174,16 +4233,33 @@ __EXTRA_CSS__
         bossSteps.push({ skill: mains[0].gems[0], weapon_set: detectSkillWeaponSet(mains[0]) === 2 ? "Set 2" : "Set 1", detail: mains[0].notes || ("Execute boss damage with " + mains[0].gems[0] + ".") });
       }
     }
+    // A step can be limited to some stages (by id or label). Show only what the open stage has.
+    const inStage = (step) => {
+      const scope = [].concat((step && (step.stages || step.stage)) || []).map(s => String(s).trim().toLowerCase());
+      return !scope.length || scope.includes(String(st.stage_id || "").toLowerCase()) || scope.includes(String(st.label || "").toLowerCase());
+    };
+    mapSteps = mapSteps.filter(inStage);
+    bossSteps = bossSteps.filter(inStage);
     if (!mapSteps.length && !bossSteps.length) return "";
+
+    // Weapon set labels only help when the build really swaps.
+    const setOf = (step) => { const m = /[12]/.exec(String((step && step.weapon_set) || "")); return m ? m[0] : ""; };
+    const swaps = [...mapSteps, ...bossSteps].some(s => setOf(s) === "2");
+    const setPill = (steps) => {
+      const order = steps.map(setOf).filter((s, i, all) => s && all.indexOf(s) === i);
+      if (!swaps || !order.length) return "";
+      return '<span class="ws-pill ws-' + order[order.length - 1] + '">' + order.map(s => "Set " + s).join(" &rarr; ") + '</span>';
+    };
 
     const renderStepList = (arr) => arr.map((step, i) => {
       const sObj = (typeof step === "string") ? { detail: step } : (step || {});
       const gName = sObj.skill || "";
+      const stepNote = (sObj.optional === true && !/^\\W*optional/i.test(sObj.detail || "")) ? "[Optional] " : "";
       const gm = gName ? (GEM_META[gName] || { color: "hyb" }) : null;
       const wsRaw = String(sObj.weapon_set || "").toLowerCase();
       const wsBadge = /1/.test(wsRaw)
         ? '<span class="ws-pill ws-1">Set 1</span>'
-        : (/2/.test(wsRaw) ? '<span class="ws-pill ws-2">Set 2</span>' : (wsRaw ? '<span class="ws-pill ws-both">' + esc(sObj.weapon_set) + '</span>' : ''));
+        : (/2/.test(wsRaw) ? '<span class="ws-pill ws-2">Set 2</span>' : (wsRaw && usesSets ? '<span class="ws-pill ws-both">' + esc(sObj.weapon_set) + '</span>' : ''));
       const gemBtn = gName
         ? '<button type="button" class="gem-socket sm-pick c-' + (gm.color || "hyb") + '" data-gem="' + esc(gName) + '">' + renderGemArtHtml(gName, gm) + '<span>' + esc(gName) + '</span></button>'
         : '';
@@ -4191,7 +4267,7 @@ __EXTRA_CSS__
         '<span class="htp-num">' + (i + 1) + '</span>' +
         '<div class="htp-step-body">' +
           ((gemBtn || wsBadge) ? '<div class="htp-step-top">' + gemBtn + wsBadge + '</div>' : '') +
-          '<div class="htp-step-txt">' + esc(sObj.detail || "") + '</div>' +
+          '<div class="htp-step-txt">' + esc(stepNote + (sObj.detail || "")) + '</div>' +
         '</div>' +
       '</div>';
     }).join("");
@@ -4204,11 +4280,11 @@ __EXTRA_CSS__
       '<h4>How to Play &mdash; Mapping &amp; Bossing Rotations</h4>' +
       '<div class="htp-grid">' +
         '<div class="htp-col htp-map">' +
-          '<div class="htp-col-head"><span class="htp-col-title">Mapping Rotation</span><span class="ws-pill ws-1">Weapon Set 1</span></div>' +
+          '<div class="htp-col-head"><span class="htp-col-title">Mapping Rotation</span>' + setPill(mapSteps) + '</div>' +
           '<div class="htp-steps">' + renderStepList(mapSteps) + '</div>' +
         '</div>' +
         '<div class="htp-col htp-boss">' +
-          '<div class="htp-col-head"><span class="htp-col-title">Boss Damage Rotation</span><span class="ws-pill ws-2">Set 1 &rarr; Set 2 Burst</span></div>' +
+          '<div class="htp-col-head"><span class="htp-col-title">Boss Damage Rotation</span>' + setPill(bossSteps) + '</div>' +
           '<div class="htp-steps">' + renderStepList(bossSteps) + '</div>' +
         '</div>' +
       '</div>' +
@@ -4331,8 +4407,9 @@ __EXTRA_CSS__
   }
 
   function renderPdSlotHtml(item, extraCls, regKey) {
+    item.rarity = rarityOf(item.rarity);
     hoverRegistry[regKey] = item;
-    const rCls = "r-" + (item.rarity || "empty");
+    const rCls = "r-" + item.rarity;
     const artHtml = item.iconUrl
       ? '<img src="' + esc(item.iconUrl) + '" alt="' + esc(item.displayName) + '">'
       : '<span class="pd-fallback">' + esc(item.slotLabel) + '</span>';
@@ -4340,6 +4417,158 @@ __EXTRA_CSS__
     const runeHtml = item.hasRune ? '<span class="pd-rune-pip" title="Socketed Rune / Anoint"></span>' : '';
     const tradeHtml = item.rarity !== "empty" ? '<span class="pd-trade-pip" title="Click to open PoE2 Trade search">&#9878;</span>' : '';
     return '<div class="pd-slot ' + extraCls + ' ' + rCls + '" data-item-tip="' + esc(regKey) + '">' + artHtml + runeHtml + tradeHtml + priHtml + '</div>';
+  }
+
+  function asList(v) {
+    return (Array.isArray(v) ? v : (v == null || v === "" ? [] : [v])).map(x => String(x));
+  }
+  function hasDps(n) { return typeof n === "number" && isFinite(n) && n > 0; }
+  function fmtDps(n) { return hasDps(n) ? fmtNum(n) : "Not modeled"; }
+  // A positive number or [low, high]; anything else is unknown.
+  function dmgRange(v) {
+    const r = Array.isArray(v) ? v : [v, v];
+    return r.length === 2 && r.every(hasDps) && r[0] <= r[1] ? r : null;
+  }
+  function fmtRange(v) {
+    const r = dmgRange(v);
+    const show = n => n < 10 ? String(Number(n.toPrecision(2))) : fmtNum(n);
+    return !r ? "" : show(r[0]) === show(r[1]) ? show(r[0]) : show(r[0]) + " to " + show(r[1]);
+  }
+  const DMG_KEYS = [["ordinary", "Ordinary"], ["buffed", "Buffed"], ["rotation", "Rotation"]];
+
+  function getDamageProfiles(st) {
+    const all = st.damage_profiles || {};
+    return DMG_KEYS.filter(([k]) => all[k] && typeof all[k] === "object").map(([k, label]) => ({ label, p: all[k] }));
+  }
+
+  function renderDamageProfilesHtml(st) {
+    const rows = getDamageProfiles(st);
+    if (!rows.length) return "";
+    return '<div class="subpanel"><h4>Damage Estimates</h4>' + rows.map(({ label, p }) => {
+      const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
+      return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
+        (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
+        (asList(p.assumptions).length ? '<div class="dmg-meta">Assumes: ' + esc(asList(p.assumptions).join("; ")) + '</div>' : '') +
+        (p.method ? '<div class="dmg-meta">Method: ' + esc(p.method) + '</div>' : '') + '</div>';
+    }).join("") + '</div>';
+  }
+
+  function renderUpkeepHtml(st) {
+    const rows = Array.isArray(st.mechanic_upkeep) ? st.mechanic_upkeep : [];
+    if (!rows.length) return "";
+    return '<div class="subpanel"><h4>Keep These Active</h4>' + rows.map(u =>
+      '<div class="dmg-row"><strong>' + esc(u.mechanic) + '</strong>: ' + esc(u.action) + (u.when ? ' (' + esc(u.when) + ')' : '') +
+      '<div class="dmg-meta">Source: ' + esc(u.source || "not stated") + '</div></div>'
+    ).join("") + '</div>';
+  }
+
+  function renderGapsHtml(st) {
+    const rows = Array.isArray(st.damage_gaps) ? st.damage_gaps : [];
+    if (!rows.length) return "";
+    // The counted/not counted line comes from the checked fields, so the text next to it cannot contradict it unnoticed.
+    const figures = st.damage_profiles || {};
+    const figureOf = g => dmgRange(g.adds) && DMG_KEYS.find(([k]) => k === g.counted_in && figures[k] && (hasDps(figures[k].dps) || dmgRange(figures[k].total_damage)));
+    const list = (title, some) => !some.length ? "" : '<div class="dmg-row"><strong>' + title + '</strong></div>' + some.map(g => {
+      const figure = figureOf(g);
+      return '<div class="dmg-row"><strong>' + esc(g.mechanic) + '</strong>: ' + esc(g.effect) + '<div class="dmg-meta">' +
+        (figure ? '<strong>About ' + fmtRange(g.adds) + ' of the ' + figure[1] + ' figure.</strong> ' : '') + esc(g.handled) + '</div></div>';
+    }).join("");
+    return '<div class="subpanel"><h4>Damage Path of Building Does Not Count</h4>' +
+      list("Estimated and included above", rows.filter(figureOf)) + list("Not included in any number above", rows.filter(g => !figureOf(g))) + '</div>';
+  }
+
+  const GLOSSARY = __GLOSSARY_JSON__;
+  const SCORE_AXES = __SCORE_AXES_JSON__;
+  const FIRST_STEPS = __FIRST_STEPS_JSON__;
+
+  // Each stage has its own scorecard: a level 5 player must not be told that the endgame version is too weak.
+  const stageAudit = st => (st.feel_audit && st.feel_audit.scores) ? st.feel_audit : (DATA.scorecard || {});
+
+  function radarSvg(scores) {
+    const cx = 160, cy = 110, r = 68, n = SCORE_AXES.length;
+    const at = (i, radius, dy) => {
+      const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+      return [(cx + radius * Math.cos(ang)).toFixed(1), (cy + radius * Math.sin(ang) + (dy || 0)).toFixed(1), Math.cos(ang)];
+    };
+    const ring = frac => '<polygon points="' + SCORE_AXES.map((_, i) => at(i, r * frac).slice(0, 2).join(",")).join(" ") + '" fill="none" stroke="var(--border)" opacity="0.65"/>';
+    const val = key => Number((scores[key] || {}).score || 0);
+    const dots = SCORE_AXES.map(([key], i) => at(i, r * clamp(val(key) / 10, 0.05, 1)));
+    return '<svg viewBox="0 0 320 220" width="290" height="200" role="img" aria-label="Scores">' + [0.25, 0.5, 0.75, 1].map(ring).join("") +
+      SCORE_AXES.map((_, i) => { const p = at(i, r); return '<line x1="' + cx + '" y1="' + cy + '" x2="' + p[0] + '" y2="' + p[1] + '" stroke="var(--border)" opacity="0.65"/>'; }).join("") +
+      '<polygon points="' + dots.map(p => p[0] + "," + p[1]).join(" ") + '" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>' +
+      dots.map(p => '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>').join("") +
+      SCORE_AXES.map(([key, label], i) => {
+        const p = at(i, r + 15, 4);
+        return '<text x="' + p[0] + '" y="' + p[1] + '" text-anchor="' + (p[2] > 0.35 ? "start" : p[2] < -0.35 ? "end" : "middle") + '" fill="var(--foreground)" font-size="11" font-weight="600">' + esc(label) + ' ' + val(key).toFixed(1) + '</text>';
+      }).join("") + '</svg>';
+  }
+
+  function renderScores(st) {
+    const fa = stageAudit(st), scores = fa.scores || {};
+    const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    const card = document.getElementById("scoreCard"), hasScores = Object.keys(scores).length > 0;
+    if (card) card.style.display = hasScores ? "" : "none";
+    document.querySelectorAll(".grade-box").forEach(el => { el.style.display = hasScores ? "" : "none"; });
+    if (!hasScores) return;
+    const total = Number(fa.overall_score || 0).toFixed(1);
+    set("gradeLetter", fa.grade || "");
+    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? ", " + st.label : ""));
+    set("scoreTitle", "How It Plays: Scores and Checks" + (DATA.stages.length > 1 ? " for " + st.label : ""));
+    set("scoreBadge", (fa.grade || "") + " (" + total + "/10)");
+    const body = document.getElementById("scoreBody");
+    if (body) body.innerHTML = '<div class="score-grid"><div class="radar-wrap">' + radarSvg(scores) + '</div><div class="bars-wrap">' +
+      SCORE_AXES.filter(([key]) => scores[key]).map(([key, label]) => {
+        const val = Number(scores[key].score || 0);
+        return '<div class="bar-row"><div class="bar-head"><span>' + esc(label) + '</span><span>' + val.toFixed(1) + ' / 10</span></div>' +
+          '<div class="bar-track"><div class="bar-fill" style="width:' + clamp(val * 10, 0, 100).toFixed(1) + '%"></div></div>' +
+          '<div class="bar-note">' + esc(scores[key].note || "") + '</div></div>';
+      }).join("") + '</div></div>' +
+      '<div style="margin-top:8px;font-size:12px;color:var(--muted-foreground);">' + esc(fa.verdict || "") + '</div>' +
+      '<div class="gates">' + (fa.gates || []).map(g => '<span class="gate ' + esc(g.status || "PASS") + '">[' + esc(g.status || "PASS") + '] ' + esc(g.category || "") + ': ' + esc(g.message || "") + '</span>').join("") + '</div>';
+  }
+
+  function renderNoticesHtml(st) {
+    let out = "";
+    // A failed check changes whether the build is worth starting, so it is never folded away.
+    const gates = stageAudit(st).gates || [];
+    const failed = gates.filter(g => g.status === "FAIL");
+    if (failed.length) {
+      out += '<div class="notice is-error"><strong>Weak spot' + (failed.length > 1 ? 's' : '') + ' of this stage</strong><ul>' +
+        failed.map(g => '<li>' + esc(g.message) + '</li>').join("") + '</ul></div>';
+    }
+    if (st.simulation_only) {
+      out += '<div class="notice"><strong>Simulation only.</strong> This stage uses hypothetical gear. Do not treat it as a shopping list.</div>';
+    }
+    // Findings that name another stage are shown on that stage instead.
+    const mine = (Array.isArray(DATA.validationFindings) ? DATA.validationFindings : []).filter(f => {
+      const m = /^stages\\[(\\d+)\\]/.exec(String(f.path || ""));
+      return !m || Number(m[1]) === activeIdx;
+    });
+    // "player" is the note in words for someone following the guide; "" means only its author can act on it.
+    const forPlayer = [], forAuthor = [], seen = {};
+    gates.filter(g => g.status === "WARN").forEach(g => { if (g.message && !seen[g.message]) { seen[g.message] = true; forPlayer.push({ text: g.message }); } });
+    mine.filter(f => f.code !== "feel_audit_failed").forEach(f => {
+      const text = f.player === undefined ? f.message : f.player;
+      if (!text) forAuthor.push(f);
+      else if (!seen[text]) { seen[text] = true; forPlayer.push({ text: text, error: f.severity === "error" }); }
+    });
+    if (forPlayer.length) {
+      const errs = forPlayer.filter(n => n.error).length;
+      const head = errs
+        ? errs + (errs === 1 ? ' problem' : ' problems') + ' found in this stage'
+        : 'Know before you build: ' + forPlayer.length + (forPlayer.length === 1 ? ' note' : ' notes');
+      out += '<details class="notice' + (errs ? ' is-error' : '') + '"' + (errs ? ' open' : '') + '><summary>' + head + '</summary><ul>' +
+        forPlayer.map(n => '<li>' + (n.error ? '<strong>Problem:</strong> ' : '') + esc(n.text) + '</li>').join("") + '</ul></details>';
+    }
+    if (isLevelingStage(st)) {
+      const defs = rows => '<dl>' + rows.map(([term, text]) => '<dt>' + esc(term) + '</dt><dd>' + esc(text) + '</dd>').join("") + '</dl></details>';
+      out += '<details class="notice glossary"><summary>New to the game? How to do each step</summary>' + defs(FIRST_STEPS) +
+        '<details class="notice glossary"><summary>New to the game? What the words in this guide mean</summary>' + defs(GLOSSARY);
+    }
+    return { top: out, bottom: forAuthor.length
+      ? '<details class="author-notes"><summary>' + forAuthor.length + (forAuthor.length === 1 ? ' note' : ' notes') + ' for whoever maintains this guide</summary><ul>' +
+        forAuthor.map(f => '<li>' + esc(f.message) + ' <span class="dmg-meta">(' + esc(f.path) + ')</span></li>').join("") + '</ul></details>'
+      : "" };
   }
 
   function renderStage(refitTree) {
@@ -4354,26 +4583,38 @@ __EXTRA_CSS__
     const mapS = scen.mapping || null;
     const bossS = scen.boss_sustained || null;
     const ambS = scen.ambush_burst || null;
-    const dps = Math.max(off.combined_dps || 0, off.full_dps || 0, (off.total_dps || 0) + (off.total_dot_dps || 0));
     const crit = off.crit_chance != null ? Number(off.crit_chance).toFixed(1) + "%" : "-";
     const spd = off.speed ? Number(off.speed).toFixed(2) + "/s" : "-";
     const pool = (dfn.life || 0) + (dfn.energy_shield || 0);
     const spTot = dfn.spirit || 0;
     const spUnres = dfn.spirit_unreserved != null ? dfn.spirit_unreserved : spTot;
-    const mh = Math.min(dfn.phys_max_hit || 0, dfn.fire_max_hit || 0, dfn.cold_max_hit || 0, dfn.lightning_max_hit || 0);
-    const chaosMh = dfn.chaos_max_hit || 0;
-    const resStr = Math.round(dfn.fire_res || 0) + " / " + Math.round(dfn.cold_res || 0) + " / " + Math.round(dfn.lightning_res || 0) + " / " + Math.round(dfn.chaos_res || 0);
+    // null means immune: PoB2 has no largest hit for damage that never hurts.
+    const hitOf = k => dfn[k] === null ? Infinity : (dfn[k] || 0);
+    const hitText = v => v === Infinity ? "immune" : fmtNum(v);
+    const eleMh = Math.min(hitOf("fire_max_hit"), hitOf("cold_max_hit"), hitOf("lightning_max_hit"));
+    const chaosMh = dfn.chaos_inoculation ? Infinity : hitOf("chaos_max_hit");
+    const resStr = [["Fire", "fire_res"], ["Cold", "cold_res"], ["Lightning", "lightning_res"], ["Chaos", "chaos_res"]]
+      .map(([name, key]) => name + " " + Math.round(dfn[key] || 0) + "%").join(" &bull; ");
 
-    let dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">Effective DPS</div><div class="stat-v">' + fmtNum(dps) + '</div></div>';
-    if (mapS || bossS) {
-      const clearDps = (mapS && mapS.combined_dps != null) ? mapS.combined_dps : (off.combined_dps || dps);
+    // Name the PoB2 metric that is shown; never blend several metrics into one number.
+    const pobMetric = [["combined_dps", "PoB Combined DPS"], ["full_dps", "PoB Full DPS"], ["total_dps", "PoB Hit DPS"], ["total_dot_dps", "PoB DoT DPS"]]
+      .find(([k]) => hasDps(off[k]));
+    const dps = pobMetric ? off[pobMetric[0]] : 0;
+    const dmgProfiles = getDamageProfiles(st);
+    let dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">' + (pobMetric ? pobMetric[1] : 'DPS') + '</div><div class="stat-v">' + fmtDps(dps) + '</div></div>';
+    if (dmgProfiles.length) {
+      dpsBoxesHtml = dmgProfiles.map(({ label, p }) =>
+        '<div class="stat-box"><div class="stat-k">' + label + (!hasDps(p.dps) && dmgRange(p.total_damage) ? ' Damage per Combo' : ' DPS') + '</div><div class="stat-v">' + (hasDps(p.dps) ? fmtDps(p.dps) : fmtRange(p.total_damage) || fmtDps(p.dps)) + '</div></div>'
+      ).join("");
+    } else if (mapS || bossS) {
+      const clearDps = mapS ? mapS.combined_dps : null;
       const fullTrig = (mapS && mapS.full_dps && mapS.full_dps > clearDps * 1.05) ? (' <span style="font-size:11px;color:var(--muted-foreground);">(' + fmtNum(mapS.full_dps) + ' full)</span>') : '';
-      const bossDps = (bossS && bossS.combined_dps != null) ? bossS.combined_dps : clearDps;
+      const bossDps = bossS ? bossS.combined_dps : null;
       const ambTag = (ambS && ambS.combined_dps) ? (' <span style="font-size:11px;color:var(--accent);">(' + esc(ambS.stat_set_label || "Ambush") + ' ' + fmtNum(ambS.combined_dps) + ')</span>') : '';
       const bossLbl = (bossS && bossS.enemy_is_boss && bossS.enemy_is_boss !== "None") ? bossS.enemy_is_boss : "Boss";
       dpsBoxesHtml =
-        '<div class="stat-box"><div class="stat-k">Clear DPS (Normal)</div><div class="stat-v">' + fmtNum(clearDps) + fullTrig + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Boss DPS (' + esc(bossLbl) + ')</div><div class="stat-v">' + fmtNum(bossDps) + ambTag + '</div></div>';
+        '<div class="stat-box"><div class="stat-k">Clear DPS (Normal)</div><div class="stat-v">' + fmtDps(clearDps) + fullTrig + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Boss DPS (' + esc(bossLbl) + ')</div><div class="stat-v">' + fmtDps(bossDps) + ambTag + '</div></div>';
     }
 
     const showSteps = activeSection === "all" || activeSection === "leveling";
@@ -4388,6 +4629,18 @@ __EXTRA_CSS__
     let defaultDetailGem = selectedGemKey || (stageSkills.length && stageSkills[0].gems && stageSkills[0].gems.length ? stageSkills[0].gems[0] : null);
     const rawSteps = st.leveling_steps || [];
     let levelingSectionHtml = "";
+    let startHtml = "";
+    const nextIdx = rawSteps.findIndex(lv => !lsGet("poe2guide:" + DATA.slug + ":" + st.stage_id + ":step:" + lv.id));
+    if (activeSection === "all" && isLevelingStage(st) && nextIdx >= 0) {
+      const lv = rawSteps[nextIdx];
+      const actions = [
+        ["Gear", lv.gear_or_vendor_tip], ["Gems", (lv.uncut_picks || []).join(", ")], ["Passives", lv.passive_tip], ["Play", lv.combat_tip]
+      ].filter(([, text]) => text);
+      startHtml = '<div class="notice start-here"><strong>' + (nextIdx === 0 ? 'Start here: ' : 'Do this next: ') + esc(lv.headline) + '</strong> ' +
+        '<span class="lvl-badge">' + esc(lv.level) + '</span>' +
+        '<ul>' + actions.map(([name, text]) => '<li><strong>' + name + ':</strong> ' + esc(text) + '</li>').join("") + '</ul>' +
+        '<button type="button" class="btn sm" data-open-steps="1">Show all ' + rawSteps.length + ' steps</button></div>';
+    }
     if (showSteps && rawSteps.length) {
       let stepsDone = 0;
       let firstOpenIdx = -1;
@@ -4414,7 +4667,9 @@ __EXTRA_CSS__
           '</button>';
         }).join("");
         const socketsHtml = (lv.socket_changes || []).map(sc => '<span class="lvl-chip">' + esc(sc) + '</span>').join("");
-        const hasDetails = !!(socketsHtml || lv.passive_tip || lv.gear_or_vendor_tip || lv.combat_tip);
+        const levelsTxt = Object.entries(lv.gem_levels || {}).map(([g, l]) => g + " " + l).join(", ");
+        const basesTxt = (lv.gear_bases || []).join(", ");
+        const hasDetails = !!(socketsHtml || levelsTxt || basesTxt || lv.passive_tip || lv.gear_or_vendor_tip || lv.combat_tip);
         return '<div class="lvl-step' + (done ? ' done' : (isNext ? ' next-up' : '')) + (isOpen ? '' : ' collapsed') + '" data-step-id="' + esc(lv.id) + '">' +
           '<div class="lvl-head">' +
             '<input type="checkbox" data-k="' + esc(k) + '" ' + (done ? 'checked' : '') + '>' +
@@ -4428,6 +4683,8 @@ __EXTRA_CSS__
           (hasDetails ? (
             '<div class="lvl-details">' +
               (socketsHtml ? '<div class="lvl-row"><span class="lvl-lbl">Link</span><span>' + socketsHtml + '</span></div>' : '') +
+              (levelsTxt ? '<div class="lvl-row"><span class="lvl-lbl">Gem levels</span><span>' + esc(levelsTxt) + '</span></div>' : '') +
+              (basesTxt ? '<div class="lvl-row"><span class="lvl-lbl">Wearing</span><span>' + esc(basesTxt) + '</span></div>' : '') +
               (lv.gear_or_vendor_tip ? '<div class="lvl-row"><span class="lvl-lbl">Equip / Buy</span><span>' + esc(lv.gear_or_vendor_tip) + '</span></div>' : '') +
               (lv.passive_tip ? '<div class="lvl-row"><span class="lvl-lbl">Passives</span><span>' + esc(lv.passive_tip) + '</span></div>' : '') +
               (lv.combat_tip ? '<div class="lvl-row"><span class="lvl-lbl">Play</span><span>' + esc(lv.combat_tip) + '</span></div>' : '') +
@@ -4478,6 +4735,7 @@ __EXTRA_CSS__
           '<div class="tree-group">' +
             '<input id="treeSearchInput" class="tree-search" type="search" placeholder="Search passive / anoint..." value="' + esc(treeSearch) + '">' +
             '<button type="button" class="btn sm" id="btnTreeResetCustom" style="display:none;border-color:var(--accent);color:#8ad8fa;">Reset to Guide</button>' +
+            '<button type="button" class="btn sm' + (treeEditing ? ' active' : '') + '" id="btnTreeEdit">' + (treeEditing ? 'Stop Editing' : 'Edit Tree') + '</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomIn">+</button>' +
             '<button type="button" class="btn sm" id="btnTreeZoomOut">&minus;</button>' +
             '<button type="button" class="btn sm" id="btnTreeFit">Fit Build</button>' +
@@ -4499,7 +4757,9 @@ __EXTRA_CSS__
             '<span><span class="leg-dot" style="background:#f2cf7e;"></span>Main</span>' +
             '<span><span class="leg-dot" style="background:#ef4444;"></span>Weapon Set I</span>' +
             '<span><span class="leg-dot" style="background:#22c55e;"></span>Weapon Set II</span>' +
-            '<span>Hover node for tooltip &bull; Left-click allocate / cycle Attr &bull; Right-click refund &bull; Scroll zoom &bull; Drag pan</span>' +
+            '<span>' + (treeEditing
+              ? 'Click or tap to take a passive or change an Attribute &bull; Right-click, or click again, to remove it &bull; The saved .build file includes your changes'
+              : 'Click or tap a passive to read it &bull; Scroll or use + and &minus; to zoom &bull; Drag to move') + '</span>' +
           '</div>' +
         '</div>' +
         '<div id="treeInspector" class="tree-inspector"></div>' +
@@ -4546,7 +4806,7 @@ __EXTRA_CSS__
       const wsCls = ws === 1 ? " ws-1" : (ws === 2 ? " ws-2" : "");
       const wsPill = ws === 1
         ? '<span class="ws-pill ws-1">Set 1</span>'
-        : (ws === 2 ? '<span class="ws-pill ws-2">Set 2</span>' : '<span class="ws-pill ws-both">Both Sets</span>');
+        : (ws === 2 ? '<span class="ws-pill ws-2">Set 2</span>' : (usesSets ? '<span class="ws-pill ws-both">Both Sets</span>' : ''));
       return '<div class="skill-row role-' + esc(sk.role || "Main") + wsCls + '">' +
         '<div class="skill-row-head">' +
           '<div><span class="role-tag">' + esc(sk.role || "Main") + '</span>' + wsPill + ' <strong style="margin-left:5px;">' + esc(sk.label) + '</strong></div>' +
@@ -4559,12 +4819,21 @@ __EXTRA_CSS__
 
     const howToPlaySectionHtml = showPlay ? renderHowToPlayHtml(st) : "";
 
+    const mainGems = s => Array.from(new Set(((s && s.skills) || []).map(sk => (sk.gems || [])[0]).filter(Boolean)));
+    const before = activeIdx > 0 ? mainGems(DATA.stages[activeIdx - 1]) : [], now = mainGems(st);
+    const takeOut = before.filter(g => !now.includes(g)), putIn = before.length ? now.filter(g => !before.includes(g)) : [];
+    const stageChangeHtml = (takeOut.length || putIn.length)
+      ? '<div class="stage-change"><strong>Changed since ' + esc(DATA.stages[activeIdx - 1].label) + '.</strong>' +
+        (takeOut.length ? ' Take out: ' + esc(takeOut.join(", ")) + '.' : '') + (putIn.length ? ' Put in: ' + esc(putIn.join(", ")) + '.' : '') + '</div>'
+      : '';
+
     const skillsSectionHtml = showSkills ? (
       '<div class="subpanel">' +
         '<h4>Skill Links &amp; Support Priority Order</h4>' +
+        stageChangeHtml +
         '<div class="spirit-bar">' +
           '<div style="font-size:12px;"><strong>Spirit:</strong> <span style="color:var(--primary-bright);">' + totalSkillSpirit + ' / ' + Math.round(spTot) + '</span> <span style="color:var(--muted-foreground);">(' + Math.round(spUnres) + ' free)</span>' +
-            ' <span class="ws-pill ws-1">Set 1</span><span class="ws-pill ws-2">Set 2</span><span class="ws-pill ws-both">Both</span>' +
+            (usesSets ? ' <span class="ws-pill ws-1">Set 1</span><span class="ws-pill ws-2">Set 2</span><span class="ws-pill ws-both">Both</span>' : '') +
           '</div>' +
           '<div class="tree-group">' + roleFilterHtml + '</div>' +
         '</div>' +
@@ -4597,6 +4866,9 @@ __EXTRA_CSS__
     const stageEq = EQUIPPED_BY_STAGE[activeIdx] || st.equipped || { slots: {}, jewels: [] };
     const eqSlots = stageEq.slots || {};
     const eqJewels = stageEq.jewels || [];
+    const searches = st.trade_searches || {};
+    Object.keys(eqSlots).forEach(s => { eqSlots[s].trade = searches[s]; });
+    eqJewels.forEach(j => { j.trade = searches["Jewel " + j.nodeId]; });
     const hasSet2 = !!(eqSlots["Weapon 1 Swap"] || eqSlots["Weapon 2 Swap"] || gearList.some(g => /set\\s*2|swap/i.test(String(g.slot || ""))));
     const curWs = hasSet2 ? activeWeaponSet : 1;
 
@@ -4677,7 +4949,7 @@ __EXTRA_CSS__
       '<div class="pd-shell">' +
         '<div class="pd-top-bar">' +
           setToggleHtml +
-          '<span class="pd-hint">Hover any item, jewel, or skill gem to inspect stats &amp; mods</span>' +
+          '<span class="pd-hint">Hover over an item or gem to see its stats, or tap it</span>' +
         '</div>' +
         '<div class="pd-grid">' +
           renderPdSlotHtml(pdMh, "pd-mh", "pd_mh") +
@@ -4705,8 +4977,8 @@ __EXTRA_CSS__
     const epEntries = gearList.map((g, idx) => {
       const sl = String(g.slot || "");
       let linkedEq = null;
-      if (/main\\s*hand|weapon\\s*1\\b/i.test(sl)) linkedEq = eqSlots["Weapon 1"] || null;
-      else if (/off\\s*hand|weapon\\s*2/i.test(sl)) linkedEq = (/set\\s*2|boss|swap/i.test(sl) ? (eqSlots["Weapon 2 Swap"] || eqSlots["Weapon 2"]) : eqSlots["Weapon 2"]) || null;
+      if (/off[\\s-]*hand|weapon\\s*2|quiver|shield|focus|buckler/i.test(sl)) linkedEq = (/set\\s*2|boss|swap/i.test(sl) ? (eqSlots["Weapon 2 Swap"] || eqSlots["Weapon 2"]) : eqSlots["Weapon 2"]) || null;
+      else if (/main[\\s-]*hand|weapon|bow|staff|wand|sceptre|dagger|claw|spear|sword|mace|axe|flail/i.test(sl)) linkedEq = (/set\\s*2|swap/i.test(sl) ? (eqSlots["Weapon 1 Swap"] || eqSlots["Weapon 1"]) : eqSlots["Weapon 1"]) || null;
       else if (/helm/i.test(sl)) linkedEq = eqSlots["Helmet"] || null;
       else if (/body|chest|armour/i.test(sl)) linkedEq = eqSlots["Body Armour"] || null;
       else if (/glove/i.test(sl)) linkedEq = eqSlots["Gloves"] || null;
@@ -4715,6 +4987,15 @@ __EXTRA_CSS__
       else if (/ring/i.test(sl)) linkedEq = (/2/i.test(sl) && !/x2/i.test(sl) ? eqSlots["Ring 2"] : eqSlots["Ring 1"]) || null;
       else if (/belt/i.test(sl)) linkedEq = eqSlots["Belt"] || null;
       else if (/jewel/i.test(sl)) linkedEq = eqJewels[0] || null;
+      else if (/(charm|flask)\\s*\\d/i.test(sl)) {
+        const named = sl.match(/(charm|flask)\\s*(\\d)/i);
+        linkedEq = eqSlots[(named[1].toLowerCase() === "charm" ? "Charm " : "Flask ") + named[2]] || null;
+      }
+
+      // A row can recommend another kind of item than the one worn, such as a focus instead of a second dagger.
+      const wanted = classesNamedIn(g.target_base), wornMeta = linkedEq && lookupItemMeta(linkedEq.b);
+      const otherKind = !g.unique_option && !!(wanted.length && wornMeta && wornMeta.itemClass && !wanted.includes(wornMeta.itemClass));
+      if (otherKind) linkedEq = null;
 
       const meta = (g.unique_option && lookupItemMeta(g.unique_option))
         || (linkedEq && lookupItemMeta(linkedEq.n))
@@ -4722,7 +5003,7 @@ __EXTRA_CSS__
         || lookupItemMeta(g.target_base)
         || null;
       const baseMeta = lookupItemMeta(g.target_base) || (linkedEq && lookupItemMeta(linkedEq.b)) || null;
-      const rarity = g.unique_option ? "unique" : (linkedEq ? (linkedEq.r || "rare") : "rare");
+      const rarity = g.unique_option ? "unique" : (linkedEq ? rarityOf(linkedEq.r) : "rare");
       const dispName = g.unique_option
         ? (g.target_base ? g.unique_option + " (" + g.target_base + ")" : g.unique_option)
         : (g.target_base || (linkedEq && linkedEq.b) || "Rare");
@@ -4740,6 +5021,7 @@ __EXTRA_CSS__
         meta,
         baseMeta,
         labelText: dispName,
+        otherKind,
       };
       hoverRegistry["ep_" + idx] = entryObj;
       return entryObj;
@@ -4763,7 +5045,7 @@ __EXTRA_CSS__
           '<div class="ep-row-name">' + esc(e.labelText) + '</div>' +
         '</div>' +
         '<div class="ep-row-stats">' + statsPills + runeChip + '</div>' +
-        '<a class="ep-trade-btn" href="' + esc(buildPoE2TradeUrl(e)) + '" target="_blank" rel="noopener" onclick="event.stopPropagation();">&#9878; Trade</a>' +
+        (buildPoE2TradeUrl(e) ? '<a class="ep-trade-btn" href="' + esc(buildPoE2TradeUrl(e)) + '" target="_blank" rel="noopener" title="Log in to pathofexile.com first. The trade site only runs weighted searches for logged-in players.">&#9878; Trade</a>' : '') +
       '</div>';
     }).join("") + '</div>';
 
@@ -4771,6 +5053,7 @@ __EXTRA_CSS__
       '<div class="ep-panel">' +
         '<div class="ep-head" id="epToggleHead">' +
           '<span class="ep-title">Equipment Priority</span>' +
+          '<span class="pd-hint">' + tradeNote(st) + '</span>' +
           '<button type="button" class="ep-toggle" id="btnEpToggle">' + (epExpanded ? 'Collapse Priority &#9652;' : 'Expand Priority &#9662;') + '</button>' +
         '</div>' +
         (epExpanded ? epListHtml : epStripHtml) +
@@ -4824,21 +5107,34 @@ __EXTRA_CSS__
       '</details>'
     ) : "");
 
+    const notices = renderNoticesHtml(st);
+    renderScores(st);
+    const charLevel = Number((ls.character || {}).level || 0);
+    const damageHtml = renderUpkeepHtml(st) + renderDamageProfilesHtml(st) + renderGapsHtml(st);
+    const leveling = isLevelingStage(st);
     bodyEl.innerHTML =
+      notices.top +
+      startHtml +
+      (charLevel ? '<div class="stats-caption">Example character: level ' + charLevel + ', wearing the gear shown below.</div>' : '') +
       '<div class="stats-grid">' +
         dpsBoxesHtml +
-        '<div class="stat-box"><div class="stat-k">Crit / Speed</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Life + ES</div><div class="stat-v">' + fmtNum(pool) + ' (' + fmtNum(dfn.life) + '/' + fmtNum(dfn.energy_shield) + ')</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Max Hit</div><div class="stat-v">' + fmtNum(mh) + (chaosMh ? ' <span style="font-size:11px;color:var(--muted-foreground);">(Ch ' + fmtNum(chaosMh) + ')</span>' : '') + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spUnres) + ' / ' + Math.round(spTot) + '</div></div>' +
-        '<div class="stat-box"><div class="stat-k">Res (F/C/L/Ch)</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Crit Chance, Uses per Second</div><div class="stat-v">' + esc(crit) + ' &bull; ' + esc(spd) + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Life + Energy Shield</div><div class="stat-v">' + fmtNum(pool) + (dfn.energy_shield ? ' <span style="font-size:11px;color:var(--muted-foreground);">' + fmtNum(dfn.life) + ' + ' + fmtNum(dfn.energy_shield) + '</span>' : '') + '</div></div>' +
+        '<div class="stat-box"><div class="stat-k">Biggest Hit Survived</div><div class="stat-v">' + hitText(hitOf("phys_max_hit")) + ' <span style="font-size:11px;color:var(--muted-foreground);">physical</span><div style="font-size:11px;color:var(--muted-foreground);">' + hitText(eleMh) + ' elemental, ' + hitText(chaosMh) + ' chaos</div></div></div>' +
+        '<div class="stat-box"><div class="stat-k">Spirit</div><div class="stat-v">' + Math.round(spTot) + ' <span style="font-size:11px;color:var(--muted-foreground);">' + Math.round(spUnres) + ' free</span></div></div>' +
+        '<div class="stat-box"><div class="stat-k">Resistances</div><div class="stat-v" style="font-size:12px;">' + resStr + '</div></div>' +
       '</div>' +
-      treeSectionHtml +
       howToPlaySectionHtml +
-      skillsSectionHtml +
-      gearSectionHtml +
-      levelingSectionHtml +
-      checklistSectionHtml;
+      (leveling
+        ? levelingSectionHtml + skillsSectionHtml + gearSectionHtml + treeSectionHtml + checklistSectionHtml + damageHtml
+        : damageHtml + treeSectionHtml + skillsSectionHtml + gearSectionHtml + levelingSectionHtml + checklistSectionHtml) +
+      notices.bottom;
+
+    bodyEl.querySelector('[data-open-steps]')?.addEventListener("click", () => {
+      activeSection = "leveling";
+      renderSectionPills();
+      renderStage(true);
+    });
 
     bodyEl.querySelectorAll('[data-toggle-step]').forEach(el => {
       el.addEventListener("click", () => {
@@ -4908,7 +5204,8 @@ __EXTRA_CSS__
       });
       el.addEventListener("mousemove", positionHoverTip);
       el.addEventListener("mouseleave", hideHoverTip);
-      el.addEventListener("click", () => {
+      el.addEventListener("click", ev => {
+        if (ev.target.closest("a")) return;
         const it = hoverRegistry[rk];
         if (!it || it.rarity === "empty") return;
         const url = buildPoE2TradeUrl(it);
@@ -4962,10 +5259,6 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     """Render a self-contained Maxroll-style interactive guide + passive tree HTML page."""
     agent_snippet = format_agent_share_snippet(spec, share_code)
     scorecard = spec.scorecard or (spec.stages[-1].feel_audit if spec.stages else {})
-    overall_score = float(scorecard.get("overall_score", 0.0) or 0.0)
-    grade = str(scorecard.get("grade", "A"))
-    scores = scorecard.get("scores", {})
-    radar_svg = _render_radar_svg(scores)
 
     cls_slug = re.sub(r"[^a-z]+", "", (spec.base_class or "").lower())
     asset_base = (
@@ -4986,7 +5279,11 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
 
     share_url = format_guide_share_url(spec)
     base_names_desc = _load_sorted_base_names()
-    equipped_by_stage = [_extract_pob_equipped_items(st.pob_code, base_names_desc=base_names_desc) for st in spec.stages]
+    equipped_by_stage = [
+        _extract_pob_equipped_items(st.pob_code, base_names_desc=base_names_desc)
+        if st.pob_code else (st.live_stats or {}).get("view_gear", {"slots": {}, "jewels": []})
+        for st in spec.stages
+    ]
     embed_share_code = share_code
     if embed_mode and "#" in share_url:
         embed_share_code = share_url.split("#", 1)[1]
@@ -5009,9 +5306,11 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "agentPrefix": agent_prefix,
         "agentSnippet": "" if agent_prefix else eff_snippet,
         "howToPlay": getattr(spec, "how_to_play", {}) or {},
-        "tradeLeague": "Conquerors of Wraeclast",
+        "tradeLeague": TRADE_LEAGUE,
         "stages": [_compact_stage_for_ui(st) for st in spec.stages],
         "verificationTests": [vt.model_dump() for vt in spec.verification_tests],
+        "validationFindings": spec.validation_findings,
+        "scorecard": scorecard,
         "tree": tree_payload,
         "treeAssets": tree_assets,
         "gemMeta": _build_gem_meta_map(spec, inline_icons=(not embed_mode)),
@@ -5019,24 +5318,21 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "equippedByStage": equipped_by_stage,
     }
 
-    bars_html = []
-    for key, lbl in _RADAR_AXES:
-        entry = scores.get(key) or {}
-        val = float(entry.get("score", 0.0))
-        note = str(entry.get("note", ""))
-        pct = max(0, min(100, val * 10.0))
-        bars_html.append(
-            f'<div class="bar-row">'
-            f'<div class="bar-head"><span>{html.escape(lbl)}</span><span>{val:.1f} / 10</span></div>'
-            f'<div class="bar-track"><div class="bar-fill" style="width:{pct:.1f}%"></div></div>'
-            f'<div class="bar-note">{html.escape(note)}</div>'
-            f'</div>'
-        )
-
-    gates_html = "".join(
-        f'<span class="gate {html.escape(g.get("status", "PASS"))}">[{html.escape(g.get("status", "PASS"))}] {html.escape(g.get("category", ""))}: {html.escape(g.get("message", ""))}</span>'
-        for g in (scorecard.get("gates") or [])
-    )
+    if embed_mode:
+        # Keep embedded guides small without dropping any visible nodes or connections.
+        if embed_share_code and share_url.endswith(embed_share_code):
+            payload["shareUrlPrefix"] = share_url[:-len(embed_share_code)]
+            del payload["shareUrl"]
+        main = tree_payload.get("main") or {}
+        if main.get("nodes") and main.get("edges"):
+            try:
+                geometry = b"".join(struct.pack(">Hhh", *n[:3]) for n in main["nodes"])
+                geometry += b"".join(struct.pack(">HHb", *e) for e in main["edges"])
+            except struct.error:
+                pass  # Preserve ordinary JSON for future trees outside the compact ranges.
+            else:
+                tree_payload["main"] = {**main, "nodes": [n[3:] for n in main["nodes"]],
+                                        "edges": [], "geometry": base64.b64encode(geometry).decode("ascii")}
 
     tags_html = "".join(f'<span class="badge">{html.escape(t)}</span>' for t in spec.playstyle_tags)
     pivot_badge = (
@@ -5073,18 +5369,12 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "__SUBTITLE_ESC__": html.escape(spec.subtitle or spec.overview[:160]),
         "__HERO_MECHANIC_HTML__": hero_mech_html,
         "__MAIN_SECTION_TITLE__": main_section_title,
-        "__PATCH_ESC__": html.escape(spec.patch),
+        "__PATCH_ESC__": html.escape(patch_label(spec.patch)),
         "__CLASS_ESC__": html.escape(spec.base_class),
         "__ASC_ESC__": html.escape(spec.ascendancy),
-        "__BUDGET_ESC__": html.escape(spec.budget),
+        "__BUDGET_HTML__": f'<span class="badge">Cost: {html.escape(budget_label(spec.budget))}</span>' if spec.budget else "",
         "__PIVOT_BADGE__": pivot_badge,
         "__TAGS_HTML__": tags_html,
-        "__GRADE_ESC__": html.escape(grade),
-        "__OVERALL_SCORE__": f"{overall_score:.1f}",
-        "__RADAR_SVG__": radar_svg,
-        "__BARS_HTML__": "".join(bars_html),
-        "__VERDICT_ESC__": html.escape(str(scorecard.get("verdict", ""))),
-        "__GATES_HTML__": gates_html,
         "__OVERVIEW_ESC__": html.escape(spec.overview),
         "__MECH_LI__": mech_li,
         "__PROS_LI__": pros_li,
@@ -5095,7 +5385,164 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     doc = _HTML_TEMPLATE
     for k, v in replacements.items():
         doc = doc.replace(k, v)
+    if embed_mode:
+        doc = re.sub(r"\n[ \t]+", "\n", doc)  # indentation is about 5% of the embed's size budget
     return doc
+
+
+def _md_text(val: Any) -> str:
+    """One-line text for a Markdown list item."""
+    items = val if isinstance(val, (list, tuple)) else [val]
+    return "; ".join(" ".join(str(v).split()) for v in items if v not in (None, ""))
+
+
+def _md_dps(val: Any) -> str:
+    return f"`{val:,.1f}` DPS" if is_valid_dps(val) else "not modeled"
+
+
+def _md_range(val: Any) -> str:
+    low, high = damage_range(val) or (0, 0)
+    shown = [f"{n:.2g}" if n < 10 else f"{n:,.0f}" for n in (low, high)]
+    return " to ".join(dict.fromkeys(shown))
+
+
+def _md_gap_status(gap: dict[str, Any], profiles: dict[str, Any]) -> str:
+    figure = gap.get("counted_in")
+    if figure in DAMAGE_PROFILE_KEYS and figure_range(profiles.get(figure)) and damage_range(gap.get("adds")):
+        return f"About {_md_range(gap['adds'])} of the {figure} figure."
+    return "Not in any figure."
+
+
+def _damage_markdown(st: Any) -> list[str]:
+    """Labeled damage profiles, or the nonzero PoB2 metrics by name when none were authored."""
+    profiles = [(k, st.damage_profiles[k]) for k in DAMAGE_PROFILE_KEYS if st.damage_profiles.get(k)]
+    if profiles:
+        lines = ["- **Damage Estimates:**"]
+        for key, p in profiles:
+            what = ", ".join(t for t in (_md_text(p.get("skill")), _md_text(p.get("variant"))) if t)
+            enemy = f" vs {_md_text(p['enemy'])}" if p.get("enemy") else ""
+            burst = not is_valid_dps(p.get("dps")) and damage_range(p.get("total_damage"))
+            amount = f"about `{_md_range(burst)}` damage per combo" if burst else _md_dps(p.get("dps"))
+            lines.append(f"  - **{key.title()}:** {amount}{f' — {what}' if what else ''}{enemy}")
+            if assumes := _md_text(p.get("assumptions")):
+                lines.append(f"    - Assumes: {assumes}")
+            lines.append(f"    - Method: {_md_text(p.get('method')) or 'not stated'}")
+        return lines
+    off = (st.live_stats or {}).get("offense", {})
+    metrics = [
+        f"{label} `{off[key]:,.1f}`"
+        for key, label in (
+            ("combined_dps", "Combined DPS"),
+            ("full_dps", "Full DPS"),
+            ("total_dps", "Hit DPS"),
+            ("total_dot_dps", "DoT DPS"),
+            ("poison_dps", "Poison DPS"),
+        )
+        if is_valid_dps(off.get(key))
+    ]
+    return [f"- **PoB2 Damage Metrics:** {' | '.join(metrics) if metrics else 'not modeled'}"]
+
+
+def _step_scope(step: dict[str, Any]) -> list[str]:
+    """Stage ids or labels a rotation step is limited to; empty means every stage."""
+    raw = step.get("stages") or step.get("stage") or []
+    return [str(s).strip() for s in (raw if isinstance(raw, (list, tuple)) else [raw])]
+
+
+def _rotation_markdown(spec: BuildGuideSpec, steps: list[Any]) -> list[str]:
+    labels = {st.stage_id: st.label for st in spec.stages}
+    # "Both" only says something when another skill is tied to one set.
+    uses_sets = any(re.search("[12]", str(sk.weapon_set or "")) for st in spec.stages for sk in st.skills)
+    lines = []
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            lines.append(f"{idx}. {step}")
+            continue
+        sk = step.get("skill") or ""
+        ws = f" [{step['weapon_set']}]" if step.get("weapon_set") and uses_sets else ""
+        head = f"**{sk}**{ws}: " if sk else ""
+        scope = ", ".join(labels.get(s, s) for s in _step_scope(step))
+        note = (f"[{scope} only] " if scope else "") + ("[Optional] " if step.get("optional") is True else "")
+        lines.append(f"{idx}. {head}{note}{step.get('detail', '')}")
+    return lines
+
+
+def player_note(finding: dict[str, Any]) -> str:
+    """What a check result means for someone following the guide, or "" when only its author can act on it."""
+    message, code = str(finding.get("message") or ""), finding.get("code")
+    if code == "custom_modifiers_active":
+        return "This guide's author changed the Path of Building numbers by hand here, so importing the code with default settings can show something else."
+    if finding.get("severity") == "error" or code in ("feel_audit_failed", "passive_point_budget"):
+        return message
+    if code == "profile_unverified" and (m := re.match(r"The (\w+) figure", message)):
+        return f"The {m[1]} damage on this stage is an estimate or unknown. Nobody has measured it in the game."
+    if code == "damage_gap_unanswered" and (m := re.search(r"damage \(([^)]+)\)", message)):
+        what = {"Extra hits": "some extra hits", "Speed": "some speed bonuses", "Damage": "some damage bonuses", "Critical Hits": "some critical hit bonuses"}
+        return f"The damage shown does not include {what.get(m[1], f'this build{chr(39)}s {m[1]}')}."
+    if code in ("unverified_modifier", "unknown_unique") and (m := re.match(r"'([^']+(?:'[^']+)*?)' (?:has|is)", message)):
+        return f"We could not confirm the stats of '{m[1]}'. Check it in the game before you buy."
+    return ""
+
+
+BUDGET_LABELS = {
+    "league_start": "cheap, works on day one",
+    "budget": "cheap",
+    "mid_budget": "medium",
+    "high_budget": "expensive",
+    "mirror": "extremely expensive",
+}
+
+
+def budget_label(budget: str) -> str:
+    """The cost in words a new player knows. A guide's own wording is kept."""
+    return BUDGET_LABELS.get(budget.strip().lower().replace("-", "_").replace(" ", "_"), budget)
+
+
+def patch_label(patch: Any) -> str:
+    """The game version without words around it: the page already says "Patch"."""
+    text = str(patch or "").strip()
+    return re.sub(r"^patch\s+", "", text, flags=re.I) or text
+
+
+# Shown on campaign stages: a first-time player meets these words on every line of a leveling guide.
+GLOSSARY: tuple[tuple[str, str], ...] = (
+    ("Skill Gem", "An attack or spell you can use. You find an Uncut Skill Gem, use it, and pick a skill from the list. The level of the uncut gem is the level of the skill."),
+    ("Support Gem", "An upgrade placed in the sockets of one Skill Gem. It changes that skill only and is not a button."),
+    ("Spirit", "A fixed budget for skills that stay switched on. It does not drain in a fight. Each of these skills keeps part of it for as long as it is on."),
+    ("Passive tree", "The big web of bonuses. You get one point per level and more from quests. Type a name from this guide into its search box to find it."),
+    ("Ascendancy", "A specialisation of your class with its own small tree. You unlock it by finishing your first Trial of Ascendancy."),
+    ("Weapon Set", "You can wear two sets of weapons and tie skills to one of them. The game swaps to the right set when you use the skill."),
+    ("Flask and Charm", "Flasks refill life or mana when you press their key, and recharge as you kill. Charms go off by themselves, for example when you get frozen."),
+    ("Resistance", "Cuts fire, cold, lightning or chaos damage, normally up to 75%. The game lowers it as you get further, so keep finding more on your gear."),
+    ("Energy Shield", "A second health bar that is used up before life. It comes back when you have not been hit for a moment."),
+    ("Dodge roll", "The quick roll that gets you out of the way of attacks. Use it when a boss winds up a big hit."),
+    ("DPS", "Damage per second. Useful for comparing two setups, not a promise of what you will see in a fight."),
+)
+
+
+# The clicks behind the advice, so that each guide does not have to explain them again.
+FIRST_STEPS: tuple[tuple[str, str], ...] = (
+    ("Learn a skill", "Right-click an Uncut Skill Gem in your inventory (I) and choose the skill. Then open the skills panel (G) and make sure the skill is on one of your action buttons."),
+    ("Make a skill stronger", "Right-click an uncut gem of a higher level and choose the skill you already have. The skill goes up to that level. You do not need a second copy."),
+    ("Add a support", "Right-click an Uncut Support Gem and choose the support. Put it in one of the small sockets next to the skill in the skills panel (G), not in your gear. Each skill starts with two of these sockets. Jeweller's Orbs add more."),
+    ("Switch on an always-on skill", "Find it in the skills panel (G) and right-click it. If it will not switch on, you need more free Spirit. The campaign bosses that give Spirit are named in the steps."),
+    ("Spend passive points", "Open the passive tree (P). A point can only go next to one you already have, so walk towards the names in this guide. On the small Attribute points, choose the attribute your next gem or item asks for. The Hooded One in town takes points back for gold."),
+    ("Choose an Ascendancy", "A quest in Act 2 leads to your first Trial of Ascendancy. Finish the trial and use the altar at the end. If you fail, you can try again."),
+    ("Judge an item", "For a weapon, compare the damage per second shown on it. For armour, look for life and for the resistance that is furthest below 75%. Your resistances are on the character sheet (C)."),
+    ("Open your first map", "After the campaign, put a Waystone into the Map Device and pick a map next to where you are on the Atlas. Start with the lowest tier you have."),
+    ("Keys", "On a PC, Space rolls, 1 drinks the life flask and 2 the mana flask unless you changed them. The options menu lists every key."),
+)
+_HTML_TEMPLATE = _HTML_TEMPLATE.replace("__GLOSSARY_JSON__", json.dumps(GLOSSARY)).replace("__FIRST_STEPS_JSON__", json.dumps(FIRST_STEPS)).replace("__SCORE_AXES_JSON__", json.dumps(_RADAR_AXES))
+
+
+def _max_hit_text(value: Any) -> str:
+    """PoB2 gives no number when the character is immune, e.g. to chaos with Chaos Inoculation."""
+    return "immune" if value is None else f"{float(value):,.0f}"
+
+
+def _scorecard_text(text: Any) -> str:
+    """The scorecard calls its input "effective DPS"; name it so it is not read as another damage estimate."""
+    return re.sub(r"\beffective DPS\b", "scorecard DPS (PoB2 metric used for grading)", str(text or ""), flags=re.I)
 
 
 def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
@@ -5104,7 +5551,7 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     lines = [
         f"# {spec.title}",
         "",
-        f"**Patch:** {spec.patch} | **Class:** {spec.base_class} -> {spec.ascendancy} | **Budget:** {spec.budget} | **Feel Grade:** {sc.get('grade', 'A')} ({sc.get('overall_score', 0)}/10)",
+        f"**Patch:** {patch_label(spec.patch)} | **Class:** {spec.base_class} -> {spec.ascendancy} | {f'**Cost:** {budget_label(spec.budget)} | ' if spec.budget else ''}**Feel Grade:** {sc.get('grade', 'A')} ({sc.get('overall_score', 0)}/10)",
         "",
         spec.overview,
         "",
@@ -5113,9 +5560,10 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     ]
     for key, label in _RADAR_AXES:
         entry = (sc.get("scores") or {}).get(key) or {}
-        lines.append(f"- **{label}:** {entry.get('score', 0)}/10 — {entry.get('note', '')}")
+        lines.append(f"- **{label}:** {entry.get('score', 0)}/10 — {_scorecard_text(entry.get('note'))}")
 
-    lines.extend(["", "## Why It Works (Mechanic Proof)"])
+    if spec.mechanic_proof:
+        lines.extend(["", "## Why It Works (Mechanic Proof)"])
     for m in spec.mechanic_proof:
         lines.append(f"- {m}")
 
@@ -5124,32 +5572,23 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
         lines.extend(["", "## How to Play (Mapping & Bossing Rotations)"])
         if htp.get("mapping"):
             lines.append("### Mapping Rotation")
-            for idx, step in enumerate(htp["mapping"], 1):
-                if isinstance(step, dict):
-                    sk = step.get("skill") or ""
-                    ws = f" [{step['weapon_set']}]" if step.get("weapon_set") else ""
-                    head = f"**{sk}**{ws}: " if sk else ""
-                    lines.append(f"{idx}. {head}{step.get('detail', '')}")
-                else:
-                    lines.append(f"{idx}. {step}")
+            lines.extend(_rotation_markdown(spec, htp["mapping"]))
         if htp.get("bossing"):
             lines.append("### Boss Damage Rotation")
-            for idx, step in enumerate(htp["bossing"], 1):
-                if isinstance(step, dict):
-                    sk = step.get("skill") or ""
-                    ws = f" [{step['weapon_set']}]" if step.get("weapon_set") else ""
-                    head = f"**{sk}**{ws}: " if sk else ""
-                    lines.append(f"{idx}. {head}{step.get('detail', '')}")
-                else:
-                    lines.append(f"{idx}. {step}")
+            lines.extend(_rotation_markdown(spec, htp["bossing"]))
         if htp.get("tips"):
             lines.append("### Key Rotation Tips")
             for tip in htp["tips"]:
                 lines.append(f"- {tip}")
 
+    if spec.validation_findings:
+        lines.extend(["", "## Know Before You Build"])
+        notes = [(f, f["player"] if "player" in f else str(f.get("message") or "")) for f in spec.validation_findings]
+        for text in dict.fromkeys(("**Problem:** " if f.get("severity") == "error" else "") + _md_text(note) for f, note in notes if note):
+            lines.append(f"- {text}")
+
     for st in spec.stages:
         ls = st.live_stats or {}
-        off = ls.get("offense", {})
         dfn = ls.get("defense", {})
         scen = getattr(st, "scenarios", {}) or {}
         map_s = scen.get("mapping") or {}
@@ -5158,20 +5597,36 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
         lines.extend(
             [
                 "",
-                f"## {st.label} ({st.level_range})",
+                f"## {st.label} ({st.level_range})" + (" [SIMULATION ONLY]" if st.simulation_only else ""),
+                *(
+                    ["> **Simulation only.** This stage uses hypothetical gear. Do not treat it as a shopping list.", ""]
+                    if st.simulation_only
+                    else []
+                ),
                 st.summary,
-                f"- **Stats:** Combined DPS `{off.get('combined_dps', 0):,.1f}` | Full DPS `{off.get('full_dps', 0):,.1f}` | Poison DPS `{off.get('poison_dps', 0):,.1f}` | Life `{dfn.get('life', 0):.0f}` | ES `{dfn.get('energy_shield', 0):.0f}` | Spirit `{dfn.get('spirit_unreserved', 0):.0f}/{dfn.get('spirit', 0):.0f}` | Phys Max Hit `{dfn.get('phys_max_hit', 0):,.0f}` | Chaos Max Hit `{dfn.get('chaos_max_hit', 0):,.0f}`",
+                *_damage_markdown(st),
+                f"- **Stats:** Life `{dfn.get('life', 0):.0f}` | ES `{dfn.get('energy_shield', 0):.0f}` | Spirit `{dfn.get('spirit', 0):.0f}` ({dfn.get('spirit_unreserved', 0):.0f} free) | Phys Max Hit `{_max_hit_text(dfn.get('phys_max_hit', 0))}` | Chaos Max Hit `{_max_hit_text(dfn.get('chaos_max_hit', 0))}`",
                 f"- **Resists (F/C/L/Ch):** `{dfn.get('fire_res', 0):.0f}% / {dfn.get('cold_res', 0):.0f}% / {dfn.get('lightning_res', 0):.0f}% / {dfn.get('chaos_res', 0):.0f}%`",
             ]
         )
+        if st.mechanic_upkeep:
+            lines.append("- **Keep These Active:**")
+            for u in st.mechanic_upkeep:
+                mechanic, source, action, when = (_md_text(u.get(k)) for k in UPKEEP_FIELDS)
+                lines.append(f"  - **{mechanic}:** {action}{f' ({when})' if when else ''}. Source: {source or 'not stated'}")
+        if st.damage_gaps:
+            lines.append("- **Damage Path of Building Does Not Count:**")
+            for g in st.damage_gaps:
+                mechanic, effect, handled = (_md_text(g.get(k)) for k in GAP_FIELDS[:3])
+                lines.append(f"  - **{mechanic}:** {effect} {_md_gap_status(g, st.damage_profiles)} {handled}")
         if map_s or boss_s or amb_s:
             scen_parts: list[str] = []
             if map_s:
-                scen_parts.append(f"Mapping Clear `{map_s.get('combined_dps', 0):,.1f}` DPS (Full w/ triggers `{map_s.get('full_dps', 0):,.1f}`)")
+                scen_parts.append(f"Mapping Clear {_md_dps(map_s.get('combined_dps'))}" + (f" (Full w/ triggers `{map_s['full_dps']:,.1f}`)" if is_valid_dps(map_s.get("full_dps")) else ""))
             if boss_s:
-                scen_parts.append(f"Boss Sustained ({boss_s.get('enemy_is_boss', 'Boss')}) `{boss_s.get('combined_dps', 0):,.1f}` DPS")
+                scen_parts.append(f"Boss Sustained ({boss_s.get('enemy_is_boss', 'Boss')}) {_md_dps(boss_s.get('combined_dps'))}")
             if amb_s:
-                scen_parts.append(f"{amb_s.get('stat_set_label', 'Ambushing')} Burst `{amb_s.get('combined_dps', 0):,.1f}` DPS")
+                scen_parts.append(f"{amb_s.get('stat_set_label', 'Ambushing')} Burst {_md_dps(amb_s.get('combined_dps'))}")
             lines.append(f"- **Scenario Breakdown:** " + " | ".join(scen_parts))
         if getattr(st, "easy_upgrades", None):
             lines.append("- **Easy Upgrades & Quick Wins:**")
@@ -5187,8 +5642,12 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
                     lines.append(f"    - Uncut Gems: {'; '.join(lv.uncut_picks)}")
                 if lv.socket_changes:
                     lines.append(f"    - Socket/Link: {'; '.join(lv.socket_changes)}")
+                if lv.gem_levels:
+                    lines.append(f"    - Gem levels at step start: {', '.join(f'{g} {n}' for g, n in lv.gem_levels.items())}")
+                if lv.gear_bases:
+                    lines.append(f"    - Wearing at step start: {', '.join(lv.gear_bases)}")
                 if lv.passive_tip:
-                    lines.append(f"    - Passives Next: {lv.passive_tip}")
+                    lines.append(f"    - Passives Next: {re.sub(r'^next:\s*', '', lv.passive_tip, flags=re.I)}")
                 if lv.gear_or_vendor_tip:
                     lines.append(f"    - Vendor/Gear: {lv.gear_or_vendor_tip}")
                 if lv.combat_tip:
@@ -5211,7 +5670,9 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
             for g in st.gear_priorities:
                 base_str = g.target_base or g.unique_option or "Rare"
                 if g.target_base and g.unique_option:
-                    base_str = f"{g.target_base} (Alt: {g.unique_option})"
+                    worn = {str(e.get("name") or "").split(",")[0].lower() for e in ((st.live_stats or {}).get("equipment") or {}).values()}
+                    used = g.unique_option.lower() in worn
+                    base_str = f"{g.unique_option} ({g.target_base})" if used else f"{g.target_base}, or the unique {g.unique_option}"
                 stats_str = ", ".join(g.priority_stats) if g.priority_stats else "-"
                 rune_str = f" | Rune: {g.rune_or_soul_core}" if g.rune_or_soul_core else ""
                 lines.append(f"  - **{g.slot}:** {base_str} [{stats_str}]{rune_str}")
@@ -5225,6 +5686,17 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
         lines.extend(["", "## 2-Minute In-Game Verification Checklist"])
         for vt in spec.verification_tests:
             lines.append(f"- **{vt.title}** ({vt.risk_level} risk): {vt.steps} -> Expected: {vt.expected}")
+
+    if any(re.search("campaign", str(st.stage_type or "")) for st in spec.stages):
+        lines.extend(["", "## New to the Game? How to Do Each Step"])
+        lines.extend(f"- **{term}:** {text}" for term, text in FIRST_STEPS)
+        lines.extend(["", "## New to the Game? What the Words Mean"])
+        lines.extend(f"- **{term}:** {text}" for term, text in GLOSSARY)
+
+    for_author = [f for f in spec.validation_findings if f.get("player") == ""]
+    if for_author:
+        lines.extend(["", "## Notes for Whoever Maintains This Guide"])
+        lines.extend(f"- (`{f.get('path', '')}`) {_md_text(f.get('message'))}" for f in for_author)
 
     pob_codes = [(st.label, st.pob_code) for st in spec.stages if st.pob_code]
     if pob_codes:
@@ -5354,71 +5826,331 @@ def audit_how_to_play(spec: BuildGuideSpec, db_path: Path | None = None) -> list
     return warnings
 
 
-def publish_guide(
-    spec: BuildGuideSpec,
-    client: PoB2Client | None = None,
-    save_xml_to_pob2: bool = False,
-    guides_dir: Path | None = None,
-    refresh_live: bool = True,
-) -> dict[str, Any]:
-    """Hydrate fresh stage live stats/PoB codes when `client` is given, encode POE2GUIDE1:, and write HTML/JSON/MD outputs."""
-    ensure_directories()
-    out_dir = Path(guides_dir or GUIDES_DIR)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    safe_slug = re.sub(r"[^a-z0-9_-]+", "-", spec.slug.strip().lower()).strip("-") or "build-guide"
-    spec.slug = safe_slug
+def _rotation_buttons(spec: BuildGuideSpec, st: Any) -> int | None:
+    """Distinct skills this stage presses in its busier rotation; None when no rotation names one of its skills.
 
-    xml_paths: dict[str, str] = {}
-    for st in spec.stages:
+    Steps marked `"optional": true` (movement, situational utility) do not count as core buttons.
+    """
+    own = {str(g).strip().lower() for sk in st.skills for g in sk.gems[:1]}
+    htp = spec.how_to_play or {}
+    counts = []
+    for key in ("mapping", "bossing"):
+        steps = htp.get(key)
+        pressed = {
+            str(step.get("skill") or "").strip().lower()
+            for step in (steps if isinstance(steps, list) else [])
+            if isinstance(step, dict)
+            and not (step.get("optional") is True or re.search(r"\boptional", str(step.get("detail") or ""), re.I))
+            and (not (scope := _step_scope(step)) or {s.lower() for s in scope} & {st.stage_id.lower(), st.label.lower()})
+        }
+        counts.append(len(pressed & own))
+    return max(counts) or None
+
+
+def _shown_stats(stats: dict[str, Any]) -> dict[str, Any]:
+    keys = ("character", "offense", "defense", "attributes", "skills", "equipment", "warnings")
+    return {**{k: stats[k] for k in keys}, "inferred_base_flags": stats.get("inferred_base_flags", []), "unused_slots": stats.get("unused_slots") or []}
+
+
+def _measured_stats(client: PoB2Client, build_id: str, stats: dict[str, Any]) -> dict[str, Any]:
+    shown = _shown_stats(stats)
+    shown["warnings"] = [*(shown["warnings"] or []), *other_set_warnings(client, build_id, stats)]
+    return {**shown, "damage_not_counted": damage_coverage.for_build(client, build_id)}
+
+
+def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list[dict[str, Any]]) -> None:
+    """Audit a stage that has no open build, from its own code, so leaving out build_id does not skip the check."""
+    if not st.pob_code:
+        return
+    problem = "no PoB2 session is available"
+    if client is not None:
+        try:
+            check_build_xml(decode_pob_code(st.pob_code, allow_remote=False))
+            opened = client.call("import_build", code_or_xml=st.pob_code, build_id=f"guide-check-{uuid.uuid4().hex[:8]}")
+            temp = opened["build_id"]
+            try:
+                # The code is what gets published, so its own measurements replace whatever stats came with the guide.
+                st.live_stats = _measured_stats(client, temp, opened["stats"])
+            finally:
+                client.call("delete_session", build_id=temp)
+            return
+        except Exception as exc:
+            problem = str(exc)
+    findings.append(
+        finding(
+            "warning" if client is None else "error",
+            "damage_not_checked",
+            f"stages[{i}].pob_code",
+            f"The damage PoB2 leaves out of this stage could not be listed: {problem}.",
+            repair="Open the build with import_build or create_build and give its build_id, or paste a code from export_build.",
+        )
+    )
+
+
+def _hydrate_guide(
+    spec: BuildGuideSpec, client: PoB2Client | None, refresh_live: bool = True
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Fill stage PoB codes, stats and scorecards in memory. Returns ({stage_id: xml}, findings); writes no files."""
+    xml_by_stage: dict[str, str] = {}
+    findings: list[dict[str, Any]] = []
+    for i, st in enumerate(spec.stages):
+        # Codes given by hand or saved by an older version can still name their owner.
+        st.pob_code = strip_code_identifiers(st.pob_code)
         refreshed = False
         if client is not None and st.build_id and (refresh_live or not st.pob_code or not st.live_stats):
-            exp = client.call("export_build", build_id=st.build_id)
-            st.pob_code = exp["pob_code"]
-            st.live_stats = {
-                "character": exp["stats"]["character"],
-                "offense": exp["stats"]["offense"],
-                "defense": exp["stats"]["defense"],
-                "attributes": exp["stats"]["attributes"],
-                "skills": exp["stats"]["skills"],
-                "equipment": exp["stats"]["equipment"],
-                "warnings": exp["stats"]["warnings"],
-                "inferred_base_flags": exp["stats"].get("inferred_base_flags", []),
-            }
-            refreshed = True
-            if save_xml_to_pob2:
-                USER_POB2_BUILDS_DIR.mkdir(parents=True, exist_ok=True)
-                xp = (USER_POB2_BUILDS_DIR / f"{safe_slug}-{st.stage_id}.xml").resolve()
-                xp.write_text(exp["xml"], encoding="utf-8")
-                xml_paths[st.stage_id] = str(xp)
-        if st.live_stats and (refreshed or not st.feel_audit):
-            if st.feel_audit and getattr(st, "scenarios", None) and (st.scenarios or {}).get("boss_sustained"):
-                bs = st.scenarios["boss_sustained"]
-                boss_proxy = {
-                    "character": st.live_stats.get("character", {}),
-                    "offense": bs,
-                    "defense": bs.get("defense", st.live_stats.get("defense", {})),
-                    "warnings": st.live_stats.get("warnings", []),
-                }
-                existing_tags = st.feel_audit.get("clear_tags")
-                st.feel_audit = audit_build_feel(
-                    st.live_stats,
-                    stage_type=st.stage_type,
-                    clear_tags=existing_tags,
-                    boss_stats=boss_proxy,
+            try:
+                exp = client.call("export_build", build_id=st.build_id)
+            except Exception as exc:
+                if st.pob_code and "Unknown build_id" in str(exc):
+                    # A guide saved in an earlier session still carries its own build code and stats.
+                    findings.append(
+                        finding(
+                            "warning",
+                            "build_not_in_session",
+                            f"stages[{i}].build_id",
+                            "That build is not open in this session, so the stage's saved pob_code was measured again.",
+                            repair="To change or re-measure the stage, import its pob_code with import_build and use the new build_id.",
+                        )
+                    )
+                    _check_saved_code(client, st, i, findings)
+                    continue
+                findings.append(
+                    finding(
+                        "error",
+                        "build_export_failed",
+                        f"stages[{i}].build_id",
+                        f"PoB2 could not export build '{st.build_id}': {exc}",
+                        repair="Use a build_id from this session (create_build, import_build or clone_build), or remove build_id and give a pob_code.",
+                    )
                 )
-            elif not st.feel_audit:
-                st.feel_audit = audit_build_feel(st.live_stats, stage_type=st.stage_type)
-            else:
-                st.feel_audit = audit_build_feel(st.live_stats, stage_type=st.stage_type, clear_tags=st.feel_audit.get("clear_tags"))
+                continue
+            exp["xml"] = strip_identifiers(drop_unequipped_items(exp["xml"]))
+            st.pob_code = encode_pob_code(exp["xml"])
+            st.live_stats = _measured_stats(client, st.build_id, exp["stats"])
+            refreshed = True
+            xml_by_stage[st.stage_id] = exp["xml"]
+        elif refresh_live:
+            _check_saved_code(client, st, i, findings)
+        # Supports and reservation efficiency change what a buff costs, so the typed figure is often wrong.
+        spirit = {str(g["gems"][0]["name"]).lower(): g["spirit_reserved"] for g in (st.live_stats or {}).get("skills") or [] if g.get("spirit_reserved") and g.get("gems")}
+        for sk in st.skills:
+            if sk.gems and (measured := spirit.get(str(sk.gems[0]).strip().lower())):
+                sk.spirit_cost = float(measured)
+        if st.live_stats and (refreshed or not st.feel_audit):
+            kwargs: dict[str, Any] = {}
+            if st.feel_audit:
+                kwargs["clear_tags"] = st.feel_audit.get("clear_tags")
+                if st.scenarios.get("boss_sustained"):
+                    bs = st.scenarios["boss_sustained"]
+                    kwargs["boss_stats"] = {
+                        "character": st.live_stats.get("character", {}),
+                        "offense": bs,
+                        "defense": bs.get("defense", st.live_stats.get("defense", {})),
+                        "warnings": st.live_stats.get("warnings", []),
+                    }
+            rotation = (st.damage_profiles or {}).get("rotation") or {}
+            ordinary = (st.damage_profiles or {}).get("ordinary") or {}
+            if is_valid_dps(rotation.get("dps")):
+                kwargs["guide_dps"] = (float(rotation["dps"]), "DPS over the whole rotation")
+            elif is_valid_dps(ordinary.get("dps")):
+                kwargs["guide_dps"] = (float(ordinary["dps"]), "Ordinary DPS")
+            buttons = _rotation_buttons(spec, st)
+            if buttons:
+                kwargs["active_buttons"] = buttons
+            try:
+                stage_type = resolve_stage_type(st.stage_type, (st.live_stats.get("character") or {}).get("level"))
+            except ValueError:
+                stage_type = "endgame"  # preflight reports the bad name; imports must still render
+            st.feel_audit = audit_build_feel(st.live_stats, stage_type=stage_type, **kwargs)
 
     if spec.stages and (not spec.scorecard or any(st.feel_audit for st in spec.stages)):
         for st in reversed(spec.stages):
             if st.feel_audit:
                 spec.scorecard = st.feel_audit
                 break
+    return xml_by_stage, findings
 
+
+def _preflight_hydrated(spec: BuildGuideSpec, hydration: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rotation = [finding("warning", "how_to_play_audit", "how_to_play", w) for w in audit_how_to_play(spec)]
+    feel = [
+        finding("warning", "feel_audit_failed", f"stages[{i}].feel_audit", f"{st.label}: {gate.get('message')}")
+        for i, st in enumerate(spec.stages)
+        for gate in (st.feel_audit or {}).get("gates") or []
+        if gate.get("status") == "FAIL"
+    ]
+    merged = hydration + run_preflight(spec) + rotation + feel
+    return sorted(merged, key=lambda f: f["severity"] != "error")
+
+
+def _add_trade_searches(spec: BuildGuideSpec, client: PoB2Client, remeasure: bool) -> list[dict[str, Any]]:
+    """Give each stage one weighted trade search per item. A failure costs the links, never the guide."""
+    findings: list[dict[str, Any]] = []
+    for i, st in enumerate(spec.stages):
+        if not st.pob_code or (st.trade_searches and not remeasure):
+            continue
+        try:
+            # The exported code is measured, because that is the gear the guide shows.
+            measured = client.call("measure_trade_weights", code_or_xml=st.pob_code)
+            level = int(measured.get("level") or (st.live_stats.get("character") or {}).get("level") or 0)
+            try:
+                stage_type = resolve_stage_type(st.stage_type, level)
+            except ValueError:
+                stage_type = "endgame"
+            if level >= 95:
+                stage_type = "pinnacle"
+            st.trade_searches = build_trade_searches(measured, stage_type, level)
+        except Exception as exc:
+            st.trade_searches = {}
+            findings.append(
+                finding(
+                    "warning",
+                    "trade_searches_not_built",
+                    f"stages[{i}].trade_searches",
+                    f"Item values could not be measured, so this stage's trade links only search by item type ({exc}).",
+                )
+            )
+    return findings
+
+
+def public_copy(spec: BuildGuideSpec) -> BuildGuideSpec:
+    """The version of a guide that may leave this computer."""
+    out = spec.model_copy(deep=True)
+    for st in out.stages:
+        st.build_id = None  # a session id, which often is a character's name
+    notes = [{k: str(f[k]) for k in ("severity", "code", "path", "message", "player") if f.get(k) is not None} for f in out.validation_findings]
+    out.validation_findings = [
+        # For example a folder path inside an error text.
+        {"severity": f.get("severity", "warning"), "code": "note_hidden", "path": "guide", "message": "This note was removed because it held personal data.", "player": ""}
+        if privacy.scan(f) else f
+        for f in notes
+    ]
+    return out
+
+
+def _check_and_render(
+    spec: BuildGuideSpec,
+    client: PoB2Client | None,
+    refresh_live: bool = True,
+    input_warnings: list[dict[str, Any]] | None = None,
+    render_despite_errors: bool = False,
+    trade_searches: bool = False,
+) -> tuple[dict[str, str], list[dict[str, Any]], dict[str, str] | None]:
+    """Hydrate, check and render in memory. Returns ({stage_id: xml}, findings, outputs or None); writes no guide files."""
+    xml_by_stage, hydration = _hydrate_guide(spec, client, refresh_live)
+    findings = _preflight_hydrated(spec, hydration)
+    if not render_despite_errors and any(f["severity"] == "error" for f in findings):
+        return xml_by_stage, findings, None
+    if trade_searches and client is not None:
+        findings.extend(_add_trade_searches(spec, client, remeasure=refresh_live))
+    findings.extend(input_warnings or [])
+    spec.validation_findings = [
+        {**{k: f[k] for k in ("severity", "code", "path", "message")}, "player": player_note(f)} for f in findings
+    ]
+    spec = public_copy(spec)
     share_code = encode_guide_share_code(spec)
     share_url = format_guide_share_url(spec)
+    return xml_by_stage, findings, {
+        "share_code": share_code,
+        "share_url": share_url,
+        "json": json.dumps({"share_code": share_code, "share_url": share_url, "spec": spec.model_dump()}, indent=2),
+        "html": render_guide_html(spec, share_code, embed_mode=False),
+        "embed": render_guide_html(spec, share_code, embed_mode=True),
+        "md": render_guide_markdown(spec, share_code),
+    }
+
+
+def _unreadable_guide(exc: Exception) -> dict[str, Any]:
+    return finding(
+        "error",
+        "guide_not_renderable",
+        "guide_spec",
+        f"A field has the wrong shape, so the guide cannot be built ({type(exc).__name__}: {exc}).",
+        repair="Compare the guide with get_guide_template and leave out fields that publishing fills in: live_stats, feel_audit, scenarios, scorecard.",
+    )
+
+
+def validate_guide(guide_spec: BuildGuideSpec | dict[str, Any], client: PoB2Client | None = None) -> dict[str, Any]:
+    """Run every publishing check on a copy of the spec. Writes nothing and leaves the input unchanged."""
+    spec, findings = parse_guide_spec(guide_spec)
+    live_checks_run = False
+    to_compare: list[dict[str, Any]] = []
+    if spec is not None:
+        spec = spec.model_copy(deep=True)
+        authored = check_authored_fields(spec)
+        if any(f["code"] in BLOCKING_CODES for f in authored):
+            findings = authored + findings
+        else:
+            try:
+                # Rendering too means ok=true is a guide that publish_build_guide can write.
+                exports, checked, _ = _check_and_render(spec, client)
+                findings = checked + findings
+                to_compare = [{"stage": st.stage_id, "gaps": rows} for st in spec.stages if (rows := compare_with_rules(st))]
+                audited = any(st.pob_code for st in spec.stages) and not any(f["code"] == "damage_not_checked" for f in checked)
+                live_checks_run = bool(exports) or (client is not None and audited)
+            except Exception as exc:
+                findings = [_unreadable_guide(exc), *findings]
+    report = build_report(findings)
+    report["files_written"] = False
+    if to_compare:
+        report["compare_with_game_rules"] = {"do": "Read each rule and correct what you wrote if it says something else. This is not checked for you.", "stages": to_compare}
+    report["live_checks_run"] = live_checks_run and not report["checks_not_run"]
+    if not live_checks_run:
+        report["repair_steps"].append("Gear, progression and rotation checks run after these errors are fixed.")
+    return report
+
+
+def _safe_slug(slug: str) -> str:
+    return re.sub(r"[^a-z0-9_-]+", "-", slug.strip().lower()).strip("-")[:100].strip("-") or "build-guide"
+
+
+def publish_guide(
+    spec: BuildGuideSpec,
+    client: PoB2Client | None = None,
+    save_xml_to_pob2: bool = False,
+    guides_dir: Path | None = None,
+    refresh_live: bool = True,
+    strict: bool | None = None,
+    input_warnings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Hydrate stages from `client`, run the preflight checks, then encode POE2GUIDE1: and write HTML/JSON/MD.
+
+    With `strict`, a definite error raises GuidePreflightError before any file is written. Otherwise the guide is
+    written and every output shows the errors. The default is strict when a live `client` is given (always the case
+    for `publish_build_guide`). Offline rendering of saved data and guide imports are not strict.
+    """
+    if strict is None:
+        strict = client is not None
+    safe_slug = _safe_slug(spec.slug)
+    spec.slug = safe_slug
+
+    if strict:
+        authored = [f for f in check_authored_fields(spec) if f["code"] in BLOCKING_CODES]
+        if authored:
+            raise GuidePreflightError(authored)
+    try:
+        xml_by_stage, findings, outputs = _check_and_render(
+            spec, client, refresh_live, input_warnings, render_despite_errors=not strict, trade_searches=True
+        )
+    except Exception as exc:
+        raise GuidePreflightError([_unreadable_guide(exc)]) from exc
+    if outputs is None:
+        raise GuidePreflightError(findings)
+    report = build_report(findings)
+
+    ensure_directories()
+    out_dir = Path(guides_dir or GUIDES_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    xml_paths: dict[str, str] = {}
+    if save_xml_to_pob2:
+        USER_POB2_BUILDS_DIR.mkdir(parents=True, exist_ok=True)
+        for stage_id, xml in xml_by_stage.items():
+            safe_stage = re.sub(r"[^A-Za-z0-9_-]+", "-", stage_id).strip("-")[:64] or "stage"
+            xp = (USER_POB2_BUILDS_DIR / f"{safe_slug}-{safe_stage}.xml").resolve()
+            xp.write_text(xml, encoding="utf-8")
+            xml_paths[stage_id] = str(xp)
+
+    share_code, share_url = outputs["share_code"], outputs["share_url"]
     agent_prompt = format_agent_share_snippet(spec, share_code)
 
     json_path = (out_dir / f"{safe_slug}.guide.json").resolve()
@@ -5427,16 +6159,22 @@ def publish_guide(
     md_path = (out_dir / f"{safe_slug}.md").resolve()
 
     _stage_tree_assets(out_dir, spec.base_class)
-    json_path.write_text(
-        json.dumps({"share_code": share_code, "share_url": share_url, "spec": spec.model_dump()}, indent=2),
-        encoding="utf-8",
-    )
-    html_path.write_text(render_guide_html(spec, share_code, embed_mode=False), encoding="utf-8")
-    embed_path.write_text(render_guide_html(spec, share_code, embed_mode=True), encoding="utf-8")
-    md_path.write_text(render_guide_markdown(spec, share_code), encoding="utf-8")
+    # Write everything beside the old files first, so a failed write leaves the old guide alone. The JSON is the source
+    # of the others and goes last.
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for key, target in (("html", html_path), ("embed", embed_path), ("md", md_path), ("json", json_path)):
+            temp = target.with_name(f"{target.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
+            staged.append((temp, target))
+            temp.write_text(outputs[key], encoding="utf-8")
+        for temp, target in staged:
+            os.replace(temp, target)
+    finally:
+        for temp, _ in staged:
+            temp.unlink(missing_ok=True)
 
-    rotation_warnings = audit_how_to_play(spec)
     return {
+        "published": True,
         "slug": safe_slug,
         "title": spec.title,
         "overall_grade": spec.scorecard.get("grade", "A"),
@@ -5444,13 +6182,29 @@ def publish_guide(
         "share_code": share_code,
         "share_url": share_url,
         "agent_share_prompt": agent_prompt,
-        "rotation_warnings": rotation_warnings,
+        "rotation_warnings": [f["message"] for f in findings if f["code"] == "how_to_play_audit"],
+        "validation": report,
         "html_path": str(html_path),
         "embed_html_path": str(embed_path),
         "json_path": str(json_path),
         "md_path": str(md_path),
         "xml_paths": xml_paths,
     }
+
+
+def _authored_content(guide: BuildGuideSpec | Path) -> dict[str, Any] | None:
+    """What a guide says, without the session ids and stats that every render refreshes. None if it cannot be read."""
+    if isinstance(guide, Path):
+        try:
+            payload = json.loads(guide.read_text(encoding="utf-8"))
+            guide = BuildGuideSpec.model_validate(payload.get("spec", payload))
+        except (OSError, ValueError, AttributeError):
+            return None
+    volatile = {"build_id", "live_stats", "feel_audit", "scenarios", "trade_searches"}
+    content = guide.model_dump(exclude={"slug": True, "scorecard": True, "validation_findings": True, "stages": {"__all__": volatile}})
+    for stage in content["stages"]:
+        stage["pob_code"] = strip_code_identifiers(stage["pob_code"])  # saved guides have been through this already
+    return content
 
 
 def import_guide(
@@ -5461,8 +6215,10 @@ def import_guide(
 ) -> dict[str, Any]:
     """Decode a POE2GUIDE1:/POE2VIEW1: code (or URL) or .guide.json file, render locally, and optionally load stages into live PoB2."""
     raw_in = (share_code_or_path or "").strip()
-    if "POE2GUIDE1:" in raw_in or "POE2VIEW1:" in raw_in:
+    from_code = "POE2GUIDE1:" in raw_in or "POE2VIEW1:" in raw_in
+    if from_code:
         spec = decode_guide_share_code(raw_in)
+        incoming = _authored_content(spec)
     else:
         p = Path(raw_in)
         if not p.exists():
@@ -5483,9 +6239,28 @@ def import_guide(
                 )
                 st.build_id = imp["build_id"]
                 stage_build_ids[st.stage_id] = imp["build_id"]
+            else:
+                st.build_id = None  # the sender's session id means nothing here
 
-    pub = publish_guide(spec, client=c if load_stages_into_pob else None, guides_dir=guides_dir)
+    # Someone else's guide can have the same slug as a local one, so a code never replaces a guide that differs.
+    renamed_from = None
+    if from_code:
+        slug = _safe_slug(spec.slug)
+        folder = Path(guides_dir or GUIDES_DIR)
+        candidates = itertools.chain([slug, f"{slug[:93]}-shared"], (f"{slug[:88]}-shared-{n}" for n in itertools.count(2)))
+        for candidate in candidates:
+            existing = folder / f"{candidate}.guide.json"
+            if not existing.is_file() or _authored_content(existing) == incoming:
+                break
+        if candidate != slug:
+            renamed_from = slug
+            spec.slug = candidate
+
+    # Guides made before these checks existed must stay importable, so errors are shown instead of refused.
+    pub = publish_guide(spec, client=c if load_stages_into_pob else None, guides_dir=guides_dir, strict=False)
     pub["stage_build_ids"] = stage_build_ids
+    if renamed_from:
+        pub["note"] = f"You already have a different guide named '{renamed_from}', so this one was saved as '{pub['slug']}'."
     pub["stages_summary"] = [
         {
             "stage_id": st.stage_id,

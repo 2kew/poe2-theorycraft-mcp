@@ -9,7 +9,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Any
 
-from poe2_mcp.db import get_class_overview
+from poe2_mcp.db import _class_variant, _class_variant_keys, get_class_overview
 
 
 TRIGGER_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -371,7 +371,7 @@ def build_interaction_graph(conn: sqlite3.Connection) -> tuple[int, int]:
         if not (r["is_keystone"] or is_asc or r["is_notable"]):
             continue
         mech = extract_mechanics(r["stats_text"])
-        if not (r["is_keystone"] or is_asc or mech["rule_benders"] or mech["triggers"] or len(mech["scaling_axes"]) >= 1 or any(g not in HIGH_FREQ_RESOURCES for g in mech["generates"])):
+        if not (r["is_keystone"] or is_asc or _notable_matters(mech)):
             continue
         etype = "keystone" if r["is_keystone"] else ("ascendancy" if is_asc else "notable")
         nodes.append(
@@ -508,7 +508,28 @@ def build_interaction_graph(conn: sqlite3.Connection) -> tuple[int, int]:
     return len(nodes), len(edges_batch)
 
 
-def _load_all_mechanic_nodes(conn: sqlite3.Connection) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+def _notable_matters(mech: dict[str, list[str]]) -> bool:
+    return bool(mech["rule_benders"] or mech["triggers"] or mech["scaling_axes"] or any(g not in HIGH_FREQ_RESOURCES for g in mech["generates"]))
+
+
+def _class_passives(conn: sqlite3.Connection, class_name: str | None) -> dict[str, tuple[str, str]]:
+    """Entity key -> (name, stats text) of the passives that read differently for this class or ascendancy."""
+    keys = _class_variant_keys(conn, class_name)
+    out: dict[str, tuple[str, str]] = {}
+    query = "SELECT id, name, stats_text, options_json FROM passives WHERE options_json IS NOT NULL AND (is_notable OR ascendancy != '')"
+    for r in conn.execute(query) if keys else ():
+        own = _class_variant(json.loads(r["options_json"]), keys)
+        if own:
+            name, text = own[1].get("name") or r["name"], "\n".join(own[1].get("stats") or [])
+            if (name, text) != (r["name"], r["stats_text"]):
+                out[f"passive:{r['id']}"] = (name, text)
+    return out
+
+
+def _load_all_mechanic_nodes(
+    conn: sqlite3.Connection, class_name: str | None = None
+) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+    """The mechanic graph, with passives as this class sees them."""
     rows = conn.execute("SELECT * FROM mechanic_nodes").fetchall()
     nodes: dict[str, dict[str, Any]] = {}
     tag_freq: dict[str, int] = defaultdict(int)
@@ -530,6 +551,11 @@ def _load_all_mechanic_nodes(conn: sqlite3.Connection) -> tuple[dict[str, dict[s
         for t in set(item["triggers"] + item["generates"] + item["consumes"] + item["scaling_axes"] + item["rule_benders"]):
             tag_freq[t] += 1
     weights = {t: 1.0 / math.log(2.0 + cnt) for t, cnt in tag_freq.items()}
+    for key, (name, text) in _class_passives(conn, class_name).items():
+        mech = extract_mechanics(text)
+        if key in nodes or _notable_matters(mech):
+            known = nodes.get(key) or {"entity_key": key, "entity_type": "notable", "slot_or_asc": "Notable"}
+            nodes[key] = {**known, "name": name, "summary": " | ".join(text.splitlines())[:260], **mech}
     return nodes, weights
 
 
@@ -544,6 +570,84 @@ def _class_allowed_ascendancies(conn: sqlite3.Connection, class_name: str | None
     return {a["name"].lower() for a in ov["class"]["ascendancies"]}
 
 
+ENTITY_TYPES = ("unique", "keystone", "ascendancy", "notable", "skill", "support")
+
+# Skill tags that say nothing about what a skill combines with.
+_GENERIC_SKILL_TAGS = frozenset(
+    "grants_active_skill area attack duration intelligence buff dexterity persistent spell strength trigger repeatable "
+    "sustained channelling payoff conditional nova travel stages command merging active_blocking link".split()
+)
+_BROAD_SKILL_TAGS = frozenset("physical fire cold lightning chaos melee projectile minion strike slam sword wind chaining".split())
+# States a skill causes or profits from that are not gem tags. Wet plants are Overgrown; Drenching makes them Wet.
+_SKILL_STATES = {
+    "wet/overgrown": re.compile(r"(?<![a-z])(?:wet|drench(?:ed|es|ing)?|overgrow(?:n|s|th)?)(?![a-z])", re.I),
+    "fissure": re.compile(r"(?<![a-z])fissures?(?![a-z])", re.I),
+}
+
+
+def _like_contains(text: str) -> str:
+    """A LIKE pattern for `text` anywhere, with % and _ taken literally. Use with ESCAPE '\\'."""
+    return "%" + re.sub(r"([\\%_])", r"\\\1", text) + "%"
+
+
+def _skill_seeds(conn: sqlite3.Connection, query: str) -> list[sqlite3.Row]:
+    """Active skills named by the query: exact matches, else names containing it."""
+    sql = (
+        "SELECT id, name, gem_type, tag_string, tags_json, skill_types_json, description, stats_text FROM gems "
+        "WHERE gem_type != 'Support' AND unique_triggered = 0 AND availability != 'retired_or_unavailable' AND LOWER(name) "
+    )
+    rows = conn.execute(sql + "= ?", (query,)).fetchall()
+    return rows or conn.execute(sql + "LIKE ? ESCAPE '\\' ORDER BY name LIMIT 3", (_like_contains(query),)).fetchall()
+
+
+def _skill_theme_matches(conn: sqlite3.Connection, skills: list[sqlite3.Row], class_name: str | None = None) -> dict[str, tuple[dict[str, Any], float, list[str]]]:
+    """Supports, skills, uniques and passives whose text names a tag or state of these skills (e.g. Plant, Overgrown).
+
+    The mechanic graph tracks charges, ailments and scaling only, so it leaves out skills that have none of those.
+    """
+    themes: dict[str, re.Pattern[str]] = {}
+    for s in skills:
+        for tag in json.loads(s["tags_json"]):
+            if tag not in _GENERIC_SKILL_TAGS:
+                themes[tag] = re.compile(rf"(?<![a-z]){re.escape(tag)}s?(?![a-z])", re.I)
+        text = f"{s['description']}\n{s['stats_text']}"
+        themes.update({state: pat for state, pat in _SKILL_STATES.items() if pat.search(text)})
+    if not themes:
+        return {}
+
+    entities: list[tuple[dict[str, Any], str]] = []
+
+    def add(key: str, etype: str, name: str, slot: str, text: str, summary: str) -> None:
+        blank: dict[str, Any] = {k: [] for k in ("triggers", "generates", "consumes", "conversions", "scaling_axes", "rule_benders")}
+        entities.append(({"entity_key": key, "entity_type": etype, "name": name, "slot_or_asc": slot, "summary": summary[:280], **blank}, text))
+
+    for u in conn.execute("SELECT id, name, base_type, slot, mods_text FROM uniques"):
+        add(f"unique:{u['id']}", "unique", u["name"], u["slot"] or u["base_type"], u["mods_text"], " | ".join(u["mods_text"].splitlines()))
+    own = _class_passives(conn, class_name)
+    for n in conn.execute(
+        "SELECT id, name, node_type, ascendancy, is_keystone, stats_text FROM passives "
+        "WHERE stats_text != '' AND (is_keystone OR is_notable OR ascendancy != '')"
+    ):
+        etype = "keystone" if n["is_keystone"] else "ascendancy" if n["ascendancy"] else "notable"
+        name, text = own.get(f"passive:{n['id']}", (n["name"], n["stats_text"]))
+        add(f"passive:{n['id']}", etype, name, n["ascendancy"] or n["node_type"], text, " | ".join(text.splitlines()))
+    for g in conn.execute(
+        "SELECT id, name, gem_type, description, stats_text FROM gems WHERE unique_triggered = 0 AND availability != 'retired_or_unavailable'"
+    ):
+        etype = "support" if g["gem_type"].lower() == "support" else "skill"
+        add(f"gem:{g['id']}", etype, g["name"], g["gem_type"], f"{g['description']}\n{g['stats_text']}", g["description"])
+
+    matches: dict[str, tuple[dict[str, Any], float, list[str]]] = {}
+    for theme, pat in themes.items():
+        # Every fire skill mentions fire, so a broad tag only links to things that modify skills.
+        hits = [e for e, text in entities if pat.search(text) and not (theme in _BROAD_SKILL_TAGS and e["entity_type"] == "skill")]
+        weight = 9.0 / math.log(2.0 + len(hits)) if theme not in _BROAD_SKILL_TAGS else 3.0 / math.log(2.0 + len(hits))
+        for e in hits:
+            _, score, reasons = matches.get(e["entity_key"], (e, 0.0, []))
+            matches[e["entity_key"]] = (e, score + weight, [*reasons, f"Affects or mentions {theme}"])
+    return matches
+
+
 def find_synergies(
     conn: sqlite3.Connection,
     query: str,
@@ -553,7 +657,14 @@ def find_synergies(
     limit: int = 25,
 ) -> dict[str, Any]:
     """Find uniques, keystones, ascendancies, and gems that synergize with a skill/item/mechanic."""
-    nodes, tag_weights = _load_all_mechanic_nodes(conn)
+    if not re.search(r"[a-z0-9]", query or "", re.I) and not seed_tags:
+        raise ValueError("query must name a skill, item, passive or mechanic.")
+    if limit < 1:
+        raise ValueError("limit must be at least 1.")
+    unknown = sorted({str(t) for t in entity_types or []} - {t for t in entity_types or [] if str(t).lower() in ENTITY_TYPES})
+    if unknown:
+        raise ValueError(f"Unknown entity_types: {', '.join(unknown)}. Use {', '.join(ENTITY_TYPES)}.")
+    nodes, tag_weights = _load_all_mechanic_nodes(conn, class_name)
     allowed_asc = _class_allowed_ascendancies(conn, class_name)
 
     q_lower = (query or "").strip().lower()
@@ -563,11 +674,19 @@ def find_synergies(
     if not seed_nodes and q_lower:
         # Also search full text in gems/uniques/passives for exact name match
         for tbl, prefix in (("uniques", "unique"), ("gems", "gem"), ("passives", "passive")):
-            row = conn.execute(f"SELECT id, name FROM {tbl} WHERE LOWER(name) LIKE ? LIMIT 3", (f"%{q_words}%",)).fetchall()
+            row = conn.execute(f"SELECT id, name FROM {tbl} WHERE LOWER(name) LIKE ? ESCAPE '\\' LIMIT 3", (_like_contains(q_words),)).fetchall()
             for r in row:
                 k = f"{prefix}:{r['id']}"
                 if k in nodes:
                     seed_nodes.append(nodes[k])
+
+    skills = _skill_seeds(conn, q_words) if q_words else []
+    for s in skills:
+        if not any(sn["entity_key"] == f"gem:{s['id']}" for sn in seed_nodes):
+            blob = f"{s['name']}\n{s['tag_string']}\n{s['description']}\n{s['stats_text']}"
+            mech = extract_mechanics(blob, tags=json.loads(s["tags_json"]), skill_types=json.loads(s["skill_types_json"]))
+            seed_nodes.append({"entity_key": f"gem:{s['id']}", "entity_type": "skill", "name": s["name"], **mech})
+    themed = _skill_theme_matches(conn, skills, class_name)
 
     target_triggers = set(seed_mech["triggers"])
     target_gen = set(seed_mech["generates"]) - HIGH_FREQ_RESOURCES
@@ -606,7 +725,7 @@ def find_synergies(
     allowed_types = {t.lower() for t in entity_types} if entity_types else None
     scored: list[dict[str, Any]] = []
 
-    for n in nodes.values():
+    for n in [*nodes.values(), *(e for key, (e, _, _) in themed.items() if key not in nodes)]:
         if n["entity_key"] in seed_keys:
             continue
         if allowed_types and n["entity_type"].lower() not in allowed_types:
@@ -615,8 +734,8 @@ def find_synergies(
             if n["slot_or_asc"].lower() not in allowed_asc:
                 continue
 
-        reasons: list[str] = []
-        score = 0.0
+        _, score, theme_reasons = themed.get(n["entity_key"], (n, 0.0, []))
+        reasons: list[str] = list(theme_reasons)
 
         # Producer -> Consumer / Consumer -> Producer cross-links
         for g in target_gen:
@@ -670,8 +789,13 @@ def find_synergies(
         )
 
     scored.sort(key=lambda x: (-x["score"], x["name"]))
+    note = {}
+    if not scored:
+        found = "has no tracked synergies. Read its description with search_gems" if seed_nodes else "is not in the index"
+        note = {"note": f"'{query}' {found}, or try a mechanic name such as 'plant' or 'frenzy charge'."}
     return {
         "query": query,
+        **note,
         "matched_seeds": [{"name": s["name"], "type": s["entity_type"]} for s in seed_nodes[:5]],
         "inferred_tags": {
             "triggers": sorted(target_triggers),
@@ -699,12 +823,13 @@ def find_mechanic_loops(
     This rejects chains of unrelated stat lines such as Pounce -> Yriel's Fostering (+Spirit, Mark
     effect) -> companion -> Pounce, which share tags but never cause each other.
     """
-    nodes, _ = _load_all_mechanic_nodes(conn)
+    nodes, _ = _load_all_mechanic_nodes(conn, class_name)
+    own = _class_passives(conn, class_name)
     pair_cache: dict[str, set[tuple[str, str]]] = {}
 
     def _pairs(key: str) -> set[tuple[str, str]]:
         if key not in pair_cache:
-            txt, is_skill = _entity_full_text(conn, key)
+            txt, is_skill = (own[key][1], False) if key in own else _entity_full_text(conn, key)
             pair_cache[key] = extract_causal_pairs(txt, is_active_skill=is_skill)
         return pair_cache[key]
 
@@ -865,7 +990,7 @@ def find_scaling_stacks(
     limit: int = 20,
 ) -> dict[str, Any]:
     """Find independent multiplicative scalers & conversions anchored on a single stat axis."""
-    nodes, _ = _load_all_mechanic_nodes(conn)
+    nodes, _ = _load_all_mechanic_nodes(conn, class_name)
     allowed_asc = _class_allowed_ascendancies(conn, class_name)
 
     ax_q = axis.strip().lower().replace(" ", "_")

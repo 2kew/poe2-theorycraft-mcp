@@ -40,6 +40,8 @@ async def _run_mcp_smoke() -> None:
                 "set_skill_setup",
                 "evaluate_build_scenarios",
                 "get_build_stats",
+                "explain_keywords",
+                "estimate_impale_combo",
                 "optimize_supports",
                 "simulate_combat_loop",
                 "audit_build_feel",
@@ -82,6 +84,13 @@ async def _run_mcp_smoke() -> None:
             bid = cb_data["build_id"]
             assert cb_data["stats"]["character"]["ascendancy_name"] == "Deadeye"
 
+            typo = await session.call_tool("simulate_combat_loop", {"resources": {"mana_pool": 1}})
+            assert "max_mana" in json.loads(typo.content[0].text)["message"]
+            unknown = await session.call_tool("audit_build_feel", {"build_id": bid, "stage_type": "endgme"})
+            assert "endgame" in json.loads(unknown.content[0].text)["accepted"]
+            gem = await session.call_tool("search_gems", {"query": "Ice Nova", "limit": 1})
+            assert json.loads(gem.content[0].text)["gem_tier"] == 1
+
             eq_res = await session.call_tool("equip_item", {"build_id": bid, "unique_name": "Voltaxic Rift"})
             eq_data = json.loads(eq_res.content[0].text)
             assert "Weapon 1" in eq_data["stats"]["equipment"]
@@ -113,6 +122,10 @@ async def _run_mcp_smoke() -> None:
             cm_data = json.loads(cm_res.content[0].text)
             assert "50% increased Damage" in cm_data["parsed_lines"]
             assert cm_data["stats"]["offense"]["combined_dps"] > sk_data["stats"]["offense"]["combined_dps"]
+            clear = await session.call_tool("set_custom_mods", {
+                "build_id": bid, "group_title": "poe2-tc: MCPSmoke", "mode": "clear"
+            })
+            assert "poe2-tc: MCPSmoke" in json.loads(clear.content[0].text)["cleared_groups"]
 
             list_res = await session.call_tool("list_saved_guides", {})
             list_data = json.loads(list_res.content[0].text)

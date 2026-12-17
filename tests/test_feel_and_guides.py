@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from poe2_mcp import feel_audit, tree_layout, web_guide
-from poe2_mcp.config import GUIDES_DIR
+from poe2_mcp.web_guide import render_guide_html
 from poe2_mcp.guide_schema import (
     BuildGuideSpec,
     ChecklistItem,
@@ -90,8 +90,8 @@ def test_feel_audit_distinguishes_good_vs_glass_cannon() -> None:
     assert good["overall_score"] >= 8.0
     assert good["grade"] in ("S+", "S", "A")
     assert all(g["status"] != "FAIL" for g in good["gates"])
-    assert "Phys/Ele Max Hit" in good["scores"]["survivability"]["note"]
-    assert "Chaos" in good["scores"]["survivability"]["note"]
+    assert "physical, 15,400 elemental or 12,100 chaos" in good["scores"]["survivability"]["note"]
+    assert "chaos" in good["scores"]["survivability"]["note"]
 
     # Campaign build with un-overridden future quest Spirit defaults (100 Spirit at Lv 14) must WARN
     camp_stale = _sample_stats(dps=600.0, max_hit=600.0, res=50.0, spirit_unres=70.0)
@@ -182,7 +182,7 @@ def test_guide_share_code_roundtrip_and_html_publish(tmp_path: Path) -> None:
     html_text = Path(pub["html_path"]).read_text(encoding="utf-8")
     embed_text = Path(pub["embed_html_path"]).read_text(encoding="utf-8")
     md_text = Path(pub["md_path"]).read_text(encoding="utf-8")
-    assert "Share to Agent (Copy POE2GUIDE1)" in html_text
+    assert "Copy for an AI Assistant" in html_text
     assert "<svg " in html_text
     assert 'id="treeCanvas"' in html_text
     assert 'id="treeStepSlider"' in html_text
@@ -353,7 +353,8 @@ def test_tree_layout_geometry_and_pob_overrides() -> None:
     assert all(abs(orb) < len(layout["orbit_radii"]) for _, orb in n_12799["conns"])
 
     # AttributeOverride extraction from real published Shadow Dagger stage code
-    guide_json = GUIDES_DIR / "shadow-dagger-day1-ascendancy1.guide.json"
+    showcase = Path(__file__).resolve().parents[1] / "docs" / "guides"
+    guide_json = showcase / "shadow-dagger-day1-ascendancy1.guide.json"
     if guide_json.exists():
         import json
 
@@ -372,13 +373,19 @@ def test_tree_layout_geometry_and_pob_overrides() -> None:
         tp = tree_layout.build_guide_tree_payload(spec)
         assert len(tp["stages"]) == 2
         assert len(tp["stages"][1]["order"]) >= 28
-        for slug in ("shadow-dagger-day1-ascendancy1", "shadow-assassin-poison-leveling"):
-            ep = GUIDES_DIR / f"{slug}.embed.html"
-            if ep.exists():
-                assert ep.stat().st_size < 512_000
-                text = ep.read_text(encoding="utf-8")
-                assert 'id="treeCanvas"' in text
-                assert "vh" not in text.split("<script>")[0]
+
+
+def test_showcase_embeds_fit_size_budget() -> None:
+    import json
+
+    showcase = Path(__file__).resolve().parents[1] / "docs" / "guides"
+    for slug in ("shadow-dagger-day1-ascendancy1", "shadow-assassin-poison-leveling"):
+        raw = json.loads((showcase / f"{slug}.guide.json").read_text(encoding="utf-8"))
+        spec = BuildGuideSpec.model_validate(raw["spec"])
+        text = render_guide_html(spec, raw["share_code"], embed_mode=True)
+        assert len(text.encode("utf-8")) < 512_000
+        assert 'id="treeCanvas"' in text
+        assert "vh" not in text.split("<script>")[0]
 
 
 def test_paper_doll_and_universal_hover_tooltips(tmp_path: Path) -> None:
@@ -446,6 +453,10 @@ Implicits: 0
         ],
     )
     pub = web_guide.publish_guide(spec, client=None, guides_dir=tmp_path)
+    compact = decode_guide_share_code(pub["share_url"]).stages[0]
+    assert not compact.pob_code
+    assert compact.live_stats["view_gear"]["slots"]["Helmet"]["n"] == "Decree of Acuity"
+    assert compact.live_stats["view_gear"]["jewels"][0]["b"] == "Emerald"
     embed_text = Path(pub["embed_html_path"]).read_text(encoding="utf-8")
     assert Path(pub["embed_html_path"]).stat().st_size < 512_000
     assert 'id="poe2HoverTip"' in embed_text

@@ -8,11 +8,17 @@ import sqlite3
 from functools import lru_cache
 from typing import Any
 
+from poe2_mcp import damage_coverage
 from poe2_mcp.config import POB2_SRC_DIR
 
 from poe2_mcp.db import get_reachable_notables_and_keystones, search_uniques
 from poe2_mcp.interactions import find_synergies
 from poe2_mcp.pob_client import PoB2Client
+from poe2_mcp.usage_limits import load_usage_limits
+
+
+MAX_SUPPORTS_PER_SKILL = 5
+MAX_ASCENDANCY_POINTS = 8
 
 
 def _checked_objective(value: str, choices: tuple[str, ...]) -> str:
@@ -78,6 +84,22 @@ def resolve_support_tier_cap(max_support_tier: int | None, progression_profile: 
         cap = prof.get("max_support_tier")
         return int(cap) if cap is not None else None
     return None
+
+
+# Supports such as Uhtred's Exodus only work with an exact number of other supports, e.g. the stat
+# "supported_active_skill_gem_level_+_if_no_other_supports".
+_LINK_SIZE_CONDITION_RE = re.compile(r"_if_(no|one|two|three|four)_other_supports?\b")
+_OTHER_SUPPORT_COUNTS = {"no": 0, "one": 1, "two": 2, "three": 3, "four": 4}
+
+
+def _exact_link_sizes(conn: sqlite3.Connection) -> dict[str, int]:
+    """Lower-case support name -> the only total support count at which it grants its bonus."""
+    out: dict[str, int] = {}
+    for r in conn.execute("SELECT name, stats_text FROM gems WHERE gem_type = 'Support'").fetchall():
+        m = _LINK_SIZE_CONDITION_RE.search(r["stats_text"] or "")
+        if m:
+            out[str(r["name"]).lower()] = _OTHER_SUPPORT_COUNTS[m.group(1)] + 1
+    return out
 
 
 def _rank_compatible_supports(
@@ -204,7 +226,7 @@ def optimize_supports(
     client: PoB2Client,
     conn: sqlite3.Connection,
     build_id: str,
-    group_index: int = 1,
+    group_index: int | None = None,
     objective: str = "combined_dps",
     top_n: int = 10,
     enforce_unique_supports: bool = True,
@@ -220,6 +242,8 @@ def optimize_supports(
     campaign ``progression_profile`` excludes supports above the obtainable Uncut Support tier.
     ``max_mana_cost`` drops supports whose resulting per-use mana cost exceeds the budget from the
     ranking and from ``fill_slots`` picks (they are still reported in ``mana_rejected``).
+    ``group_index`` None uses the build's main skill. When all support sockets are full, candidates are
+    measured in place of the weakest current support instead of as an impossible extra one.
     """
     objective = _checked_objective(
         objective, ("combined_dps", "dps", "total_dps", "full_dps", "bleed_dps", "ignite_dps", "poison_dps", "efficiency")
@@ -228,6 +252,8 @@ def optimize_supports(
     st_resp = client.call("get_stats", build_id=build_id)
     stats = st_resp["stats"]
     skills = stats.get("skills", [])
+    if group_index is None:
+        group_index = next((int(g["index"]) for g in skills if g.get("is_main")), 1)
     target_grp = next((g for g in skills if g["index"] == group_index), None)
     if not target_grp:
         raise ValueError(f"Skill group {group_index} not found in build '{build_id}'.")
@@ -241,6 +267,35 @@ def optimize_supports(
         if g.get("support") and g.get("name")
     }
 
+    def _objective_delta(r: dict[str, Any]) -> float:
+        obj = objective.lower()
+        if obj == "efficiency":
+            d_dps = float(r.get("delta_combined_dps", 0.0))
+            d_mana = max(1.0, float(r.get("delta_mana_cost", 0.0)) + 1.0)
+            return d_dps / d_mana
+        key = f"delta_{obj}" if obj in ("total_dps", "full_dps", "bleed_dps", "ignite_dps", "poison_dps") else "delta_combined_dps"
+        return float(r.get(key, 0.0))
+
+    warnings: list[str] = []
+    # A support that is switched off for calculation still fills its socket.
+    socketed = [g for g in target_grp.get("gems", []) if g.get("support")]
+    open_sockets = max(0, MAX_SUPPORTS_PER_SKILL - len(socketed))
+    current_supports: list[dict[str, Any]] = []
+    replaced: dict[str, Any] | None = None
+    if socketed:
+        measured = client.call(
+            "eval_supports", build_id=build_id, group_index=group_index, candidates=[], measure_removals=True
+        )
+        current_supports = sorted(measured.get("removals", []), key=_objective_delta, reverse=True)
+        if current_supports and not open_sockets:
+            replaced = current_supports[0]
+            existing_supports.discard(replaced["name"].lower())
+            all_used.discard(replaced["name"].lower())
+            warnings.append(
+                f"All {MAX_SUPPORTS_PER_SKILL} support sockets are full, so each candidate was measured in place of "
+                f"'{replaced['name']}', the support whose removal costs the least {objective}."
+            )
+
     tier_excluded: list[str] = []
     candidates, total_eligible = _rank_compatible_supports(
         conn,
@@ -252,34 +307,66 @@ def optimize_supports(
         max_support_tier=tier_cap,
         tier_excluded=tier_excluded,
     )
+    swap: dict[str, Any] = {}
+    if replaced:
+        kept = [name for name in candidates if name.lower() != replaced["name"].lower()]
+        total_eligible -= len(candidates) - len(kept)
+        candidates = kept
+        swap = {"replace_index": replaced["gem_index"]}
 
     eval_res = client.call(
         "eval_supports",
         build_id=build_id,
         group_index=group_index,
         candidates=candidates,
+        **swap,
     )
     rows = eval_res.get("results", [])
+    baseline = eval_res.get("baseline", {})
+    exact_sizes = _exact_link_sizes(conn)
+    # PoB2 counts these at full value although the skill is blocked between uses, so their gain is not comparable.
+    blocked = load_usage_limits(conn)
+    unmeasured = _unmeasured_supports(client, build_id, candidates)
+    usage_limited = [
+        {
+            "name": r["name"],
+            "condition": blocked[r["name"].lower()].condition,
+            "unlimited_objective_delta": round(_objective_delta(r), 2),
+        }
+        for r in rows
+        if r["name"].lower() in blocked and _objective_delta(r) > 0
+    ]
+    evaluated = len(rows)
+    rows = [r for r in rows if r["name"].lower() not in blocked]
+    for r in rows:
+        if r["name"].lower() in exact_sizes:
+            r["works_only_at_support_count"] = exact_sizes[r["name"].lower()]
+        if replaced:
+            r["replaces"] = replaced["name"]
+        if (life := float(r.get("delta_life_cost") or 0)) >= 1:
+            r["warning"] = f"Makes each use cost {life:,.0f} Life. Check that the build can pay it."
 
-    def _objective_delta(r: dict[str, Any]) -> float:
-        obj = objective.lower()
-        if obj == "total_dps":
-            val = float(r.get("delta_total_dps", 0.0))
-        elif obj == "full_dps":
-            val = float(r.get("delta_full_dps", 0.0))
-        elif obj == "bleed_dps":
-            val = float(r.get("delta_bleed_dps", 0.0))
-        elif obj == "ignite_dps":
-            val = float(r.get("delta_ignite_dps", 0.0))
-        elif obj == "poison_dps":
-            val = float(r.get("delta_poison_dps", 0.0))
-        elif obj == "efficiency":
-            d_dps = float(r.get("delta_combined_dps", 0.0))
-            d_mana = max(1.0, float(r.get("delta_mana_cost", 0.0)) + 1.0)
-            val = d_dps / d_mana
-        else:
-            val = float(r.get("delta_combined_dps", 0.0))
-        return val
+    for name in sorted(existing_supports & blocked.keys()):
+        warnings.append(
+            f"The group already has '{blocked[name].support}': {blocked[name].condition}. PoB2 ignores this, so every "
+            "damage figure here assumes the skill is always ready."
+        )
+    for name in sorted(existing_supports & exact_sizes.keys()):
+        if not replaced and len(existing_supports) >= exact_sizes[name]:
+            warnings.append(
+                f"The group already has '{name}', which only works with exactly {exact_sizes[name]} support(s) in total. "
+                "Adding another support removes its bonus. Remove it first to measure a longer link."
+            )
+    if objective == "full_dps" and target_grp.get("include_in_full_dps") is False:
+        warnings.append(
+            f"Skill group {group_index} is not included in Full DPS, so full_dps cannot measure its supports. "
+            "Use objective='combined_dps', or set include_in_full_dps=true on the group."
+        )
+    elif "combined_dps" in baseline and float(baseline["combined_dps"] or 0.0) <= 0:
+        warnings.append(
+            "The skill has 0 Combined DPS before adding supports, so percentage supports cannot be ranked. "
+            "Equip a weapon the skill can use and check that the skill deals damage itself."
+        )
 
     def _is_useful(r: dict[str, Any]) -> bool:
         # "Useful" follows the chosen objective (a poison-DPS support with no hit-DPS change still counts).
@@ -302,6 +389,11 @@ def optimize_supports(
     top_results = (useful if useful else ranked)[:top_n]
 
     recommended_link: list[dict[str, Any]] | None = None
+    link_alternatives: list[dict[str, Any]] = []
+    fill_stop_reason: str | None = None
+    if fill_slots > 0 and not open_sockets:
+        fill_stop_reason = "The link is already full. Use top_supports for swaps, or remove supports first."
+    fill_slots = min(fill_slots, open_sockets)
     if fill_slots > 0 and active_names:
         # Iteratively pick non-overlapping best supports on a cloned temp build
         clone = client.call("clone_build", source_build_id=build_id)
@@ -319,6 +411,8 @@ def optimize_supports(
                         entry["stat_set_index"] = g["stat_set_index"]
                     if g.get("skill_part") is not None:
                         entry["skill_part"] = g["skill_part"]
+                    if g.get("stage_count") is not None:
+                        entry["stage_count"] = g["stage_count"]
                     chosen_gems.append(entry)
             chosen_names = {g["name"].lower() for g in chosen_gems}
             chosen_families: set[str] = set()
@@ -327,7 +421,19 @@ def optimize_supports(
                 if row:
                     chosen_families.update(f.lower() for f in json.loads(row["gem_families_json"]))
 
+            def _link_gain(steps: list[dict[str, Any]]) -> float:
+                """Objective gain of a whole link: each step was measured on top of the steps before it."""
+                totals: dict[str, Any] = {}
+                for step in steps:
+                    for key, val in step.items():
+                        if key.startswith("delta_"):
+                            totals[key] = totals.get(key, 0.0) + float(val or 0.0)
+                return _objective_delta(totals)
+
             picked_steps: list[dict[str, Any]] = []
+            # Links that end with an exact-count support. The main link never takes one: its bonus disappears
+            # when the next support is added, so a greedy fill would stop there with slots still empty.
+            exact_links: list[list[dict[str, Any]]] = []
             for _ in range(fill_slots):
                 step_cands = _filter_compatible_supports(
                     conn,
@@ -339,6 +445,7 @@ def optimize_supports(
                     max_support_tier=tier_cap,
                 )
                 if not step_cands:
+                    fill_stop_reason = "No compatible support is left."
                     break
                 step_eval = client.call(
                     "eval_supports",
@@ -346,18 +453,21 @@ def optimize_supports(
                     group_index=group_index,
                     candidates=step_cands,
                 )
+                step_eval["results"] = [r for r in step_eval.get("results", []) if r["name"].lower() not in blocked]
                 step_ranked = sorted(step_eval.get("results", []), key=_score_row, reverse=True)
-                best = next(
-                    (
-                        r
-                        for r in step_ranked
-                        if (r.get("applied") or _objective_delta(r) > 0)
-                        and r["name"].lower() not in chosen_names
-                        and _mana_ok(r)
-                    ),
-                    None,
-                )
-                if not best or _score_row(best)[1] <= 0:
+                usable = [r for r in step_ranked if _objective_delta(r) > 0 and _mana_ok(r)]
+                exact = next((r for r in usable if r["name"].lower() in exact_sizes), None)
+                if exact:
+                    exact["works_only_at_support_count"] = exact_sizes[exact["name"].lower()]
+                    exact_links.append([*picked_steps, exact])
+                best = next((r for r in usable if r["name"].lower() not in exact_sizes), None)
+                if not best:
+                    over_budget = any(_objective_delta(r) > 0 and not _mana_ok(r) for r in step_ranked)
+                    fill_stop_reason = (
+                        f"Every remaining support that raises {objective} exceeds max_mana_cost."
+                        if over_budget
+                        else f"No remaining support raises {objective}."
+                    )
                     break
                 fam_row = conn.execute(
                     "SELECT gem_families_json, natural_max_level FROM gems WHERE LOWER(name) = ? LIMIT 1",
@@ -380,7 +490,19 @@ def optimize_supports(
                     include_in_full_dps=target_grp.get("include_in_full_dps", False),
                     main_active_skill=target_grp.get("main_active_skill", 1),
                 )
-            recommended_link = picked_steps
+            links = sorted([picked_steps, *exact_links], key=_link_gain, reverse=True)
+            recommended_link = links[0]
+            link_alternatives = [
+                {"supports": [r["name"] for r in link], "objective_gain": round(_link_gain(link), 2)}
+                for link in links[1:]
+                if link
+            ]
+            if recommended_link is not picked_steps:
+                last = recommended_link[-1]
+                fill_stop_reason = (
+                    f"{last['name']} only works with exactly {last['works_only_at_support_count']} support(s) in total. "
+                    "This shorter link measured higher than the longest link found; see link_alternatives."
+                )
         finally:
             try:
                 client.call("delete_session", build_id=tmp_id)
@@ -393,17 +515,48 @@ def optimize_supports(
         "active_skills": active_names,
         "objective": objective,
         "total_eligible_candidates": total_eligible,
-        "evaluated_candidates": len(rows),
-        "truncated_count": max(0, total_eligible - len(rows)),
-        "candidates_tested": len(rows),
+        "evaluated_candidates": evaluated,
+        "truncated_count": max(0, total_eligible - evaluated),
+        "candidates_tested": evaluated,
         "support_tier_cap": tier_cap,
         "tier_excluded": sorted(tier_excluded),
         "max_mana_cost": max_mana_cost,
         "mana_rejected": sorted(mana_rejected),
-        "baseline": eval_res.get("baseline", {}),
+        "baseline": baseline,
+        "open_support_sockets": open_sockets,
+        "current_supports": [
+            {"name": r["name"], "removal_changes_objective_by": round(_objective_delta(r), 2)} for r in current_supports
+        ],
         "top_supports": top_results,
+        "usage_limited_supports": usage_limited,
+        "unmeasured_supports": unmeasured,
         "recommended_added_links": recommended_link,
+        "fill_stop_reason": fill_stop_reason,
+        "link_alternatives": link_alternatives,
+        "warnings": warnings,
     }
+
+
+def _unmeasured_supports(
+    client: PoB2Client, build_id: str, candidates: list[str], limit: int = 15
+) -> list[dict[str, Any]]:
+    """Compatible supports with a damage line PoB2 ignores. Their measured gain is too low, often 0.
+
+    Supports for a mechanic this build already uses come first, then the usual relevance order."""
+    used = {group["mechanic"] for group in damage_coverage.for_build(client, build_id).get("mechanics") or []}
+    order = {name.lower(): n for n, name in enumerate(candidates)}
+    found: dict[str, dict[str, Any]] = {}
+    for row in client.call("unmapped_support_stats")["lines"]:
+        line = " ".join(row["line"].split())
+        mechanics = set(damage_coverage.mechanics_of(line))
+        if row["name"].lower() in order and mechanics:
+            entry = found.setdefault(row["name"], {"name": row["name"], "ignored": [], "rank": 1})
+            if line not in entry["ignored"]:
+                entry["ignored"].append(line)
+            if mechanics & (used - {"Damage", "Speed", "Extra hits", "Triggered damage", "Critical Hits"}):
+                entry["rank"] = 0
+    ranked = sorted(found.values(), key=lambda e: (e["rank"], order[e["name"].lower()]))
+    return [{"name": e["name"], "ignored": e["ignored"]} for e in ranked[:limit]]
 
 
 def optimize_passives(
@@ -424,17 +577,19 @@ def optimize_passives(
     asc_name = char.get("ascendancy_name") or ""
     if asc_name == "None":
         asc_name = ""
+    asc_left = max(0, MAX_ASCENDANCY_POINTS - int(char.get("ascendancy_points_used") or 0))
 
     reachable = get_reachable_notables_and_keystones(
         conn,
         alloc_ids,
         max_distance=max_distance,
         ascendancy_name=asc_name or None,
+        class_name=char.get("class_name") or None,
     )
     # Filter to Notables/Keystones/Sockets (skip small Ascendancy travel nodes)
     reachable = [
         r for r in reachable
-        if r["node_type"] in ("Notable", "Keystone", "Socket")
+        if r["node_type"] in ("Notable", "Keystone", "Socket") and (asc_left or not r["ascendancy"])
     ]
     # Prioritize Keystones, Ascendancy Notables, and close Tree Notables over Sockets
     reachable.sort(
@@ -452,6 +607,7 @@ def optimize_passives(
         return {
             "build_id": build_id,
             "objective": objective,
+            "ascendancy_points_left": asc_left,
             "candidates_tested": 0,
             "top_nodes": [],
         }
@@ -466,6 +622,8 @@ def optimize_passives(
     enriched: list[dict[str, Any]] = []
     for r in eval_res.get("results", []):
         pts = max(1, int(r.get("points_cost") or 1))
+        if r.get("ascendancy") and pts > asc_left:
+            continue
         pct_dps = (float(r.get("delta_combined_dps", 0.0)) / base_dps) * 100.0
         pct_ehp = (float(r.get("delta_ehp", 0.0)) / base_ehp) * 100.0
         pct_mhit = (float(r.get("delta_phys_max_hit", 0.0)) / base_mhit) * 100.0
@@ -491,11 +649,29 @@ def optimize_passives(
             }
         )
 
-    enriched.sort(key=lambda x: -x["score"])
+    for row in enriched:
+        if row["pct_ehp"] <= -25:
+            row["warning"] = f"Costs {-row['pct_ehp']:.0f}% of the build's effective HP."
+    # A passive that wipes out most of the defences is never the first thing to take, whatever the objective.
+    enriched.sort(key=lambda x: (x["pct_ehp"] <= -50, -x["score"]))
+    unmet = [w for w in stats.get("warnings") or [] if "Unmet " in w]
+    deltas = ("delta_combined_dps", "delta_full_dps", "delta_ehp", "delta_phys_max_hit", "delta_spirit")
+    unmeasured = [r for r in enriched if r["stats"] and not any(abs(float(r.get(k) or 0)) > 0.5 for k in deltas)]
     return {
         "build_id": build_id,
         "objective": objective,
         "baseline": base,
+        "ascendancy_points_left": asc_left,
+        **(
+            {
+                "attribute_warning": f"{'; '.join(unmet)}. Until that is fixed, any path through matching Attribute passives looks far "
+                "better than it is, because it also switches the skill or item back on. Fix the attributes first, then run this again."
+            }
+            if unmet
+            else {}
+        ),
+        # A 0 usually means PoB2 does not model the line, so these have to be judged by their text.
+        "no_measured_effect": [{"name": r["name"], "ascendancy": r.get("ascendancy") or "", "stats": r["stats"]} for r in unmeasured[:12]],
         "candidates_tested": len(enriched),
         "top_nodes": enriched[:top_n],
     }

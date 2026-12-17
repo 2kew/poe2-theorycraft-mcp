@@ -271,6 +271,7 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
                     options[cname] = {
                         "name": _unescape_lua_str(onm.group(1)) if onm else name,
                         "stats": opt_stats,
+                        "icon_rect": skill_sprites.get(oic.group(1)) if (oic := re.search(r'icon="([^"]+)"', ob)) else None,
                     }
 
             nodes[nid] = {
@@ -545,6 +546,11 @@ def _resolve_node_display(node: dict[str, Any], base_class: str) -> tuple[str, l
     return name, stats
 
 
+def _class_icon(node: dict[str, Any], base_class: str) -> dict[str, Any]:
+    opt = (node.get("options") or {}).get(base_class) or {}
+    return opt if opt.get("icon_rect") else node
+
+
 def build_guide_tree_payload(
     spec: BuildGuideSpec,
     tree_lua_path: str | None = None,
@@ -716,7 +722,7 @@ def build_guide_tree_payload(
         if not (min_x <= n["x"] <= max_x and min_y <= n["y"] <= max_y):
             continue
         region_ids.add(nid)
-        ic_idx = _icon_idx_for(n)
+        ic_idx = _icon_idx_for(_class_icon(n, spec.base_class))
         extra = _extra_meta_for(nid, n)
         if nid in near_alloc or n["kind"] == "keystone":
             dname, dstats = _resolve_node_display(n, spec.base_class)
@@ -763,7 +769,7 @@ def build_guide_tree_payload(
         for nid in sorted(asc_ids):
             n = nodes[nid]
             dname, dstats = _resolve_node_display(n, spec.base_class)
-            ic_idx = _icon_idx_for(n)
+            ic_idx = _icon_idx_for(_class_icon(n, spec.base_class))
             extra = _extra_meta_for(nid, n)
             cx = int(round(n["x"] - ox))
             cy = int(round(n["y"] - oy))

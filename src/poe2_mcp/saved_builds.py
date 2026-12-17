@@ -81,20 +81,58 @@ class SavedBuildError(ValueError):
     """Sanitized validation or read error for local saved PoB2 builds."""
 
 
-def compact_stats(stats: dict[str, Any], include_node_ids: bool = False) -> dict[str, Any]:
-    """Return compact PoB2 build stats matching the MCP server schema."""
+def rounded(value: Any) -> Any:
+    if isinstance(value, float):
+        return round(value, 1 if abs(value) >= 1000 else 4)
+    if isinstance(value, dict):
+        return {k: rounded(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rounded(v) for v in value]
+    return value
+
+
+def _compact_gem(gem: dict[str, Any]) -> dict[str, Any]:
+    """Drop internal ids and default values. An active gem keeps `gem_id`, because some share a name."""
+    drop = {"variant_id", "granted_effect_id"}
+    if gem.get("support"):
+        drop.add("gem_id")
+    else:
+        drop.add("support")
+    if not gem.get("available_stat_sets"):
+        drop |= {"stat_set_index", "stat_set_label"}
+    defaults = {"enabled": True, "quality": 0, "count": 1}
+    return {k: v for k, v in gem.items() if k not in drop and v is not None and not (k in defaults and v == defaults[k])}
+
+
+def _compact_skill(group: dict[str, Any]) -> dict[str, Any]:
+    defaults = {"enabled": True, "is_main": False, "main_active_skill": 1, "label": ""}
+    out = {k: v for k, v in group.items() if v is not None and not (k in defaults and v == defaults[k])}
+    out["gems"] = [_compact_gem(g) for g in group.get("gems") or []]
+    return out
+
+
+def compact_stats(stats: dict[str, Any], include_node_ids: bool = False, include_item_mods: bool = False) -> dict[str, Any]:
+    """Return PoB2 build stats without internal ids, default values and excess decimals.
+
+    Every editing tool replies with this, so its size decides how far a model with a small quota gets.
+    """
     char = dict(stats.get("character", {}))
     if not include_node_ids:
         char = {k: v for k, v in char.items() if k != "allocated_node_ids"}
     out: dict[str, Any] = {
         "character": char,
-        "offense": stats.get("offense", {}),
-        "defense": stats.get("defense", {}),
+        "offense": rounded(stats.get("offense", {})),
+        "defense": rounded(stats.get("defense", {})),
         "attributes": stats.get("attributes", {}),
-        "skills": stats.get("skills", []),
-        "equipment": stats.get("equipment", {}),
+        "skills": [_compact_skill(g) for g in stats.get("skills", [])],
+        "equipment": {
+            slot: item if include_item_mods or not isinstance(item, dict) else {k: v for k, v in item.items() if k != "mods"}
+            for slot, item in (stats.get("equipment") or {}).items()
+        },
         "warnings": stats.get("warnings", []),
     }
+    if stats.get("unused_slots"):
+        out["unused_slots"] = stats["unused_slots"]
     if stats.get("inferred_base_flags"):
         out["inferred_base_flags"] = stats["inferred_base_flags"]
     return out
@@ -541,7 +579,7 @@ def simulate_saved_build(
         "is_live": False,
         "modified_utc": modified_utc,
         "build_id": imp["build_id"],
-        "stats": compact_stats(imp["stats"]),
+        "stats": compact_stats(imp["stats"], include_item_mods=True),
         "snapshot_notice": (
             f"Simulated from locally saved PoB2 XML snapshot '{canonical_name}' "
             f"(modified {modified_utc}), not live Path of Exile 2 character data. "
@@ -655,6 +693,6 @@ def run_pob_refresh_action(action: str, name: str = "") -> dict[str, Any]:
                 "error": "Background PoB2 refresh succeeded without a valid build_id and stats.",
             }
         out["build_id"] = bid.strip()
-        out["stats"] = compact_stats(stats)
+        out["stats"] = compact_stats(stats, include_item_mods=True)
 
     return out

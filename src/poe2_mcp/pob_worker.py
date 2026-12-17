@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import contextlib
 import json
 import os
 import sys
 import traceback
 import uuid
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -230,6 +232,11 @@ class PoB2Runtime:
             res = self._call("tc_save_xml")
             self.sessions[self.active_build_id] = res["xml"]
 
+    _last_used: tuple[str, ...] = ()  # open builds, oldest first
+
+    def _remember(self, build_id: str) -> None:
+        self._last_used = (*(b for b in self._last_used if b != build_id and b in self.sessions), build_id)
+
     def _ensure_active(self, build_id: str) -> None:
         if build_id not in self.sessions:
             raise KeyError(f"Unknown build_id '{build_id}'. Create or import a build first.")
@@ -263,6 +270,8 @@ class PoB2Runtime:
     def handle(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action in self._NO_ROLLBACK_ACTIONS:
             return self._handle(action, params)
+        if self.active_build_id:
+            self._remember(self.active_build_id)
         # Any other failure (a mutation, create/import/clone, or a session switch inside _ensure_active) may
         # have left the Lua state half-changed. Restore the session table and reload the previously active
         # build's last saved XML, so a later _save_active() can never persist a half-applied action.
@@ -284,6 +293,10 @@ class PoB2Runtime:
             except Exception:
                 # Lua state is unknown: leave no active build so the next use reloads from saved XML.
                 self.active_build_id = None
+        if self.active_build_id is None:
+            # A half-loaded build makes every later load fail, so replace it with a blank one.
+            with contextlib.suppress(Exception):
+                self._call("tc_new_build", json.dumps({"class_name": "Shadow"}))
 
     def checkpoint_for(self, action: str, data: Any) -> dict[str, str] | None:
         """Saved XML of the build a successful checkpoint action produced (None for other actions)."""
@@ -367,9 +380,25 @@ class PoB2Runtime:
             self.sessions.pop(del_id, None)
             if self.active_build_id == del_id:
                 self.active_build_id = None
+            self._last_used = tuple(b for b in self._last_used if b != del_id)
             return {"deleted": del_id, "existed": existed}
 
-        build_id = params.get("build_id") or self.active_build_id
+        if action == "measure_trade_weights":
+            # Measures a saved code in a throwaway session, then returns to the build the caller had open.
+            xml_text = decode_pob_code(params["code_or_xml"])
+            ET.fromstring(xml_text)  # PoB2 loads broken XML without an error and then fails on the next build
+            previous = self.active_build_id
+            self._save_active()
+            self.active_build_id = None
+            try:
+                self._call("tc_load_xml", xml_text, "trade-weights")
+                return self._call("tc_trade_weights", "{}")
+            finally:
+                if previous:
+                    self._ensure_active(previous)
+
+        # After a throwaway copy is deleted, the build that was open before it is the default again.
+        build_id = params.get("build_id") or self.active_build_id or (self._last_used[-1] if self._last_used else None)
         if not build_id:
             raise ValueError("build_id is required when no active build exists.")
         self._ensure_active(build_id)
@@ -409,6 +438,9 @@ class PoB2Runtime:
             self._save_active()
             return {"build_id": build_id, "stats": stats}
 
+        if action == "config_options":
+            return self._call("tc_config_options")
+
         if action == "get_stats":
             stats = self._call("tc_get_stats")
             return {"build_id": build_id, "stats": stats}
@@ -416,6 +448,12 @@ class PoB2Runtime:
         if action == "audit_unparsed_mods":
             res = self._call("tc_audit_unparsed_mods")
             return {"build_id": build_id, **res}
+
+        if action == "skill_hits":
+            return {"build_id": build_id, **self._call("tc_skill_hits")}
+
+        if action == "unmapped_support_stats":
+            return self._call("tc_unmapped_support_stats")
 
         if action == "set_custom_mods":
             res = self._call("tc_set_custom_mods", json.dumps(params))
@@ -443,6 +481,10 @@ class PoB2Runtime:
 
         if action == "eval_uniques":
             res = self._call("tc_eval_unique_candidates", json.dumps(params))
+            return {"build_id": build_id, **res}
+
+        if action == "trade_weights":
+            res = self._call("tc_trade_weights", json.dumps(params))
             return {"build_id": build_id, **res}
 
         raise ValueError(f"Unknown worker action: {action}")

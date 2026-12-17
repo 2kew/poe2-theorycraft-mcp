@@ -2,25 +2,25 @@
   {
     "slug": "shadow-dagger-day1-ascendancy1",
     "title": "Nightfang Shadow \u2014 Patch 1.0 Dagger Assassin (Lv 1 \u2192 1st Ascendancy)",
-    "subtitle": "PoB2 ef82a74 checked: dual Crone Knives \u2192 Moon Dagger / Skinning Knife, Blade of Night + Shadow Assault + Shroud into Assassin Trial 1. Damage first; attributes exactly when a gem or dagger needs them.",
+    "subtitle": "Play a two-dagger Assassin from level 1 to your first Ascendancy, with every gem, weapon and passive point in order.",
     "base_class": "Shadow",
     "ascendancy": "Assassin",
     "patch": "1.0.0",
     "budget": "league_start",
     "grade": "S",
-    "score": 8.5,
+    "score": 8.4,
     "stages": 2
   },
   {
     "slug": "shadow-assassin-poison-leveling",
-    "title": "Venomous Necrosis Shadow \u2014 Poisonburst Assassin (1\u201393 Guide)",
-    "subtitle": "Smooth 2-button Poison Bow leveling into Lethal Venom 16s Necrotic Poison scaling \u2014 with optional Lv90+ Infiltrator Runic Ward pivot.",
+    "title": "Poisonburst Shadow: Assassin Bow Leveling to Endgame (Lv 1-100)",
+    "subtitle": "A poison bow that clears maps with one button and adds four more for bosses. No unique items needed.",
     "base_class": "Shadow",
     "ascendancy": "Assassin",
     "patch": "1.0.0",
     "budget": "league_start",
     "grade": "B",
-    "score": 7.1,
+    "score": 7.3,
     "stages": 4
   }
 ]

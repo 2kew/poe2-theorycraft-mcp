@@ -8,7 +8,7 @@ from typing import Any
 
 from poe2_mcp.config import GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.pob_client import PoB2Client
-from poe2_mcp.pob_codec import decode_pob_code
+from poe2_mcp.pob_codec import decode_pob_code, encode_pob_code, strip_code_identifiers, strip_identifiers
 
 
 def export_build(
@@ -19,8 +19,8 @@ def export_build(
 ) -> dict[str, Any]:
     """Export build to verified PoB2 share code and optionally write XML to disk."""
     res = client.call("export_build", build_id=build_id)
-    pob_code = res["pob_code"]
     xml_text = res["xml"]
+    pob_code = encode_pob_code(strip_identifiers(xml_text))  # codes get shared; the local XML file keeps its links
 
     # Round-trip sanity check so we never emit a broken share code
     decoded = decode_pob_code(pob_code)
@@ -89,7 +89,7 @@ def save_build_guide(
     if stages_pob_codes:
         sections = ["\n\n---\n\n## Path of Building 2 Import Codes\n"]
         for stage, code in stages_pob_codes.items():
-            sections.append(f"### {stage}\n```text\n{code.strip()}\n```\n")
+            sections.append(f"### {stage}\n```text\n{strip_code_identifiers(code).strip()}\n```\n")
         body += "".join(sections)
 
     body += "\n"

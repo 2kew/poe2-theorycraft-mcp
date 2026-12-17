@@ -1051,3 +1051,33 @@ def test_real_isolated_probe_on_private_desktop(tmp_path: Path) -> None:
     assert (portable / "Settings.xml").is_file()
     for fn in pob_refresh.KNOWN_OUTPUT_FILES:
         assert not (portable / fn).exists()
+
+
+def test_import_problems_become_plain_warnings() -> None:
+    notes, warnings = pob_refresh._import_problems({
+        "quest_rewards": {
+            "assumed": [{"quest": "Freythorn (King In The Mists)", "reward": "+30 to Spirit"}],
+            "unknown_choices": ["Valley of the Titans (Medallion)"],
+        },
+        "dropped_items": [{
+            "slot": "IncursionArmLeft", "name": "", "base": "Maligaro's Perfection",
+            "mods": ["Extract an additional [Impale|Impale] on Hit"],
+        }],
+        "empty_main_hands": [{"set": 1, "filled": True}, {"set": 2, "filled": False}],
+    })
+    assert "+30 to Spirit from Freythorn (King In The Mists)" in warnings[0]
+    assert "NOT counted" in warnings[0] and "Medallion" in warnings[0]
+    assert "Extract an additional Impale on Hit" in warnings[1]
+    assert "Weapon Set 1" in warnings[2] and "put in both sets" in warnings[2]
+    assert "Weapon Set 2" in warnings[3] and "Ask the player" in warnings[3]
+    assert notes["items_not_imported"][0]["name"] == "Maligaro's Perfection"
+    assert pob_refresh._import_problems(None) == ({}, [])
+
+
+def test_maligaros_perfection_extracts_one_more_impale() -> None:
+    """The passive only says it grants the item, and PoB2 has no such item, so its line has to come from us."""
+    from poe2_mcp.impale import _active_lines
+
+    audit = {"passives": [{"line": "Grants Item: Maligaro's Perfection", "weapon_set": 0}], "items": []}
+    assert ("", "Extract an additional Impale on Hit") in _active_lines(audit, 2)
+    assert _active_lines({"passives": [], "items": []}, 2) == []

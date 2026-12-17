@@ -644,20 +644,20 @@ def _attr_text(points: int) -> str:
 def _node_label(nid: int) -> str:
     nodes, _ = tree()
     if nodes[nid]["kind"] == "attr":
-        return f"Attribute → {ATTR_SWITCHES[nid].capitalize()} ({nid})"
+        return f"an Attribute node, set to {'Dexterity' if ATTR_SWITCHES[nid] == 'dex' else 'Intelligence'}"
     stats = node_stats(nid)
     if nodes[nid]["kind"] == "notable":
-        return f"{node_name(nid)} ({nid}: {'; '.join(stats)})"
-    return f"{node_name(nid)} ({nid}: {stats[0] if stats else ''})"
+        return f"{node_name(nid)} ({'; '.join(stats)})"
+    return f"{node_name(nid)} ({stats[0] if stats else ''})"
 
 
 def _pts(first: int, last: int, note: str = "") -> str:
-    """'Pts a–b (Lv x–y): node -> node ... = D Dex / I Int' for MAIN_ORDER[first-1:last]."""
+    """'Passive points a–b (Lv x–y): node, then node ...' for MAIN_ORDER[first-1:last]."""
     nodes = MAIN_ORDER[first - 1: last]
     lv_a, lv_b = first_level_for_point(first), first_level_for_point(last)
     lv = f"Lv {lv_a}" if lv_a == lv_b else f"Lv {lv_a}–{lv_b}"
-    rng = f"Pt {first}" if first == last else f"Pts {first}–{last}"
-    text = f"{rng} ({lv}): " + " → ".join(_node_label(n) for n in nodes) + f". Total without gear is {_attr_text(last)}."
+    rng = f"Passive point {first}" if first == last else f"Passive points {first}–{last}"
+    text = f"{rng} ({lv}): " + ", then ".join(_node_label(n) for n in nodes) + f". You now have {_attr_text(last)} before gear."
     return text + (f" {note}" if note else "")
 
 
@@ -706,10 +706,9 @@ Adds 7 to 13 Physical Damage
 +35 to Accuracy Rating
 """,
     "Weapon 2": """Rarity: Rare
-Rime Fang
+Raven Fang
 Crone Knife
 Adds 4 to 8 Physical Damage
-Adds 3 to 7 Cold Damage
 45% increased Physical Damage
 8% increased Attack Speed
 +25 to Accuracy Rating
@@ -764,7 +763,7 @@ Ember Band
 Iron Ring
 Implicits: 1
 Adds 1 to 4 Physical Damage to Attacks
-Adds 2 to 4 Cold Damage to Attacks
+Adds 3 to 5 Cold Damage to Attacks
 +25 to maximum Life
 """,
     "Belt": """Rarity: Rare
@@ -785,7 +784,7 @@ Ambushing Strikes are Lunaris Boosted
 Adds 9 to 18 Physical Damage
 60% increased Physical Damage
 12% increased Attack Speed
-+1.5% to Critical Hit Chance
+13% increased Critical Hit Chance
 """,
     "Weapon 2": """Rarity: Rare
 Skinsplitter
@@ -796,7 +795,7 @@ Gain 10 Life per enemy killed
 Adds 8 to 15 Physical Damage
 55% increased Physical Damage
 10% increased Attack Speed
-+1.2% to Critical Hit Chance
+11% increased Critical Hit Chance
 """,
     "Body Armour": """Rarity: Rare
 Nightveil Coat
@@ -892,6 +891,28 @@ def _set_groups(client: PoB2Client, bid: str, groups: list[tuple[str, list[tuple
         )
 
 
+def damage_profiles(client: PoB2Client, bid: str, config: dict[str, Any], buffed: dict[str, Any] | None, assumption: str) -> dict[str, Any]:
+    """Measure Blade of Night against an act boss without and with its conditional bonuses, then restore the config."""
+    off = {key: False for key in ("conditionFullLife", "conditionEnemyBlinded")}
+
+    def dps(extra: dict[str, Any]) -> float:
+        res = client.call("set_config", build_id=bid, config={**config, **off, "enemyIsBoss": "Boss", **extra})
+        return round(float(res["stats"]["offense"]["combined_dps"]), 1)
+
+    common = {"skill": "Blade of Night", "variant": "Repeated hits, no Ambush", "enemy": "Act boss", "method": "PoB2 Combined DPS"}
+    out = {
+        "ordinary": {**common, "dps": dps({}), "assumptions": ["No Blind", "You are not on full life"]},
+        "rotation": {
+            **common, "dps": None, "variant": "Whole boss rotation", "assumptions": ["Not modelled"],
+            "method": "PoB2 does not model the Ambush opener, Shades or cooldowns, so no rotation number is given.",
+        },
+    }
+    if buffed:
+        out["buffed"] = {**common, "dps": dps(buffed), "assumptions": [assumption]}
+    client.call("set_config", build_id=bid, config=config)
+    return out
+
+
 def build_stage1(client: PoB2Client) -> dict[str, Any]:
     bid = client.call("create_build", class_name=CLASS_NAME, ascendancy="None", level=STAGE1_LEVEL,
                       build_id="shadow_dagger_day1_act1")["build_id"]
@@ -900,16 +921,16 @@ def build_stage1(client: PoB2Client) -> dict[str, Any]:
     assert r["stats"]["character"]["passive_points_used"] == len(STAGE1_MAIN), r["stats"]["character"]
     _equip(client, bid, STAGE1_ITEMS)
     _set_groups(client, bid, STAGE1_GROUPS)
-    client.call("set_config", build_id=bid, config=build_progression_config(
-        "act1_end", extra_config={"conditionCritRecently": True, "conditionFullLife": True},
-    ))
+    config = build_progression_config("act1_end")
+    client.call("set_config", build_id=bid, config=config)
+    damage = damage_profiles(client, bid, config, None, "")  # nothing in the Act 1 tree depends on a condition yet
     stats = client.call("get_stats", build_id=bid)["stats"]
     scen = evaluate_build_scenarios(
         client, bid, progression_profile="act1_end",
-        mapping_config={"conditionCritRecently": True, "conditionFullLife": True},
-        boss_config={"conditionCritRecently": True},
+        mapping_config={},
+        boss_config={},
     )
-    return {"build_id": bid, "stats": stats, "scenarios": scen}
+    return {"build_id": bid, "stats": stats, "scenarios": scen, "damage": damage}
 
 
 def build_stage2(client: PoB2Client) -> dict[str, Any]:
@@ -921,23 +942,85 @@ def build_stage2(client: PoB2Client) -> dict[str, Any]:
     assert r["stats"]["character"]["ascendancy_points_used"] == len(ASC_ORDER) - 1, r["stats"]["character"]
     _equip(client, bid, STAGE2_ITEMS)
     _set_groups(client, bid, STAGE2_GROUPS)
-    client.call("set_config", build_id=bid, config=build_progression_config(
-        "act2_trial1",
-        extra_config={"conditionCritRecently": True, "conditionEnemyBlinded": True, "conditionFullLife": True},
-    ))
+    buffs = {"conditionEnemyBlinded": True, "conditionFullLife": True}
+    config = build_progression_config("act2_trial1", extra_config=buffs)
+    client.call("set_config", build_id=bid, config=config)
+    damage = damage_profiles(client, bid, config, buffs, "The boss is Blinded by Shroud and you are on full life")
     stats = client.call("get_stats", build_id=bid)["stats"]
     blind = audit_unparsed_mods(client, build_id=bid)
     scen = evaluate_build_scenarios(
         client, bid, progression_profile="act2_trial1",
-        mapping_config={"conditionCritRecently": True, "conditionEnemyBlinded": True, "conditionFullLife": True},
-        boss_config={"conditionCritRecently": True, "conditionEnemyBlinded": True},
+        mapping_config={"conditionEnemyBlinded": True, "conditionFullLife": True},
+        boss_config={"conditionEnemyBlinded": True},
     )
-    return {"build_id": bid, "stats": stats, "scenarios": scen, "blind_spots": blind}
+    return {"build_id": bid, "stats": stats, "scenarios": scen, "blind_spots": blind, "damage": damage}
 
 
 # ---------------------------------------------------------------------------
 # Guide content.
 # ---------------------------------------------------------------------------
+STEALTH_UPKEEP = {
+    "mechanic": "Stealth and Ambush", "source": "Shroud",
+    "action": "Use Shroud, then Blade of Night. The first hit from Stealth is an Ambush: it dashes to the target and hits in a wide arc.",
+    "when": "At the start of each pack or boss fight, and again when Shroud is off cooldown",
+}
+BLIND_UPKEEP = {
+    "mechanic": "Enemy Blinded", "source": "The Shade that Shroud leaves behind",
+    "action": "Cast Shroud close to the enemy. It Blinds targets near the Shade, and bosses from further away.",
+    "when": "Every time Shroud is ready. Expect gaps between casts; your damage drops to the ordinary number in them.",
+}
+DARKNESS_UPKEEP = {
+    "mechanic": "Engulfed in Darkness", "source": "Blade of Night",
+    "action": "Hit with Blade of Night first, then use Shadow Extraction to consume the debuff for a backstabbing Shade.",
+    "when": "On Rares and bosses from Lv 22, once the target has the debuff",
+}
+FULL_LIFE_UPKEEP = {
+    "mechanic": "Full Life", "source": "Your own life bar",
+    "action": "Open the fight at full life and refill with a Life Flask.",
+    "when": "Mostly the opener. Do not count on it in long boss fights.",
+}
+CRIT_GAP = {
+    "mechanic": "Critical Hits", "effect": "Assassinate gives 10% increased Critical Hit Chance against enemies on Low Life.",
+    "handled": "It only helps finish a target.", "counted_in": "none",
+}
+ACT1_GAPS = [CRIT_GAP]
+ACT2_GAPS = [
+    {
+        "mechanic": "Darkness",
+        "effect": "Breaking Stealth with an attack spends all your Darkness for 2% more damage each. Conceal gives you 10 when you enter Stealth.",
+        "handled": "Your opening hit is about 20% stronger than shown. More Darkness makes it stronger still.", "counted_in": "none",
+    },
+    {
+        "mechanic": "Ambush", "effect": "Distracted Target gives 20% increased Damage to hits from Stealth, and the Moon Dagger boosts those hits.",
+        "handled": "Your opening hit from Shroud is stronger than shown.", "counted_in": "none",
+    },
+    {
+        "mechanic": "Empowering buffs", "effect": "The Moon Dagger gives hits from Stealth a Lunaris Boost.",
+        "handled": "It only affects the opening hit.", "counted_in": "none",
+    },
+    CRIT_GAP,
+]
+ACT1 = "act1-clearfell-geonor"
+ACT2 = "act2-first-ascendancy"
+HOW_TO_PLAY = {
+    "mapping": [
+        {"skill": "Shroud", "detail": "Dash in next to the pack. You enter Stealth, and the Shade left behind Blinds enemies near it."},
+        {"skill": "Blade of Night", "detail": "Hit from Stealth to Ambush: you dash to the target and cleave the whole pack. Keep swinging until it is dead."},
+        {"skill": "Dagger Stab", "detail": "Optional: finish stragglers for 0 mana and let your mana refill.", "optional": True, "stages": [ACT1]},
+        {"skill": "Cobra Lash", "detail": "Optional from Act 2: attack from range when a pack is too dangerous to dash into.", "optional": True, "stages": [ACT2]},
+    ],
+    "bossing": [
+        {"skill": "Whispers of the Damned", "detail": "Optional: cast it before you go in. It does not break Stealth and adds Chaos damage to your next attacks.", "optional": True, "stages": [ACT2]},
+        {"skill": "Sniper's Mark", "detail": "Optional, from Lv 22 with 41 Dex: mark the boss. Your next critical hit uses the Mark up.", "optional": True, "stages": [ACT2]},
+        {"skill": "Shroud", "detail": "Dash close to the boss to enter Stealth and Blind it. Start at full life for extra damage from Act 2 on. Repeat Shroud whenever it is ready."},
+        {"skill": "Ethereal Knives", "detail": "Optional in Act 1: throw it from Stealth before the Ambush. It does not break Stealth.", "optional": True, "stages": [ACT1]},
+        {"skill": "Blade of Night", "detail": "Open with the Ambush, then keep attacking. This is your main damage."},
+        {"skill": "Shadow Extraction", "detail": "From Lv 22: use it once the boss is Engulfed in Darkness.", "stages": [ACT2]},
+        {"skill": "Shadow Assault", "detail": "Use the full three-strike combo in safe openings. Your Shades repeat the Final Strike's dash.", "stages": [ACT2]},
+    ],
+}
+
+
 def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2: dict[str, Any]) -> BuildGuideSpec:
     t1 = tree_attributes(len(STAGE1_MAIN))
     t2 = tree_attributes(len(MAIN_ORDER))
@@ -981,7 +1064,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
             id="lv2-clearfell",
             level="Lv 2",
             zone_or_quest="Clearfell Encampment → Clearfell (Beira)",
-            headline="Ethereal Knives + Rapid Attacks I; buy a second dagger",
+            headline="Take Ethereal Knives, link Rapid Attacks I to Dagger Stab, buy a second dagger",
             uncut_picks=[
                 f"2nd Uncut Skill Gem (Level 1) → {_gem('Ethereal Knives')} (or Viper Strike if you are testing Poison)",
                 f"1st Uncut Support Gem → {_gem('Rapid Attacks I')} (+15% Attack Speed)",
@@ -990,7 +1073,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 "Link: Dagger Stab + Rapid Attacks I",
                 "Ethereal Knives unlinked for now: used from Stealth it does not break Stealth and throws tighter spectral knives",
             ],
-            passive_tip=_pts(1, 1, "Your starting 11 Dex / 11 Int covers both Crone Knives. Nimble Hands at Pt 5 gets you to 16/16 before your third Int support."),
+            passive_tip=_pts(1, 1, "Your starting 11 Dex / 11 Int covers both Crone Knives. Nimble Hands at passive point 5 gets you to 16/16 before your third Int support."),
             gear_or_vendor_tip="Check Renly for a second dagger. Dual wielding raises Dagger Stab to 130% of base attack speed.",
             combat_tip="Pack opener: Shroud (Stealth) → Ethereal Knives (stays in Stealth) → Ambush with Dagger Stab.",
         ),
@@ -1033,14 +1116,14 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
             uncut_picks=[
                 f"Uncut Skill Gem (Level 3+) → {_gem('Blade of Night')}: {_req('Blade of Night', 3)}",
                 f"Uncut Support Gem → {_gem('Concentrated Area')}",
-                f"Uncut Support Gem → {_gem('Cold Attunement')} (gain 25% of damage as Cold) — keep it in your bag until Pt 9",
+                f"Uncut Support Gem → {_gem('Cold Attunement')} (gain 25% of damage as Cold) — keep it in your bag until passive point 9",
             ],
             socket_changes=[
                 "MAIN: Blade of Night + Concentrated Area + Rapid Attacks I (moved off Dagger Stab)",
                 "Keep Dagger Stab + Execute I as the 0-mana filler (Execute I is your only Str support: 5 of Shadow's 7 Str)",
                 "Int supports now: Find Weakness, Volatile Shades, Concentrated Area = 15 of your 16 Int — a 4th (Cold Attunement) would need 20",
             ],
-            passive_tip=_pts(6, 8, "Pt 8 is the first attribute: it is the step to the Int node and gives the 21 Dex Wind Dancer needs at Lv 10."),
+            passive_tip=_pts(6, 8, "Passive point 8 is the first attribute: it is the step to the Int node and gives the 21 Dex Wind Dancer needs at Lv 10."),
             gear_or_vendor_tip=(
                 "Mana fixes that need no attributes: a Lesser Inspiration Rune in a dagger (Gain 10 Mana per enemy killed) or a "
                 "Lesser Mind Rune (Leeches 5% of Physical Damage as Mana). Amulet: pick a Jade Amulet (Lv 8, implicit +10–15 Dex) "
@@ -1058,13 +1141,13 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 f"No Dex to spare? {_gem('Herald of Ice')} or {_gem('Jagged Edge')} instead: {_req('Herald of Ice', 4)}",
             ],
             socket_changes=[
-                "Use your first Lesser Jeweller's Orb on Blade of Night if it needs a third support socket. After Pt 9 add Cold Attunement. With two sockets keep Concentrated Area and Rapid Attacks I.",
+                "Use your first Lesser Jeweller's Orb on Blade of Night if it needs a third support socket. After passive point 9 add Cold Attunement. With two sockets keep Concentrated Area and Rapid Attacks I.",
                 "Toggle Wind Dancer on (30/30 Spirit); leave it unsupported in Act 1",
             ],
-            passive_tip=_pts(9, 12, "Pt 9 (Int) lifts you to 21 Int for the fourth Int support; after that it is damage and defence again. Crowbell's +2 points arrive here."),
+            passive_tip=_pts(9, 12, "Passive point 9 (Int) lifts you to 21 Int for the fourth Int support; after that it is damage and defence again. Crowbell's +2 points arrive here."),
             gear_or_vendor_tip=(
                 f"Upgrades: {_base('Simple Dagger')} (1.9 attacks/s) if it beats a Crone Knife, {_base('Face Mask')}, "
-                f"{_base('Waxed Jacket')}. {_base('Antler Focus')} becomes usable after Pt 9, but only take it if you give up dual wielding."
+                f"{_base('Waxed Jacket')}. {_base('Antler Focus')} becomes usable after passive point 9, but only take it if you give up dual wielding."
             ),
             combat_tip="Careful Planning's cooldown recovery keeps Shroud up for most packs.",
         ),
@@ -1081,7 +1164,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 "Blade of Night + Concentrated Area + Rapid Attacks I. Add Cold Attunement only if the third socket is open.",
                 "Swap a Sapphire Ring (Lv 12, implicit +20–30% Cold Resistance) or Lesser Glacial Runes in before Ogham Manor",
             ],
-            passive_tip=_pts(13, len(STAGE1_MAIN), "Pts 16–17 are the Dex highway out of the wheel: travel you must walk anyway, and they cover Skinning Knife (21 Dex/16 Int) at Lv 16 and Moon Dagger (25 Dex) at Lv 20."),
+            passive_tip=_pts(13, len(STAGE1_MAIN), "Passive points 16–17 are the Dex highway out of the wheel: travel you must walk anyway, and they cover Skinning Knife (21 Dex/16 Int) at Lv 16 and Moon Dagger (25 Dex) at Lv 20."),
             gear_or_vendor_tip="Aim for 40%+ Cold Resistance and roughly 400+ Life before Count Geonor; keep a Mana Flask and Dagger Stab on the bar.",
             combat_tip="Dodge with Shroud, Ambush with Blade of Night, finish Low Life targets with Dagger Stab (Execute I).",
         ),
@@ -1103,7 +1186,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 "Remove Execute I from Dagger Stab and save it for Shadow Extraction. Keep the free, unlinked Dagger Stab on your bar.",
                 "Whispers of the Damned on the bar: links enemies so Chaos damage to one makes the others lose life",
             ],
-            passive_tip=_pts(18, 19, "Take Pt 18 before socketing Crescendo I: it is your 5th Int support (25 Int). Both Int nodes are travel toward Killer Instinct and the Blind cluster."),
+            passive_tip=_pts(18, 19, "Take passive point 18 before socketing Crescendo I: it is your 5th Int support (25 Int). Both Int nodes are travel toward Killer Instinct and the Blind cluster."),
             gear_or_vendor_tip=(
                 f"Keep your Act 1 gear at Lv 15. At Lv 16 equip an off-hand {_base('Skinning Knife')} (Gain 8–12 Life per enemy killed). Lv 16 armour: {_base('Marabout Garb')}, "
                 f"{_base('Hooded Mask')}, {_base('Linen Wraps')}, {_base('Threaded Shoes')} (look for 15% Movement Speed)."
@@ -1127,7 +1210,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 "Retire Ethereal Knives and Find Weakness. Open with Whispers. The full setup needs 20 Int and 20 Dex.",
             ],
             passive_tip=_pts(20, 22),
-            gear_or_vendor_tip=f"Gem level 6 (Lv 18) needs 20 Dex/20 Int — already covered. {_req('Wind Dancer', 5)}; keep it at 5 until Pt 29 (36 Dex) — {_req('Wind Dancer', 6)}.",
+            gear_or_vendor_tip=f"Gem level 6 (Lv 18) needs 20 Dex/20 Int — already covered. {_req('Wind Dancer', 5)}; keep it at 5 until passive point 29 (36 Dex) — {_req('Wind Dancer', 6)}.",
             combat_tip="Mana Leech helps on sustained hits. Keep a Mana Flask and use Dagger Stab if your mana drops during a long boss fight.",
         ),
         LevelingStep(
@@ -1137,7 +1220,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
             headline="Equip Moon Dagger at Lv 20. Keep level 6 attacks until Lv 22.",
             uncut_picks=[
                 f"Uncut Skill Gem (Level 7) → level Blade of Night: {_req('Blade of Night', 7)}",
-                "Uncut Skill Gem (Level 7) → level Shadow Assault (same requirement)",
+                f"At Lv 22: Uncut Skill Gem (Level 7) → level Shadow Assault: {_req('Shadow Assault', 7)}",
             ],
             socket_changes=["Keep Crescendo I and Rapid Attacks I on Shadow Assault. It only needs two support sockets."],
             passive_tip=_pts(23, 25, "Shimmering lands before the Trial of the Sekhemas."),
@@ -1157,8 +1240,8 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 f"Keep level 7 attacks until Lv 26. Then upgrade Blade of Night and Shadow Assault with level 8 Uncut Skill Gems. {_req('Blade of Night', 8)}",
                 (
                     f"Optional: {_gem(SNIPER)} + {_gem('Mark of Siphoning I')}. "
-                    f"{_req(SNIPER, 7)}. Before Pt 29 you have 31 Dex and need +10 from gear, such as a Jade Amulet. "
-                    f"From Pt 29 you have {t2['dex']} Dex and need +{sm7['dex'] - t2['dex']} from gear (a Lesser Adept Rune gives +6). "
+                    f"{_req(SNIPER, 7)}. Before passive point 29 you have 31 Dex and need +10 from gear, such as a Jade Amulet. "
+                    f"From passive point 29 you have {t2['dex']} Dex and need +{sm7['dex'] - t2['dex']} from gear (a Lesser Adept Rune gives +6). "
                     "Short on Dex? Skip it — it is boss utility only."
                 ),
             ],
@@ -1170,7 +1253,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 ),
                 "Link: Sniper's Mark + Mark of Siphoning I (only when you have the Dex)",
             ],
-            passive_tip=_pts(26, len(MAIN_ORDER), "Pts 29–30 are the next attribute travel nodes toward Oath of the Brotherhood; Kabala's +2 points pay for them."),
+            passive_tip=_pts(26, len(MAIN_ORDER), "Passive points 29–30 are the next attribute travel nodes toward Oath of the Brotherhood; Kabala's +2 points pay for them."),
             gear_or_vendor_tip=(
                 f"Trial check: 50%+ elemental resistances, Wind Dancer on, 15% Movement Speed boots, Shimmering allocated. "
                 f"Wind Dancer: level 6 needs {wd[6]} Dex, level 7 {wd[7]}, level 8 {wd[8]} — keep it at 6 on a tree-only {t2['dex']} Dex."
@@ -1191,7 +1274,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
             ],
             socket_changes=["Act 3 onward: look for Tier 3 supports (Close Combat I, Supercritical)"],
             passive_tip=(
-                f"Next (Pt 32+, Deshar's +2 points): Ambush Damage (535) → Oath of the Brotherhood (20677) is "
+                f"Next (passive point 32+, Deshar's +2 points): Ambush Damage → Oath of the Brotherhood is "
                 f"{reach['Oath of the Brotherhood']} points away; Silent Steps {reach['Silent Steps']}, "
                 f"Perandus Heirloom {reach['Perandus Heirloom']}, Blighted Blade {reach['Blighted Blade']}."
             ),
@@ -1209,36 +1292,39 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
         slug=SLUG,
         title="Nightfang Shadow — Patch 1.0 Dagger Assassin (Lv 1 → 1st Ascendancy)",
         subtitle=(
-            "PoB2 ef82a74 checked: dual Crone Knives → Moon Dagger / Skinning Knife, Blade of Night + Shadow Assault + Shroud "
-            "into Assassin Trial 1. Damage first; attributes exactly when a gem or dagger needs them."
+            "Play a two-dagger Assassin from level 1 to your first Ascendancy, with every gem, weapon and passive point in order."
         ),
+        core_mechanic=(
+            "Shroud puts you in Stealth, and Blade of Night then Ambushes: you dash in and cleave the whole pack. "
+            "On bosses, keep Shroud's Blind up, attack with Blade of Night, and add Shadow Extraction and Shadow Assault in Act 2."
+        ),
+        how_to_play=HOW_TO_PLAY,
         patch="1.0.0",
         base_class=CLASS_NAME,
         ascendancy=ASCENDANCY,
-        endgame_pivot_ascendancy="Infiltrator",
         budget="league_start",
         playstyle_tags=["Patch 1.0", "Dual-Wield Dagger", "17% Base Crit", "Shade / Stealth", "First Ascendancy"],
         overview=(
-            "Lv 1-28 route built and checked in Path of Building 2: Shroud at Lv 1 → Ethereal Knives + Rapid Attacks I at Lv 2 → "
+            "Lv 1-28 route built and checked in Path of Building 2: Shroud at Lv 1 → Ethereal Knives, and Rapid Attacks I on Dagger Stab, at Lv 2 → "
             "dual Crone Knives at Lv 5 → Blade of Night at Lv 7 → Wind Dancer at Lv 10-11 → Act 2 Shadow Assault, Skinning Knife, "
             "Mana Leech, Moon Dagger and Shadow Extraction into Assassin. " + attribute_answer
         ),
         mechanic_proof=[
             "Dagger bases (PoB2 data): Crone Knife Lv 5, 1.8 attacks/s, 17% base crit, 9 Dex/8 Int; Moon Dagger Lv 20, 15% crit, 25 Dex/19 Int, 'Ambushing Strikes are Lunaris Boosted'.",
             "Dual-wield Dagger Stab alternates hands at 130% of base attack speed and deals 30% less damage when Ambushing. Blade of Night gets 30% more Attack Speed on Normal Strikes. Its Ambush hits with both weapons at 35% less damage per weapon.",
-            f"Attribute plan (PoB2 1.0 rules): a skill gem's requirement scales with its level — 50/50 Dex/Int gems need 17/17 at level 5, 24/24 at level 7, 28/28 at level 8; 100% Dex gems need far more (Wind Dancer level 4: {wd[4]} Dex, Sniper's Mark level 7: {sm7['dex']}). Every socketed support adds 5 of its colour to one combined total (5 Int supports = 25 Int). The tree gives {t1['dex']} Dex/{t1['int']} Int at Lv {STAGE1_LEVEL} and {t2['dex']}/{t2['int']} at Lv {STAGE2_LEVEL}; every step was checked in PoB2 with no unmet requirement.",
+            f"Attribute plan: a skill gem's requirement scales with its level — 50/50 Dex/Int gems need 17/17 at level 5, 24/24 at level 7, 28/28 at level 8; 100% Dex gems need far more (Wind Dancer level 4: {wd[4]} Dex, Sniper's Mark level 7: {sm7['dex']}). Every socketed support adds 5 of its colour to one combined total (5 Int supports = 25 Int). The tree gives {t1['dex']} Dex/{t1['int']} Int at Lv {STAGE1_LEVEL} and {t2['dex']}/{t2['int']} at Lv {STAGE2_LEVEL}; every step was checked in PoB2 with no unmet requirement.",
             "Sustain: Act 1 uses Assassinate (Recover 10 Mana on Critical kill) and 0-mana Dagger Stab; Act 2 adds Mana Leech (8% of Physical Attack damage) on Blade of Night and the Skinning Knife life-on-kill implicit.",
             "Shroud → Distracted Target: Shroud Blinds enemies near its Shade and Conceal grants 10 Darkness; the Blind cluster gives 3×15% + 20% increased damage with Hits vs Blinded and +20% Ambushing damage.",
-            "PoB2 blind spots: audit_unparsed_mods flags Reaper's Touch stacks, Volatile/Explosive Shades, Engulfed in Darkness and Crescendo repeats as unmodelled upside.",
+            "Path of Building does not count Reaper's Touch stacks, exploding Shades, Engulfed in Darkness or Crescendo's repeat, so your real damage is higher.",
         ],
         pros=[
-            "Granular Lv 1-28 plan where every gem level and gear base was checked against the character level and the attributes you have at that point.",
+            "You can always equip the next gem and dagger at the level shown. Every step was checked for level, Dexterity and Intelligence.",
             "No mandatory uniques: Crone Knife (Lv 5) → Skinning Knife (Lv 16) → Moon Dagger (Lv 20) → Engraved Knife (Lv 27).",
             "Same tree supports melee Blade of Night/Shadow Assault or the ranged Cobra Lash option.",
             "Assassin's Reaper's Touch grants 15% more damage against Rare and Unique enemies. Reassess this bonus before changing ascendancy.",
         ],
         cons=[
-            "In PoB2, every socketed support adds 5 of its colour to the total requirement. You can use three Int supports after Pt 5, four after Pt 9, and seven with the final 36 Int. With 7 Str, use just one Str support (Execute I).",
+            "In PoB2, every socketed support adds 5 of its colour to the total requirement. You can use three Int supports after passive point 5, four after passive point 9, and seven with the final 36 Int. With 7 Str, use just one Str support (Execute I).",
             f"100% Dex gems are the attribute trap: Wind Dancer needs {wd[4]} Dex at level 4 and {wd[8]} at level 8; Sniper's Mark needs {sm7['dex']} at its minimum level 7; Herald of Plague {hop8['dex']} at level 8. Keep them low-level or add gear Dex.",
             "Herald of Plague is Tier 8 (level 8, Lv 26) — use Wind Dancer, Herald of Ice or Jagged Edge for the first 30 Spirit.",
             "Act 1 mana relies on Assassinate, Dagger Stab and a Mana Flask (or a Lesser Inspiration/Mind Rune) until Mana Leech.",
@@ -1247,7 +1333,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
             VerificationTest(
                 id="verify-spirit-act1",
                 title="Verify Wind Dancer at Lv 10-11",
-                steps=f"Before Freythorn, check the character sheet: Dex must be at least {wd[4]} (Pt 8 Dex node). Defeat King in the Mists for 30 Spirit and socket Wind Dancer level 4.",
+                steps=f"Before Freythorn, check the character sheet: Dex must be at least {wd[4]} (passive point 8 Dex node). Defeat King in the Mists for 30 Spirit and socket Wind Dancer level 4.",
                 expected="Wind Dancer is usable and reserves 30/30 Spirit. If Dex is short, use Herald of Ice or Jagged Edge (13 Dex/13 Int).",
                 risk_level="low",
             ),
@@ -1269,17 +1355,20 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
         stages=[
             ProgressionStageSpec(
                 stage_id="act1-clearfell-geonor",
-                label="Stage 1: Act 1 (Clearfell → Count Geonor)",
-                level_range=f"Lv 1–{STAGE1_LEVEL} ({len(STAGE1_MAIN)} Passives incl. 4 quest points)",
+                label="Act 1",
+                level_range=f"Lv 1–{STAGE1_LEVEL}",
                 stage_type="campaign_early",
                 summary=(
                     "Dagger Stab → Shroud & Ethereal Knives → dual Crone Knives (Lv 5) → Blade of Night (Lv 7) → the Dex → Int pair at "
-                    "Pts 8-9 for Wind Dancer and a fourth Int support (Lv 9-10) → leave the wheel on the attribute highway. "
+                    "Passive points 8-9 for Wind Dancer and a fourth Int support (Lv 9-10) → leave the wheel on the attribute highway. "
                     f"Ends at {t1['dex']} Dex / {t1['int']} Int from the tree."
                 ),
                 build_id=s1["build_id"],
                 scenarios=s1["scenarios"]["scenarios"],
                 feel_audit=fa1,
+                damage_profiles=s1["damage"],
+                mechanic_upkeep=[STEALTH_UPKEEP],
+                damage_gaps=ACT1_GAPS,
                 allocation_order=STAGE1_NODES,
                 leveling_steps=stage1_steps,
                 skills=[
@@ -1287,7 +1376,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                         label="Blade of Night (Main Ambush Cleave — Lv 7)",
                         gems=["Blade of Night", "Concentrated Area", "Cold Attunement", "Rapid Attacks I"],
                         role="Main",
-                        notes=f"Tier 3: engrave at Lv 7 from an Uncut Skill Gem of level 3+. {_req('Blade of Night', 5)}. Normal Strikes get 30% more Attack Speed while dual wielding. Cold Attunement joins after Pt 9 (20 Int support total).",
+                        notes=f"Tier 3: engrave at Lv 7 from an Uncut Skill Gem of level 3+. {_req('Blade of Night', 5)}. Normal Strikes get 30% more Attack Speed while dual wielding. Cold Attunement joins after passive point 9 (20 Int support total).",
                     ),
                     SkillGroupSpec(
                         label="Dagger Stab (Lv 1 Starter & 0-Mana Filler)",
@@ -1312,7 +1401,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                         gems=["Wind Dancer"],
                         spirit_cost=30,
                         role="Clear",
-                        notes=f"Up to 3 stages of 10% more Evasion; being Hit consumes them for a knockback. {_req('Wind Dancer', 4)} — take the Pt 8 Dex node first, or run Herald of Ice / Jagged Edge.",
+                        notes=f"Up to 3 stages of 10% more Evasion; being Hit consumes them for a knockback. {_req('Wind Dancer', 4)} — take the passive point 8 Dex node first, or run Herald of Ice / Jagged Edge.",
                     ),
                 ],
                 passive_milestones=[
@@ -1329,12 +1418,6 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                         target_base=f"Starting dagger → {_base('Crone Knife')} ×2 → {_base('Simple Dagger')} [rare with flat Physical + Attack Speed; magic flat Physical or Cold is fine]",
                         priority_stats=["Adds Physical or Cold Damage", "% increased Physical Damage", "Attack Speed", "Accuracy"],
                         rune_or_soul_core="Lesser Tempered Rune (Adds 3 to 4 Physical) or Lesser Glacial Rune (Adds 3 to 5 Cold); Lesser Inspiration Rune (10 Mana per kill) if mana is tight",
-                    ),
-                    GearSlotPriority(
-                        slot="Off-hand Alt (Caster/Def)",
-                        target_base=f"{_base('Antler Focus')} only after Pt 9 (Int 21) and only if you give up the second dagger",
-                        priority_stats=["maximum Energy Shield", "maximum Life", "Elemental Resistances"],
-                        rune_or_soul_core="Lesser Body Rune (+30 maximum Life on armour)",
                     ),
                     GearSlotPriority(
                         slot="Body Armour",
@@ -1358,15 +1441,15 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 swap_checklist=[
                     ChecklistItem(id="dw-crone", label="Dual-wield Crone Knives at Lv 5 (1.8 attacks/s, 17% base crit)", required=True, category="gear"),
                     ChecklistItem(id="blade-night-lv7", label="Swap main skill Dagger Stab → Blade of Night (Lv 7) and move Rapid Attacks I over", required=True, category="skills"),
-                    ChecklistItem(id="dex-before-wind", label="Pt 8 Dex (21 Dex) before Wind Dancer; Pt 9 Int (21 Int) before Cold Attunement", required=True, category="swap"),
+                    ChecklistItem(id="dex-before-wind", label="Reach 21 Dexterity before Wind Dancer (passive point 8) and 21 Intelligence before Cold Attunement (passive point 9)", required=True, category="swap"),
                     ChecklistItem(id="freythorn-wind", label="Clear Freythorn for 30 Spirit → Wind Dancer (or Herald of Ice / Jagged Edge)", required=True, category="quest"),
                     ChecklistItem(id="geonor-cold", label="Cold Resistance 40%+ before Count Geonor", required=True, category="defense"),
                 ],
             ),
             ProgressionStageSpec(
                 stage_id="act2-first-ascendancy",
-                label="Stage 2: Act 2 → First Ascendancy (Trial of the Sekhemas)",
-                level_range=f"Lv 15–{STAGE2_LEVEL} ({len(MAIN_ORDER)} Passives incl. 6 quest points + 2 Ascendancy)",
+                label="Act 2 and First Ascendancy",
+                level_range="Lv 15–28",
                 stage_type="campaign_early",
                 summary=(
                     "Shadow Assault & Whispers (Lv 15) → Skinning Knife (Lv 16) → Mana Leech & Second Wind I → Moon Dagger (Lv 20) → "
@@ -1376,6 +1459,9 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 build_id=s2["build_id"],
                 scenarios=s2["scenarios"]["scenarios"],
                 feel_audit=fa2,
+                damage_profiles=s2["damage"],
+                mechanic_upkeep=[STEALTH_UPKEEP, BLIND_UPKEEP, DARKNESS_UPKEEP, FULL_LIFE_UPKEEP],
+                damage_gaps=ACT2_GAPS,
                 allocation_order=STAGE2_NODES,
                 leveling_steps=stage2_steps,
                 skills=[
@@ -1476,7 +1562,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
                 swap_checklist=[
                     ChecklistItem(
                         id="attr-int-node",
-                        label="Attribute nodes: Dex on 53960/61196/56045/16387, Int on 8975/11604/17088/16705 (tree 36 Dex / 36 Int)",
+                        label="Four Attribute nodes set to Dexterity and four to Intelligence (36 of each before gear). The tree marks them D and I.",
                         required=True,
                         category="swap",
                     ),

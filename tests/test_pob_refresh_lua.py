@@ -1095,3 +1095,78 @@ return "compiled_ok"
         assert res == "compiled_ok"
     finally:
         bridge.lib.lua_close(bridge.L)
+
+
+_IMPORT_GAPS = """
+data = { questRewards = {
+    { Act = 1, Description = "Act 1", Area = "Freythorn", Info = "King In The Mists", Stat = "+30 to Spirit", AreaLevel = 11, useConfig = true },
+    { Act = 1, Description = "Act 1", Area = "Hunting Grounds", Info = "Crowbell", Stat = "+2 Weapon Set Passive Skill Points", AreaLevel = 10, useConfig = false },
+    { Act = 2, Description = "Act 2", Area = "Valley of the Titans", Info = "Medallion", Options = { "a", "b" }, AreaLevel = 26, useConfig = true },
+    { Act = 5, Description = "Interlude 3", Area = "Kriar Village", Info = "Lythara", Stat = "+40 to Spirit", AreaLevel = 61, useConfig = true },
+} }
+launch.main = makeMain({
+    initialAuthMode = "GETACCOUNTNAME",
+    onDownloadCharacter = function(tab, l, charObj, callback)
+        callback({
+            name = charObj.name, level = LEVEL, class = charObj.class, league = charObj.league,
+            passives = { hashes = {}, quest_stats = { QUEST_STATS } },
+            equipment = {
+                { id = "a", inventoryId = "Offhand", name = "Off", typeLine = "Dagger" },
+                SET2_WEAPON
+                { id = "b", inventoryId = "IncursionArmLeft", name = "", typeLine = "Maligaro's Perfection",
+                  explicitMods = { { description = "Extract an additional [Impale|Impale] on Hit" } },
+                  grantedSkills = { { name = "Grants Skill", values = { { "Level 19 Extraction", 0 } } } } },
+            },
+            skills = {},
+        })
+    end,
+})
+local build = launch.main.modes["BUILD"]
+build.itemsTab = { items = { { uniqueID = "a" }, { uniqueID = "w" } } }
+local imported = ""
+build.importTab.ImportItemsAndSkills = function(self, charData)
+    for _, item in ipairs(charData.equipment) do imported = imported .. item.inventoryId .. "," end
+end
+build.configTab = { input = {}, BuildModList = function() end }
+build.SaveDB = function(self)
+    local on = {}
+    for key, value in pairs(self.configTab.input) do on[#on + 1] = key .. "=" .. tostring(value) end
+    table.sort(on)
+    return "<PathOfBuilding2>" .. imported .. "|" .. table.concat(on, ";") .. "</PathOfBuilding2>"
+end
+"""
+
+
+@pytest.mark.parametrize(
+    "level, quest_stats, saved, assumed, set2_weapon",
+    [
+        # No reward line came with the character: fill in what the level says is done.
+        (85, '"62 [BrokenFace|Broken Boss Faces]"', "questAct 1FreythornKing In The Mists=true;questInterlude 3Kriar VillageLythara=true", 2, True),
+        (40, "", "questAct 1FreythornKing In The Mists=true", 1, False),
+        # Reward lines came: PoB2's own reading stands.
+        (85, '"+30 to [Spirit|Spirit]"', "", 0, True),
+    ],
+)
+def test_refresh_reports_what_the_import_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: int, quest_stats: str, saved: str, assumed: int,
+    set2_weapon: bool,
+) -> None:
+    out = _run_lua_scenario(
+        tmp_path,
+        monkeypatch,
+        env={"POE2_POB_ACTION": "refresh", "POE2_POB_CHARACTER": "ZetaShadow"},
+        scenario_lua=_IMPORT_GAPS.replace("LEVEL", str(level)).replace("QUEST_STATS", quest_stats).replace(
+            "SET2_WEAPON", '{ id = "w", inventoryId = "Weapon2", name = "Main", typeLine = "Dagger" },' if set2_weapon else ""
+        ),
+    )
+    assert out["build_xml"] == f"<PathOfBuilding2>Offhand,{'Weapon2,' if set2_weapon else ''}IncursionArmLeft,{'Weapon,' if set2_weapon else ''}|{saved}</PathOfBuilding2>"
+    notes = out["result"]["import_notes"]
+    quests = notes.get("quest_rewards") or {"assumed": []}
+    assert len(quests["assumed"]) == assumed
+    if assumed:
+        assert quests["unknown_choices"] == ["Valley of the Titans (Medallion)"]
+    assert notes["dropped_items"] == [{
+        "slot": "IncursionArmLeft", "name": "", "base": "Maligaro's Perfection",
+        "mods": ["Extract an additional [Impale|Impale] on Hit", "Grants Skill: Level 19 Extraction"],
+    }]
+    assert notes["empty_main_hands"] == [{"set": 1, "filled": set2_weapon}]

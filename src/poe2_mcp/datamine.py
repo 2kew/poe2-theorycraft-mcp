@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from poe2_mcp import keywords
+
 from poe2_mcp import db
 from poe2_mcp.config import DATAMINE_DIR, ensure_directories
 from poe2_mcp.pob_client import PoB2Client
@@ -46,6 +48,7 @@ CORE_DATC64_PATHS: list[str] = [
     "data/balance/grantedeffectstatsetsperlevel.datc64",
     "data/balance/itemclasses.datc64",
     "data/balance/itemvisualidentity.datc64",
+    "data/balance/keywordpopups.datc64",
     "data/balance/leaguenames.datc64",
     "data/balance/mods.datc64",
     "data/balance/passiveskills.datc64",
@@ -1139,6 +1142,21 @@ def _build_snapshot(
     }
 
 
+def write_keyword_definitions(tables: dict[str, Dat64Table], base: Path) -> int:
+    """Save the client's keyword popups where `keywords` reads them. Returns how many there are."""
+    table = tables.get("keywordpopups")
+    found: dict[str, dict[str, str]] = {}
+    for row in table.rows if table else []:
+        key, term, text = (str(row.get(k) or "").strip() for k in ("Id", "Term", "Definition"))
+        if key and term and text and term != "Test" and "DNT" not in term + text:
+            found[key] = {"term": term, "definition": text.replace("\r\n", "\n")}
+    if found:
+        (base / "keyword_definitions.json").write_text(json.dumps({"keywords": found}, ensure_ascii=False, indent=0), encoding="utf-8")
+        keywords.load_keywords.cache_clear()
+        keywords._by_name.cache_clear()
+    return len(found)
+
+
 def _matches_query(rec: dict[str, Any], q_low: str) -> bool:
     if not q_low:
         return True
@@ -1167,6 +1185,8 @@ def datamine_local_client(
     extracted_dir = Path(ext_meta["extracted_dir"])
     tables = _load_tables(extracted_dir, schema_lookup)
     csd_map = load_csd_descriptions(extracted_dir)
+
+    keyword_count = write_keyword_definitions(tables, base)
 
     snapshot = _build_snapshot(tables, csd_map, conn, install_path, ext_meta["fingerprint"])
     snap_path = (base / "latest_snapshot.json").resolve()
@@ -1200,6 +1220,7 @@ def datamine_local_client(
             "total_bases": len(snapshot["bases"]),
             "total_uniques": len(snapshot["uniques"]),
             "csd_stat_descriptions": snapshot["csd_stat_count"],
+            "keyword_definitions": keyword_count,
             "new_gems_vs_pob2_db": len(new_gems),
             "new_passives_vs_pob2_db": len(new_passives),
             "new_bases_vs_pob2_db": len(new_bases),

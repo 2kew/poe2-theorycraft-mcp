@@ -27,7 +27,7 @@ poe2-tc = "poe2_mcp.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-poe2_mcp = ["*.lua"]
+poe2_mcp = ["*.lua", "*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

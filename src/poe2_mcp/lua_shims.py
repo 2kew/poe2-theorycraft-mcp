@@ -336,8 +336,162 @@ local function _tc_num(v, default)
 	return n or (default or 0)
 end
 
+-- PoB2 ignores "Targets can be affected by +1 Poisons from this Skill at the same time while you are Dual Wielding"
+-- (Viper Strike), so it counts one poison where the game keeps two.
+do
+	local stat = "number_of_additional_poison_stacks_while_dual_wielding"
+	if data and data.skillStatMap and not rawget(data.skillStatMap, stat) then
+		local function while_dual_wielding(name, kind, value)
+			return { name = name, type = kind, value = value, flags = 0, keywordFlags = 0, { type = "Condition", var = "DualWielding" } }
+		end
+		data.skillStatMap[stat] = {
+			while_dual_wielding("PoisonCanStack", "FLAG", true),
+			while_dual_wielding("PoisonStacks", "BASE", nil),
+		}
+	end
+end
+
+-- PoB2 shows some skills (Viper Strike, Charged Slash) as average damage. For those its CombinedDPS is one
+-- average hit, without use rate or damage over time, so rebuild the per-second total from its own parts.
+local function _tc_shows_average()
+	local env = build and build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	return (skill and skill.skillData and skill.skillData.showAverage) and true or false
+end
+
+-- How many of the main skill's minions the build runs. Each extra copy of a persistent minion gem is one more minion.
+-- Channelled skills pay per second of channelling, not per use. For every other skill PoB2 fills the same field with
+-- cost x speed, which would count the cost twice.
+local function _tc_cost_per_s(out, resource)
+	if _tc_num(out[resource .. "Cost"]) > 0 then
+		return 0
+	end
+	local percent = _tc_num(out[resource .. "PercentPerSecondCost"]) / 100 * _tc_num(out[resource])
+	return _tc_num(out[resource .. "PerSecondCost"]) + percent
+end
+
+local function _tc_minion_count()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local gem = skill and skill.activeEffect and skill.activeEffect.srcInstance
+	return math.max(1, _tc_num(gem and gem.count, 1))
+end
+
+-- Skills such as Worldcutter: hold the button to add stages, release to hit. PoB2 counts quick uses at its attack speed.
+local function _tc_charged_in_stages()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local gem = skill and skill.activeEffect and skill.activeEffect.gemData
+	local tags = gem and gem.tags or {}
+	if not (tags.stages and tags.channelling) then return nil end
+	local key = "Multiplier:" .. skill.activeEffect.grantedEffect.name:gsub("%s+", "")
+	local most = skill.skillModList:Sum("BASE", skill.skillCfg, key .. "MaxStages")
+	return {
+		modelled = most > 0,
+		stages = most > 0 and math.min(most, skill.skillModList:Sum("BASE", skill.skillCfg, key .. "Stage")) or nil,
+		max_stages = most > 0 and most or nil,
+	}
+end
+
+-- Places for power that are still empty. PoB2 says nothing about them, so nobody notices a missing anoint.
+local function _tc_unused_slots()
+	local tab, found = build.itemsTab, {}
+	local function item_in(name)
+		local slot = tab.slots[name]
+		return slot and _tc_num(slot.selItemId) ~= 0 and tab.items[slot.selItemId] or nil
+	end
+	for _, name in ipairs({ "Weapon 1", "Helmet", "Body Armour", "Gloves", "Boots", "Amulet", "Ring 1", "Ring 2", "Belt", "Flask 1", "Flask 2" }) do
+		if not item_in(name) then
+			table.insert(found, name .. ": empty")
+		end
+	end
+	for _, pair in ipairs({ { "Weapon 1", "Weapon 2" }, { "Weapon 1 Swap", "Weapon 2 Swap" } }) do
+		local main = item_in(pair[1])
+		local tags = main and main.base and main.base.tags or {}
+		if main and (tags.onehand or tags.bow) and not item_in(pair[2]) then
+			table.insert(found, pair[2] .. ": empty off hand")
+		end
+	end
+	local amulet = item_in("Amulet")
+	if amulet and not amulet.corrupted then
+		local anointed = false -- typed item text often lists the anoint as a plain implicit
+		for _, list in ipairs({ amulet.enchantModLines or {}, amulet.implicitModLines or {}, amulet.explicitModLines or {} }) do
+			for _, line in ipairs(list) do anointed = anointed or (line.line or ""):find("^Allocates ") ~= nil end
+		end
+		if not anointed then table.insert(found, "Amulet: no anoint") end
+	end
+	local names, seen = {}, {}
+	for name in pairs(tab.slots) do table.insert(names, name) end
+	table.sort(names)
+	for _, name in ipairs(names) do
+		local it = item_in(name)
+		if it and not seen[it] then
+			seen[it] = true
+			local free = 0
+			for i = 1, _tc_num(it.itemSocketCount) do
+				if not it.runes or not it.runes[i] or it.runes[i] == "None" then free = free + 1 end
+			end
+			if free > 0 then
+				table.insert(found, string.format("%s: %d empty rune socket%s", name, free, free > 1 and "s" or ""))
+			end
+		end
+	end
+	local belt, charms = item_in("Belt"), 0
+	for i = 1, 3 do if item_in("Charm " .. i) then charms = charms + 1 end end
+	local most = belt and _tc_num(belt.charmLimit) or 0
+	if charms < most then
+		table.insert(found, string.format("Charms: %d of %d used", charms, most))
+	end
+	local jewels = 0
+	for nid, sock in pairs(tab.sockets or {}) do
+		if build.spec.allocNodes[nid] and _tc_num(sock.selItemId) == 0 then jewels = jewels + 1 end
+	end
+	if jewels > 0 then
+		table.insert(found, string.format("Passive tree: %d jewel socket%s without a jewel", jewels, jewels > 1 and "s" or ""))
+	end
+	return #found > 0 and found or nil
+end
+
+local function _tc_combined_dps(out)
+	local combined = _tc_num(out.CombinedDPS)
+	if combined <= 0 and out.Minion then -- the skill's damage is its minions'
+		return _tc_num(out.Minion.CombinedDPS) * _tc_minion_count()
+	end
+	if not _tc_shows_average() then
+		return combined
+	end
+	local impale = _tc_num(out.ImpaleDPS)
+	local per_use = _tc_num(out.AverageDamage) + impale
+	local per_second = _tc_num(out.TotalDPS) + impale * _tc_num(out.HitSpeed or out.Speed) + _tc_num(out.TotalDotDPS)
+	if per_second <= 0 then
+		return combined
+	end
+	-- CombinedDPS / per_use is the culling and reservation multiplier PoB2 applied.
+	return per_second * ((per_use > 0 and combined > 0) and combined / per_use or 1)
+end
+
+-- PoB2 only fills <res>LeechGainPerHit for those skills, but it still works out the per-second parts.
+local function _tc_leech_rate(out, res)
+	local rate = tonumber(out[res .. "LeechGainRate"])
+	return rate or (_tc_num(out[res .. "LeechRateTotal"]) + _tc_num(out[res .. "OnHitRate"]))
+end
+
+-- PoB2 measures the main skill with its own weapon set, but auras and Spirit with the selected one. When they differ,
+-- Spirit shows as unreserved, so always select the set the main skill uses.
+local function _tc_select_main_weapon_set()
+	local group = build.skillsTab and build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+	local item_set = build.itemsTab and build.itemsTab.activeItemSet
+	if not group or not item_set then return end
+	local set = build.skillsTab:GetSocketGroupWeaponSet(group)
+	if item_set.weaponSet ~= set then
+		item_set.weaponSet = set
+		build.itemsTab:PopulateSlots()
+	end
+end
+
 local function _tc_flush()
 	if not build then return end
+	_tc_select_main_weapon_set()
 	build.modFlag = true
 	build.buildFlag = true
 	runCallback("OnFrame")
@@ -416,6 +570,53 @@ local function _tc_resolve_class_and_asc(class_arg, ascend_arg)
 	end
 
 	return target_class_id, target_asc_id, nil
+end
+
+-- PoB keeps some attack stats per hand only. With two weapons, report the better hand.
+local function _tc_hand_stat(out, stat)
+	if out[stat] then return _tc_num(out[stat]) end
+	return math.max(_tc_num(out.MainHand and out.MainHand[stat]), _tc_num(out.OffHand and out.OffHand[stat]))
+end
+
+-- PoB2 applies "on targets that are not Poisoned" to every hit, but a build that poisons only gets it on the first.
+-- Returns those passives as a node set and their names, or nil when there are none.
+local function _tc_first_hit_passives(out)
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	if not env then return nil end
+	-- The skill that poisons can be another one that Full DPS includes.
+	local poisons = _tc_num(out.PoisonDPS) > 0
+	for _, entry in ipairs(out.SkillDPS or {}) do
+		if entry.name == "Best Poison DPS" and _tc_num(entry.dps) > 0 then poisons = true end
+	end
+	if not poisons then return nil end
+	local nodes, names = {}, {}
+	for _, node in pairs(env.allocNodes or {}) do
+		for _, mod in ipairs(node.modList or {}) do
+			local tag = type(mod[1]) == "table" and mod[1] or {}
+			if tag.type == "MultiplierThreshold" and tag.var == "PoisonStacks" and tag.actor == "enemy" and tag.upper then
+				nodes[node] = true
+				table.insert(names, node.dn or node.name or "?")
+				break
+			end
+		end
+	end
+	if not next(nodes) then return nil end
+	table.sort(names)
+	return nodes, names
+end
+
+-- The same build without those passives and their names, or nil when there are none.
+local function _tc_without_first_hit_passives(out)
+	local nodes, names = _tc_first_hit_passives(out)
+	if not nodes then return nil end
+	local calc_func = build.calcsTab:GetMiscCalculator()
+	return calc_func({ removeNodes = nodes }, true), names
+end
+
+-- The damage a build keeps up. Compare options with this, as the stats report it.
+local function _tc_sustained_output()
+	local out = build.calcsTab.mainOutput or {}
+	return (_tc_without_first_hit_passives(out)) or out
 end
 
 local function _tc_collect_stats_table()
@@ -515,23 +716,58 @@ local function _tc_collect_stats_table()
 				stat_set_label = cur_ss_label,
 				available_stat_sets = avail_sets,
 				skill_part = gem.skillPart,
+				stage_count = gem.skillStageCount,
 				err = gem.errMsg,
 			})
 		end
+		local spirit_reserved = 0 -- supports and efficiency included
+		for _, active in ipairs(build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.activeSkillList or {}) do
+			if active.socketGroup == grp then
+				spirit_reserved = spirit_reserved + _tc_num(active.skillData and active.skillData.SpiritReservedBase)
+			end
+		end
 		table.insert(skills_summary, {
+			spirit_reserved = spirit_reserved > 0 and spirit_reserved or nil,
 			index = idx,
 			label = grp.label or "",
 			enabled = grp.enabled ~= false,
 			include_in_full_dps = grp.includeInFullDPS == true,
 			slot = grp.slot,
+			weapon_set = not build.skillsTab:IsSocketGroupInAllWeaponSets(grp) and build.skillsTab:GetSocketGroupWeaponSet(grp) or nil,
 			is_main = (idx == build.mainSocketGroup),
 			main_active_skill = grp.mainActiveSkill or 1,
 			gems = g_list,
 		})
 	end
 
+	-- Sustained damage is the headline. The higher first-hit figure is reported separately.
+	local sustained, first_hit_passives = _tc_without_first_hit_passives(out)
+	local first_hit_only = sustained and {
+		passives = first_hit_passives,
+		combined_dps = _tc_combined_dps(out),
+		full_dps = _tc_num(out.FullDPS),
+		note = "These passives only work on enemies that are not Poisoned yet, so combined_dps and full_dps leave them out.",
+	} or nil
+	local dps_out = sustained or out
+
+	-- PoB2 keeps minion damage apart from the character's own, which is 0 for these skills.
+	local minion = nil
+	if dps_out.Minion and _tc_num(dps_out.CombinedDPS) <= 0 then
+		local count = _tc_minion_count()
+		local each = _tc_num(dps_out.Minion.CombinedDPS)
+		local active = build.calcsTab.mainEnv and build.calcsTab.mainEnv.minion
+		minion = {
+			name = active and active.minionData and active.minionData.name or nil,
+			count = count,
+			dps_each = each,
+			life = _tc_num(dps_out.Minion.Life),
+			note = each > 0 and "combined_dps is the damage of these minions together, not of the character."
+				or "PoB2 shows no damage for this minion skill, so the 0 does not mean it deals none. Try another skill_part, stat_set_index or the minion's own skill.",
+		}
+	end
+
 	local full_dps_breakdown = {}
-	for _, entry in ipairs(out.SkillDPS or {}) do
+	for _, entry in ipairs(dps_out.SkillDPS or {}) do
 		table.insert(full_dps_breakdown, {
 			name = tostring(entry.name or ""),
 			dps = _tc_num(entry.dps),
@@ -552,6 +788,37 @@ local function _tc_collect_stats_table()
 		return (a.stat_set_index or 1) < (b.stat_set_index or 1)
 	end)
 
+	local resists_ignored = {}
+	local player = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
+	for _, element in ipairs({ "Fire", "Cold", "Lightning" }) do
+		if player and player.modDB and player.modDB:Flag(nil, "SelfIgnore" .. element .. "Resistance") then
+			table.insert(resists_ignored, element:lower())
+		end
+	end
+
+	local quest_spirit = 0
+	if player and player.modDB then
+		for _, entry in ipairs(player.modDB:Tabulate("BASE", nil, "Spirit")) do
+			if tostring(entry.mod.source or ""):match("^Quest") then
+				quest_spirit = quest_spirit + (tonumber(entry.value) or 0)
+			end
+		end
+	end
+
+	local function item_mods(it)
+		local mods = {}
+		for _, list in ipairs({ it.enchantModLines or {}, it.runeModLines or {}, it.implicitModLines or {}, it.explicitModLines or {} }) do
+			for _, ml in ipairs(list) do
+				if ml.line and not ml.disabled and it:CheckModLineVariant(ml) then
+					local text = ml.line
+					if ml.range and text:find("%(") then text = itemLib.applyRange(text, ml.range, ml.valueScalar) end
+					table.insert(mods, (ml.rune and "Rune: " or "") .. text)
+				end
+			end
+		end
+		return mods
+	end
+
 	local equipment = {}
 	for slot_name, slot in pairs(build.itemsTab.slots or {}) do
 		if slot.selItemId and slot.selItemId ~= 0 then
@@ -562,6 +829,7 @@ local function _tc_collect_stats_table()
 					base_name = it.baseName or "",
 					rarity = it.rarity or "",
 					type = it.type or "",
+					mods = item_mods(it),
 				}
 			end
 		end
@@ -575,6 +843,7 @@ local function _tc_collect_stats_table()
 					base_name = it.baseName or "",
 					rarity = it.rarity or "",
 					type = it.type or "",
+					mods = item_mods(it),
 				}
 			end
 		end
@@ -598,6 +867,31 @@ local function _tc_collect_stats_table()
 	local life_unres = _tc_num(out.LifeUnreserved, _tc_num(out.Life))
 	if life_unres <= 0 and _tc_num(out.Life) > 0 then table.insert(warnings, string.format("Unreserved Life <= 0: %d", life_unres)) end
 
+	-- PoB2 applies these supports' bonuses but not the condition that blocks the skill between uses.
+	local usage_limits = {}
+	local usage_skill = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
+		and build.calcsTab.mainEnv.player.mainSkill
+	for _, eff in ipairs(usage_skill and usage_skill.effectList or {}) do
+		local ge = eff.grantedEffect
+		local set = ge and ge.support and ge.statSets and ge.statSets[1]
+		for _, stat in ipairs(set and set.constantStats or {}) do
+			if stat[1] == "skill_unusable_until_moved_X_distance" and _tc_num(stat[2]) > 0 then
+				local cap = 37 * _tc_num(out.EffectiveMovementSpeedMod, 1) / stat[2]
+				table.insert(usage_limits, { support = ge.name, kind = "move", amount = stat[2], max_uses_per_second = cap })
+				if _tc_num(out.Speed) > cap then
+					table.insert(warnings, string.format(
+						"%s: the skill cannot be used again until you move %g metres, about %.2f uses per second at most. PoB2 ignores this and counts %.2f, so the damage shown is about %.1f times too high.",
+						ge.name, stat[2] / 10, cap, _tc_num(out.Speed), _tc_num(out.Speed) / cap))
+				end
+			elseif stat[1] == "support_combo_finisher_required_number_of_combo_stacks" and _tc_num(stat[2]) > 0 then
+				table.insert(usage_limits, { support = ge.name, kind = "combo", amount = stat[2] })
+				table.insert(warnings, string.format(
+					"%s: each use needs %d Combo, built with hits from other attacks. PoB2 ignores this, so the damage shown assumes the skill is always ready.",
+					ge.name, stat[2]))
+			end
+		end
+	end
+
 	return {
 		character = {
 			name = build.buildName or "Unnamed build",
@@ -617,28 +911,37 @@ local function _tc_collect_stats_table()
 			main_skill_stat_set_index = main_skill_stat_set_index,
 			main_skill_stat_set_label = main_skill_stat_set_label,
 			available_stat_sets = main_available_stat_sets,
-			total_dps = _tc_num(out.TotalDPS),
-			combined_dps = _tc_num(out.CombinedDPS),
-			full_dps = _tc_num(out.FullDPS),
+			total_dps = _tc_num(dps_out.TotalDPS),
+			combined_dps = _tc_combined_dps(dps_out),
+			first_hit_only = first_hit_only,
+			minion = minion,
+			usage_limits = #usage_limits > 0 and usage_limits or nil,
+			shows_average_damage = _tc_shows_average(),
+			charged_in_stages = _tc_charged_in_stages(),
+			enemy = build.configTab and build.configTab.input and build.configTab.input.enemyIsBoss or nil,
+			full_dps = _tc_num(dps_out.FullDPS),
 			full_dps_breakdown = full_dps_breakdown,
-			full_dot_dps = _tc_num(out.FullDotDPS),
-			total_dot_dps = _tc_num(out.TotalDotDPS or out.TotalDot),
-			average_hit = _tc_num(out.AverageHit),
-			average_damage = _tc_num(out.AverageDamage),
+			full_dot_dps = _tc_num(dps_out.FullDotDPS),
+			total_dot_dps = _tc_num(dps_out.TotalDotDPS or dps_out.TotalDot),
+			average_hit = _tc_hand_stat(dps_out, "AverageHit"),
+			average_damage = _tc_num(dps_out.AverageDamage),
 			speed = _tc_num(out.Speed),
-			hit_speed = _tc_num(out.HitSpeed),
-			crit_chance = _tc_num(out.CritChance),
-			pre_effective_crit_chance = _tc_num(out.PreEffectiveCritChance),
-			crit_multiplier = _tc_num(out.CritMultiplier),
+			hit_speed = _tc_num(out.HitSpeed or out.Speed),
+			crit_chance = _tc_num(dps_out.CritChance),
+			pre_effective_crit_chance = _tc_hand_stat(dps_out, "PreEffectiveCritChance"),
+			crit_multiplier = _tc_num(dps_out.CritMultiplier),
 			hit_chance = _tc_num(out.HitChance),
-			bleed_dps = _tc_num(out.BleedDPS),
-			ignite_dps = _tc_num(out.IgniteDPS),
-			poison_dps = _tc_num(out.PoisonDPS),
-			shock_chance_on_hit = _tc_num(out.ShockChanceOnHit),
-			ignite_chance_on_hit = _tc_num(out.IgniteChanceOnHit),
-			freeze_chance_on_hit = _tc_num(out.FreezeChanceOnHit),
+			bleed_dps = _tc_num(dps_out.BleedDPS),
+			ignite_dps = _tc_num(dps_out.IgniteDPS),
+			poison_dps = _tc_num(dps_out.PoisonDPS),
+			shock_chance_on_hit = _tc_hand_stat(out, "ShockChanceOnHit"),
+			ignite_chance_on_hit = _tc_hand_stat(out, "IgniteChanceOnHit"),
+			freeze_chance_on_hit = _tc_hand_stat(out, "FreezeChanceOnHit"),
 			mana_cost = _tc_num(out.ManaCost),
 			life_cost = _tc_num(out.LifeCost),
+			mana_cost_per_s = _tc_cost_per_s(out, "Mana"),
+			life_cost_per_s = _tc_cost_per_s(out, "Life"),
+			cast_rate = _tc_num(out.CastRate or (out.MainHand and out.MainHand.CastRate) or out.Speed),
 			es_cost = _tc_num(out.ESCost),
 			cooldown = _tc_num(out.Cooldown),
 			aoe_radius_m = _tc_num(out.AreaOfEffectRadiusMetres),
@@ -668,6 +971,8 @@ local function _tc_collect_stats_table()
 			fire_res = _tc_num(out.FireResist),
 			cold_res = _tc_num(out.ColdResist),
 			lightning_res = _tc_num(out.LightningResist),
+			spirit_from_quests = quest_spirit,
+			resists_ignored = resists_ignored, -- e.g. Doryani's Prototype: this resistance does not change damage taken
 			chaos_res = _tc_num(out.ChaosResist),
 			fire_res_overcap = _tc_num(out.FireResistOverCap),
 			cold_res_overcap = _tc_num(out.ColdResistOverCap),
@@ -680,8 +985,8 @@ local function _tc_collect_stats_table()
 			net_mana_regen = _tc_num(out.NetManaRegen),
 			es_regen = _tc_num(out.EnergyShieldRegenRecovery),
 			net_es_regen = _tc_num(out.NetEnergyShieldRegen),
-			life_leech_rate = _tc_num(out.LifeLeechGainRate),
-			mana_leech_rate = _tc_num(out.ManaLeechGainRate),
+			life_leech_rate = _tc_leech_rate(out, "Life"),
+			mana_leech_rate = _tc_leech_rate(out, "Mana"),
 			movement_speed_mod = _tc_num(out.EffectiveMovementSpeedMod, 1),
 		},
 		attributes = {
@@ -694,9 +999,17 @@ local function _tc_collect_stats_table()
 		},
 		skills = skills_summary,
 		equipment = equipment,
+		unused_slots = _tc_unused_slots(),
 		warnings = warnings,
 		inferred_base_flags = inferred_used,
 	}
+end
+
+-- A load that failed leaves an error popup, which stops PoB2 from processing the next one, and a build without
+-- its tabs, which PoB2 would try to autosave when it is replaced.
+local function _tc_forget_failed_load()
+	__mainObject__.promptMsg = nil
+	if build and not build.savers then build.abortSave = true end
 end
 
 function tc_new_build(payload_json)
@@ -706,6 +1019,7 @@ function tc_new_build(payload_json)
 		local cid_chk, aid_chk, err_chk = _tc_resolve_class_and_asc(args.class_name or args.class_id, args.ascendancy)
 		if err_chk then return _tc_err(err_chk) end
 	end
+	_tc_forget_failed_load()
 	newBuild()
 	local cid, aid, err = _tc_resolve_class_and_asc(args.class_name or args.class_id, args.ascendancy)
 	if err then return _tc_err(err) end
@@ -740,7 +1054,14 @@ function tc_new_build(payload_json)
 end
 
 function tc_load_xml(xml_text, name)
+	_tc_forget_failed_load()
+	local app = __mainObject__
 	loadBuildFromXML(xml_text, name or "Imported Build")
+	if app.promptMsg then
+		local msg = tostring(app.promptMsg):gsub("%^%d", ""):gsub("%^x%x%x%x%x%x%x", "")
+		app.promptMsg = nil
+		return _tc_err("PoB2 could not load this build: " .. msg)
+	end
 	_tc_flush()
 	return _tc_ok(_tc_collect_stats_table())
 end
@@ -777,6 +1098,33 @@ function tc_set_class(payload_json)
 	return _tc_ok(_tc_collect_stats_table())
 end
 
+-- Passives such as Lessons in War or Brew Concoction let the player pick one of several options.
+local function _tc_choice_labels(node)
+	local counts, labels = {}, {}
+	for _, option in ipairs(node.options) do
+		counts[option.dn] = (counts[option.dn] or 0) + 1
+	end
+	for i, option in ipairs(node.options) do
+		labels[i] = counts[option.dn] > 1 and tostring(option.sd[#option.sd]) or option.dn
+	end
+	return labels
+end
+
+local function _tc_find_choice(node, choice)
+	local idx = tonumber(choice)
+	if idx then return node.options[idx] end
+	local q = tostring(choice):lower()
+	for i, label in ipairs(_tc_choice_labels(node)) do
+		local option = node.options[i]
+		if q == option.dn:lower() and label == option.dn or q == label:lower() then return option end
+	end
+	for _, option in ipairs(node.options) do
+		for _, line in ipairs(option.sd) do
+			if line:lower() == "grants skill: " .. q then return option end
+		end
+	end
+end
+
 function tc_modify_passives(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local spec = build.spec
@@ -796,7 +1144,25 @@ function tc_modify_passives(payload_json)
 
 	local prev_mode = spec.allocMode or 0
 	spec.allocMode = weapon_set
+	-- Choose first: passives behind a choice can only be allocated once it is made.
+	local chosen, choice_warnings = {}, {}
+	for nid_str, choice in pairs(args.passive_choices or {}) do
+		local node = spec.nodes[tonumber(nid_str)]
+		if not node or not node.isMultipleChoiceVariant then
+			table.insert(choice_warnings, "Passive " .. tostring(nid_str) .. " has no options to choose from.")
+		else
+			local option = _tc_find_choice(node, choice)
+			if option then
+				spec:SwitchVariantNode(node.id, option.effectId)
+				chosen[node.id] = true
+			else
+				table.insert(choice_warnings, "'" .. tostring(choice) .. "' is not an option of " .. spec.tree.nodes[node.id].dn .. ". Choose one of: " .. table.concat(_tc_choice_labels(spec.tree.nodes[node.id]), ", ") .. ".")
+			end
+		end
+	end
 	spec:BuildAllDependsAndPaths()
+	local was_alloc = {}
+	for nid in pairs(spec.allocNodes) do was_alloc[nid] = true end
 
 	for _, id in ipairs(alloc_ids) do
 		local nid = tonumber(id)
@@ -815,13 +1181,36 @@ function tc_modify_passives(payload_json)
 	spec.allocMode = prev_mode
 
 	local attr_map = { str = 1, strength = 1, dex = 2, dexterity = 2, int = 3, intelligence = 3 }
+	for nid in pairs(chosen) do
+		local node = spec.nodes[nid]
+		if not node.alloc then
+			spec.hashOverrides[nid] = nil
+			spec:ReplaceNode(node, spec.tree.nodes[nid])
+			table.insert(choice_warnings, node.dn .. " is not allocated, so its option was not set. Add it to alloc_nodes.")
+		end
+	end
+	for nid, node in pairs(spec.allocNodes) do
+		if node.isMultipleChoiceVariant and not chosen[nid] and not was_alloc[nid] then
+			local labels = _tc_choice_labels(spec.tree.nodes[nid])
+			table.insert(choice_warnings, spec.tree.nodes[nid].dn .. " (" .. tostring(nid) .. ") lets you choose: " .. table.concat(labels, ", ") .. ". '" .. labels[1] .. "' was used; set passive_choices to pick another.")
+		end
+	end
+	table.sort(choice_warnings)
+
+	local failed_switch = {}
 	for nid_str, choice in pairs(attr_switches) do
 		local nid = tonumber(nid_str)
 		local idx = tonumber(choice) or attr_map[tostring(choice):lower()]
-		if nid and idx then
+		local node = nid and spec.nodes[nid]
+		if not node or not node.alloc or not node.isAttribute then
+			table.insert(failed_switch, tostring(nid_str) .. " (not the ID of an allocated Attribute node)")
+		elseif idx ~= 1 and idx ~= 2 and idx ~= 3 then
+			table.insert(failed_switch, tostring(nid_str) .. " ('" .. tostring(choice) .. "' is not str, dex or int)")
+		else
 			spec:SwitchAttributeNode(nid, idx)
 		end
 	end
+	table.sort(failed_switch)
 
 	spec:BuildAllDependsAndPaths()
 	spec:AddUndoState()
@@ -829,6 +1218,12 @@ function tc_modify_passives(payload_json)
 	local stats = _tc_collect_stats_table()
 	if #failed_alloc > 0 then
 		table.insert(stats.warnings, "Could not allocate passive node(s): " .. table.concat(failed_alloc, ", "))
+	end
+	for _, warning in ipairs(choice_warnings) do
+		table.insert(stats.warnings, warning)
+	end
+	if #failed_switch > 0 then
+		table.insert(stats.warnings, "Could not switch attribute node(s): " .. table.concat(failed_switch, ", "))
 	end
 	return _tc_ok(stats)
 end
@@ -963,12 +1358,32 @@ local function _tc_resolve_stat_set_index(ge, spec)
 	return nil, "Invalid stat_set_index '" .. tostring(spec) .. "' for " .. tostring(ge.name or ge.id) .. ". Valid: " .. table.concat(valid, ", ")
 end
 
+-- Group that an item or passive grants for a skill of this name. Nothing but that source gives such a skill, so a second
+-- group with it cannot exist in game. Skills that also exist as a gem you can cut return nil.
+local function _tc_granted_group(gem)
+	local tbl = (type(gem) == "table") and gem or { name = tostring(gem or "") }
+	local gem_data = _tc_resolve_gem(tbl.name or tbl.gem_id or "", tbl.gem_id, tbl.variant_id)
+	local ge = gem_data and (gem_data.grantedEffect or build.data.skills[gem_data.grantedEffectId or ""])
+	if not gem_data or (tonumber(gem_data.Tier) or 0) > 0 or (ge and ge.support) then
+		return nil
+	end
+	for i, grp in ipairs(build.skillsTab.socketGroupList) do
+		local first = grp.gemList and grp.gemList[1]
+		if grp.source and grp.source ~= "Default Attack" and first and tostring(first.nameSpec or ""):lower() == gem_data.name:lower() then
+			return i
+		end
+	end
+	return nil
+end
+
 function tc_set_skill_group(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local sgl = build.skillsTab.socketGroupList
 	local idx = tonumber(args.group_index)
+	local used_granted_group = nil
 	if not idx or idx < 1 or idx > #sgl then
-		idx = #sgl + 1
+		used_granted_group = args.gems and args.gems[1] and _tc_granted_group(args.gems[1])
+		idx = used_granted_group or (#sgl + 1)
 	end
 
 	local existing = sgl[idx]
@@ -987,6 +1402,9 @@ function tc_set_skill_group(payload_json)
 	elseif args.weapon_set == 2 then
 		grp.set1 = false
 		grp.set2 = true
+	elseif args.weapon_set == nil and existing then
+		grp.set1 = existing.set1
+		grp.set2 = existing.set2
 	else
 		grp.set1 = true
 		grp.set2 = true
@@ -1046,12 +1464,43 @@ function tc_set_skill_group(payload_json)
 				gem_entry.skillPartCalcs = sp
 			end
 
+			local stages = tonumber(g_tbl.stage_count)
+			if stages ~= nil then
+				gem_entry.skillStageCount = stages
+				gem_entry.skillStageCountCalcs = stages
+			end
+
 			table.insert(grp.gemList, gem_entry)
 		end
 	end
 
 	if #gem_errors > 0 then
 		return _tc_err(table.concat(gem_errors, "; "))
+	end
+
+	-- A skill granted by an item or passive owns its group. Replacing that group makes PoB2 add the skill again and
+	-- hand the old supports to another granted skill, so edit the granted group in place.
+	local granted = existing and existing.source and existing.source ~= "Default Attack" and existing.gemList[1]
+	local first = grp.gemList[1]
+	local first_effect = first and build.data.skills[first.skillId]
+	-- The granted version can be a separate skill with the same name, such as a triggered Lightning Bolt.
+	local same_skill = granted and first
+		and (first.skillId == granted.skillId or tostring(first.nameSpec):lower() == tostring(granted.nameSpec or ""):lower())
+	if granted and first and (same_skill or (first_effect and first_effect.support)) then
+		if same_skill then
+			granted.statSet = first.statSet or granted.statSet
+			granted.statSetCalcs = first.statSetCalcs or granted.statSetCalcs
+			granted.skillPart = first.skillPart or granted.skillPart
+			granted.skillPartCalcs = first.skillPartCalcs or granted.skillPartCalcs
+			granted.skillStageCount = first.skillStageCount or granted.skillStageCount
+			granted.skillStageCountCalcs = first.skillStageCountCalcs or granted.skillStageCountCalcs
+			table.remove(grp.gemList, 1)
+		end
+		table.insert(grp.gemList, 1, granted)
+		for _, key in ipairs({ "label", "enabled", "includeInFullDPS", "mainActiveSkill", "skillPart", "gemList", "set1", "set2" }) do
+			existing[key] = grp[key]
+		end
+		grp = existing
 	end
 
 	sgl[idx] = grp
@@ -1070,8 +1519,14 @@ function tc_set_skill_group(payload_json)
 		build.skillsTab:AddUndoState()
 	end
 	_tc_flush()
+	for i, g in ipairs(sgl) do
+		if g == grp then
+			idx = i -- PoB2 can add or drop granted groups while recalculating.
+		end
+	end
 	local stats = _tc_collect_stats_table()
 	stats.group_index = idx
+	stats.used_granted_group = used_granted_group and true or nil
 	return _tc_ok(stats)
 end
 
@@ -1090,6 +1545,20 @@ function tc_remove_skill_group(payload_json)
 	return _tc_ok(_tc_collect_stats_table())
 end
 
+local function _tc_jewel_socket_hint()
+	local names = {}
+	for nid in pairs(build.itemsTab.sockets or {}) do
+		if build.spec.allocNodes[nid] then
+			table.insert(names, "Jewel " .. tostring(nid))
+		end
+	end
+	table.sort(names)
+	if #names == 0 then
+		return "No jewel socket is allocated. Allocate one with modify_passives first"
+	end
+	return "Use slot_name for an allocated socket: " .. table.concat(names, ", ")
+end
+
 function tc_equip_item(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local raw_text = args.raw_text
@@ -1106,7 +1575,19 @@ function tc_equip_item(payload_json)
 	local target_slot = args.slot_name
 	if not target_slot or target_slot == "" then
 		target_slot = item:GetPrimarySlot()
+		-- A second ring or charm goes into the next empty slot instead of replacing the first one.
+		local kind = tostring(target_slot):match("^(%a+) 1$")
+		if kind == "Ring" or kind == "Charm" then
+			for n = 1, kind == "Ring" and 2 or 3 do
+				local free = build.itemsTab.slots[kind .. " " .. n]
+				if free and _tc_num(free.selItemId) == 0 and build.itemsTab:IsItemValidForSlot(item, kind .. " " .. n) then
+					target_slot = kind .. " " .. n
+					break
+				end
+			end
+		end
 	end
+	local replaced_item, jewel_warning = nil, nil
 
 	local jewel_node_id = tostring(target_slot):match("^Jewel%s+(%d+)$") or tostring(target_slot):match("^(%d+)$")
 	if jewel_node_id then
@@ -1114,20 +1595,26 @@ function tc_equip_item(payload_json)
 		local sock = build.itemsTab.sockets and build.itemsTab.sockets[nid]
 		if not sock then
 			build.itemsTab:DeleteItem(item, true)
-			return _tc_err("Jewel socket node not found: " .. tostring(nid))
+			return _tc_err("Jewel socket node not found: " .. tostring(nid) .. ". " .. _tc_jewel_socket_hint())
 		end
 		sock:SetSelItemId(item.id)
 		build.spec.jewels[nid] = item.id
+		if not (build.spec.allocNodes or {})[nid] then
+			jewel_warning = "Jewel socket " .. nid .. " is not allocated, so this jewel does nothing yet. Allocate the socket first."
+		end
 	else
 		local slot = build.itemsTab.slots and build.itemsTab.slots[target_slot]
 		if not slot then
 			build.itemsTab:DeleteItem(item, true)
-			return _tc_err("Unknown equipment slot: " .. tostring(target_slot))
+			local hint = (item.type == "Jewel" or tostring(target_slot):match("^Jewel")) and (". " .. _tc_jewel_socket_hint()) or ""
+			return _tc_err("Unknown equipment slot: " .. tostring(target_slot) .. hint)
 		end
 		if not build.itemsTab:IsItemValidForSlot(item, target_slot) then
 			build.itemsTab:DeleteItem(item, true)
 			return _tc_err("Item '" .. tostring(item.name) .. "' (" .. tostring(item.type) .. ") is not valid for slot '" .. tostring(target_slot) .. "'")
 		end
+		local old = build.itemsTab.items[slot.selItemId or 0]
+		replaced_item = old and old.name or nil
 		slot:SetSelItemId(item.id)
 		if build.itemsTab.activeItemSet and build.itemsTab.activeItemSet[target_slot] then
 			build.itemsTab.activeItemSet[target_slot].selItemId = item.id
@@ -1139,6 +1626,8 @@ function tc_equip_item(payload_json)
 	_tc_flush()
 	local stats = _tc_collect_stats_table()
 	stats.equipped_slot = target_slot
+	stats.replaced_item = replaced_item
+	if jewel_warning then table.insert(stats.warnings, jewel_warning) end
 	stats.equipped_item = item.name
 	return _tc_ok(stats)
 end
@@ -1169,7 +1658,7 @@ function tc_unequip_slot(payload_json)
 end
 
 function tc_set_config(payload_json)
-	local args = dkjson.decode(payload_json or "{}") or {}
+	local args = dkjson.decode(payload_json or "{}", 1, dkjson.null) or {} -- keep null: it resets an input
 	local cfg = args.config or args
 	for k, v in pairs(cfg) do
 		if v == dkjson.null then
@@ -1181,6 +1670,23 @@ function tc_set_config(payload_json)
 	build.configTab:BuildModList()
 	_tc_flush()
 	return _tc_ok(_tc_collect_stats_table())
+end
+
+function tc_config_options()
+	local options = {}
+	for _, opt in ipairs(LoadModule("Modules/ConfigOptions")) do
+		if opt.var then
+			local values
+			if opt.type == "list" and opt.list then
+				values = {}
+				for _, entry in ipairs(opt.list) do
+					table.insert(values, entry.val)
+				end
+			end
+			table.insert(options, { var = opt.var, type = opt.type, label = opt.label and StripEscapes(opt.label) or "", values = values })
+		end
+	end
+	return _tc_ok({ options = options })
 end
 
 function tc_get_stats()
@@ -1255,6 +1761,7 @@ function tc_audit_unparsed_mods()
 						node_name = n_name,
 						ascendancy = node.ascendancyName or "",
 						node_type = node.type or "",
+						weapon_set = node.allocMode or 0,
 						line = tostring(line or ""),
 						status = "unparsed",
 						extra = nil,
@@ -1265,6 +1772,7 @@ function tc_audit_unparsed_mods()
 						node_name = n_name,
 						ascendancy = node.ascendancyName or "",
 						node_type = node.type or "",
+						weapon_set = node.allocMode or 0,
 						line = tostring(line or ""),
 						status = "partial_ignored",
 						extra = tostring(m.extra),
@@ -1280,10 +1788,18 @@ function tc_audit_unparsed_mods()
 
 	local item_issues = {}
 	local equipped_items = {}
-	local seen_item_ids = {}
-	local function _audit_item(slot_label, it)
-		if not it or seen_item_ids[it] then return end
-		seen_item_ids[it] = true
+	-- One item can be in several slots (a dagger used in both weapon sets): one row that lists them all, in a fixed order.
+	local item_slots, slot_order = {}, {}
+	local function _note_item(slot_label, it)
+		if not it then return end
+		if not item_slots[it] then
+			item_slots[it] = {}
+			table.insert(slot_order, it)
+		end
+		table.insert(item_slots[it], slot_label)
+	end
+	local function _audit_item(it)
+		local slot_label = item_slots[it][1]
 		local iname = it.name or it.baseName or ""
 		if iname ~= "" then
 			table.insert(equipped_items, iname)
@@ -1305,6 +1821,7 @@ function tc_audit_unparsed_mods()
 					local has_parsed = (modLine.modList and #modLine.modList > 0) and true or false
 					table.insert(item_issues, {
 						slot = slot_label,
+						slots = item_slots[it],
 						item_name = it.name or "",
 						base_name = it.baseName or "",
 						rarity = it.rarity or "",
@@ -1318,16 +1835,20 @@ function tc_audit_unparsed_mods()
 		end
 	end
 
+	local worn = {}
 	for slot_name, slot in pairs((build.itemsTab and build.itemsTab.slots) or {}) do
-		if slot.selItemId and slot.selItemId ~= 0 then
-			_audit_item(slot_name, build.itemsTab.items[slot.selItemId])
-		end
+		if slot.selItemId and slot.selItemId ~= 0 then worn[slot_name] = slot.selItemId end
 	end
 	for nid, sock in pairs((build.itemsTab and build.itemsTab.sockets) or {}) do
-		if sock.selItemId and sock.selItemId ~= 0 then
-			_audit_item("Jewel " .. tostring(nid), build.itemsTab.items[sock.selItemId])
-		end
+		if sock.selItemId and sock.selItemId ~= 0 then worn["Jewel " .. tostring(nid)] = sock.selItemId end
 	end
+	local worn_names = {}
+	for slot_name in pairs(worn) do table.insert(worn_names, slot_name) end
+	table.sort(worn_names)
+	for _, slot_name in ipairs(worn_names) do
+		_note_item(slot_name, build.itemsTab.items[worn[slot_name]])
+	end
+	for _, it in ipairs(slot_order) do _audit_item(it) end
 	table.sort(item_issues, function(a, b)
 		if a.slot ~= b.slot then return a.slot < b.slot end
 		return (a.line or "") < (b.line or "")
@@ -1377,17 +1898,22 @@ function tc_audit_unparsed_mods()
 												if not mapped then
 													local dedup_k = tostring(gidx) .. "|" .. g_name .. "|" .. tostring(statName) .. "|" .. tostring(line)
 													if not seen_gem_issue[dedup_k] then
-														seen_gem_issue[dedup_k] = true
+														local stat_sets = { { index = sidx, label = statSet.label or "" } }
+														seen_gem_issue[dedup_k] = stat_sets
 														table.insert(gem_issues, {
+															stat_sets = stat_sets,
 															group_index = gidx,
 															group_label = grp.label or "",
 															gem_name = g_name,
 															stat_set = statSet.label or tostring(sidx),
+															stat_set_index = sidx,
 															stat_id = tostring(statName),
 															stat_value = _tc_serialize_stat_val(stats[statName]),
 															line = tostring(line),
 															status = "unmapped_skill_stat",
 														})
+													else
+														table.insert(seen_gem_issue[dedup_k], { index = sidx, label = statSet.label or "" })
 													end
 												end
 											end
@@ -1423,9 +1949,101 @@ function tc_audit_unparsed_mods()
 			allocated_nodes = alloc_node_names,
 			equipped_items = equipped_items,
 			socketed_gems = socketed_gems,
+			enemy_level = build.calcsTab.mainEnv and build.calcsTab.mainEnv.enemyLevel,
 		},
 		stats = _tc_collect_stats_table(),
 	})
+end
+
+-- What one use of the main skill deals per hand before mitigation, and how its hits turn into Poison.
+function tc_skill_hits()
+	_tc_flush()
+	local out = build.calcsTab.mainOutput or {}
+	local skill = build.calcsTab.mainEnv.player.mainSkill
+	local enemyDB = build.calcsTab.mainEnv.enemyDB
+	local ignores = skill.skillModList:Flag(skill.skillCfg, "IgnoreEnemyPhysicalDamageReduction") or skill.skillModList:Flag(skill.skillCfg, "IgnoreEnemyArmour")
+	local armour = ignores and 0 or math.max(enemyDB:Override(nil, "Armour") or calcLib.val(enemyDB, "Armour") or 0, 0)
+	-- PoB2 gives no multiplier for a damage type the hit does not deal, so work out what an Impale would meet.
+	local function taken(kind)
+		return (1 + enemyDB:Sum("INC", skill.skillCfg, "DamageTaken", kind .. "DamageTaken") / 100) * enemyDB:More(skill.skillCfg, "DamageTaken", kind .. "DamageTaken")
+	end
+	local chaos_res = math.min(enemyDB:Sum("BASE", nil, "ChaosResist"), 75)
+	if chaos_res > 0 then
+		chaos_res = math.max(chaos_res - skill.skillModList:Sum("BASE", skill.skillCfg, "ChaosPenetration"), 0)
+	end
+	local chaos_fallback = (1 - chaos_res / 100) * taken("Chaos")
+	local physical_fallback = taken("Physical")
+	local hands = {}
+	for _, hand in ipairs({ "MainHand", "OffHand" }) do
+		local h = out[hand]
+		if h and (_tc_num(h.AverageHit) > 0 or _tc_num(h.PhysicalStoredHitAvg) > 0) then
+			table.insert(hands, {
+				hand = hand,
+				physical = _tc_num(h.PhysicalStoredHitAvg),
+				physical_with_crits = _tc_num(h.PhysicalStoredCombinedAvg),
+				poison_source = _tc_num(h.PhysicalStoredCombinedAvg) + _tc_num(h.ChaosStoredCombinedAvg),
+				mitigated_hit = _tc_num(h.AverageHit),
+				chaos_taken = _tc_num(h.ChaosEffMult, chaos_fallback),
+				impale_chance = _tc_num(h.ImpaleChance),
+				physical_taken = _tc_num(h.PhysicalEffMult, physical_fallback),
+			})
+		end
+	end
+	-- The description of some versions leaves the ban out, so read the stats of this version and its supports.
+	local set_index = tonumber(skill.activeEffect.statSet and skill.activeEffect.statSet.index) or 1
+	local extract_ban
+	for _, effect in ipairs(skill.effectList or { skill.activeEffect }) do
+		for sidx, statSet in ipairs(effect.grantedEffect.statSets or {}) do
+			if effect ~= skill.activeEffect or sidx == set_index then
+				for _, stat in ipairs(statSet.stats or {}) do
+					if stat == "cannot_extract_impale" then
+						extract_ban = extract_ban or effect.grantedEffect.name
+					end
+				end
+			end
+		end
+	end
+	local later = _tc_sustained_output()
+	return _tc_ok({
+		skill = skill.activeEffect.grantedEffect.name,
+		extract_ban = extract_ban,
+		deals_no_chaos = skill.skillModList:Flag(skill.skillCfg, "DealNoChaos", "DealNoDamage") or false,
+		stat_set_index = set_index,
+		hands = hands,
+		enemy_armour = armour,
+		armour_ratio = data.misc.ArmourRatio,
+		armour_cap = data.misc.EnemyPhysicalDamageReductionCap,
+		hits_with_both = skill.skillData.doubleHitsWhenDualWielding and true or false,
+		poison_chance = _tc_num(out.PoisonChance),
+		poison_magnitude_first = _tc_num(out.PoisonMagnitudeEffect, 1),
+		poison_magnitude_later = _tc_num(later.PoisonMagnitudeEffect, 1),
+		poison_duration = _tc_num(out.PoisonDuration),
+		poison_taken = _tc_num(out.PoisonEffMult, 1),
+		poisons_at_once = _tc_num(out.PoisonStacksMax, 1),
+	})
+end
+
+-- Supports with a damage stat PoB2 ignores, so a ranking by measured damage undervalues them.
+function tc_unmapped_support_stats()
+	local found = {}
+	for _, gem in pairs(build.data.gems or {}) do
+		local ge = gem.grantedEffect
+		for sidx, set in ipairs((ge and ge.support and ge.statSets) or {}) do
+			local inst = { level = 1, quality = 0, qualityId = "Default", statSet = { index = sidx }, gemData = gem, count = 1, enabled = true }
+			local ok, stats = pcall(calcLib.buildSkillInstanceStats, inst, ge, set)
+			local ok_desc, lines, by_line = false, nil, nil
+			if ok and type(stats) == "table" then
+				ok_desc, lines, by_line = pcall(build.data.describeStats, stats, set.statDescriptionScope or "gem_stat_descriptions")
+			end
+			for _, line in ipairs((ok_desc and type(lines) == "table" and lines) or {}) do
+				local stat = by_line and by_line[line]
+				if stat and not (rawget(set.statMap or {}, stat) or build.data.skillStatMap[stat]) then
+					table.insert(found, { name = gem.name, line = line })
+				end
+			end
+		end
+	end
+	return _tc_ok({ lines = found })
 end
 
 function tc_set_custom_mods(payload_json)
@@ -1434,6 +2052,9 @@ function tc_set_custom_mods(payload_json)
 	if group_title == "" then group_title = "poe2-tc: Custom Mods" end
 	local mode = tostring(args.mode or "replace"):lower()
 	local enabled = (args.enabled == nil) and true or (args.enabled == true)
+	if mode ~= "replace" and mode ~= "append" and mode ~= "clear" then
+		return _tc_err("Unknown custom mod mode '" .. mode .. "'. Use replace, append or clear.")
+	end
 
 	local lines = {}
 	if type(args.mods) == "table" then
@@ -1463,25 +2084,22 @@ function tc_set_custom_mods(payload_json)
 	end
 
 	local target_block = nil
+	local cleared_groups = {}
 	if mode == "clear" then
-		if group_title == "*" then
-			local kept = {}
-			for _, blk in ipairs(cfgSet.customModsList) do
-				local title = tostring(blk.title or "")
-				if not title:match("^poe2%-tc:") then
-					table.insert(kept, blk)
-				end
+		local kept = {}
+		for _, blk in ipairs(cfgSet.customModsList) do
+			local title = tostring(blk.title or "")
+			local matches = title == group_title
+			if group_title == "*" then
+				matches = title:match("^poe2%-tc:") ~= nil
 			end
-			cfgSet.customModsList = kept
-		else
-			local kept = {}
-			for _, blk in ipairs(cfgSet.customModsList) do
-				if tostring(blk.title or "") ~= group_title then
-					table.insert(kept, blk)
-				end
+			if matches then
+				table.insert(cleared_groups, title)
+			else
+				table.insert(kept, blk)
 			end
-			cfgSet.customModsList = kept
 		end
+		cfgSet.customModsList = kept
 		if #cfgSet.customModsList == 0 then
 			table.insert(cfgSet.customModsList, { title = "Default", enabled = true, text = "" })
 		end
@@ -1516,7 +2134,11 @@ function tc_set_custom_mods(payload_json)
 	local active_text = target_block and target_block.text or ""
 	local parsed_lines, unparsed_lines = _tc_validate_mod_lines(active_text)
 	local blocks_out = {}
+	local active_groups = {}
 	for _, blk in ipairs(cfgSet.customModsList) do
+		if blk.enabled ~= false and tostring(blk.text or ""):match("%S") then
+			table.insert(active_groups, tostring(blk.title or "Default"))
+		end
 		local p_l, u_l = _tc_validate_mod_lines(blk.text or "")
 		table.insert(blocks_out, {
 			title = blk.title or "Default",
@@ -1527,7 +2149,29 @@ function tc_set_custom_mods(payload_json)
 		})
 	end
 
+	local message
+	if mode == "clear" then
+		if #cleared_groups > 0 then
+			message = "Cleared: " .. table.concat(cleared_groups, ", ") .. "."
+		elseif group_title == "*" then
+			message = "Nothing was cleared: no group title starts with 'poe2-tc:'."
+		else
+			message = "Nothing was cleared: no group is titled '" .. group_title .. "'."
+		end
+	else
+		message = "Only '" .. group_title .. "' was changed."
+	end
+	if #active_groups > 0 then
+		message = message .. " Still active: " .. table.concat(active_groups, ", ") .. "."
+	else
+		message = message .. " No custom modifiers are active."
+	end
+
 	return _tc_ok({
+		scope = (mode == "clear" and group_title == "*") and "all_poe2_tc_groups" or "single_group",
+		cleared_groups = cleared_groups,
+		active_groups = active_groups,
+		message = message,
 		group_title = group_title,
 		mode = mode,
 		enabled = enabled,
@@ -1553,15 +2197,60 @@ function tc_eval_support_candidates(payload_json)
 	local orig_main_group = build.mainSocketGroup
 	build.mainSocketGroup = idx
 	_tc_flush()
-	local base_out = build.calcsTab.mainOutput or {}
-	local base_combined = _tc_num(base_out.CombinedDPS)
+	local base_out = _tc_sustained_output()
+	local base_combined = _tc_combined_dps(base_out)
 	local base_total = _tc_num(base_out.TotalDPS)
 	local base_full = _tc_num(base_out.FullDPS)
 	local base_bleed = _tc_num(base_out.BleedDPS)
 	local base_ignite = _tc_num(base_out.IgniteDPS)
 	local base_poison = _tc_num(base_out.PoisonDPS)
-	local base_mana = _tc_num(base_out.ManaCost)
+	local base_mana = _tc_num(base_out.ManaCost) + _tc_cost_per_s(base_out, "Mana")
+	local base_life_cost = _tc_num(base_out.LifeCost) + _tc_cost_per_s(base_out, "Life")
 	local base_spirit_unres = _tc_num(base_out.SpiritUnreserved, _tc_num(base_out.Spirit))
+
+	-- What the link loses without each of its supports (delta of removing it; negative = it helps).
+	local removals = {}
+	if args.measure_removals then
+		for i, g in ipairs(orig_gems) do
+			local ge = g.grantedEffect or (g.gemData and g.gemData.grantedEffect)
+			if ge and ge.support then -- a disabled support still fills a socket
+				local rest = {}
+				for j, other in ipairs(orig_gems) do
+					if j ~= i then
+						table.insert(rest, other)
+					end
+				end
+				grp.gemList = rest
+				build.skillsTab:ProcessSocketGroup(grp)
+				_tc_flush()
+				local out = _tc_sustained_output()
+				table.insert(removals, {
+					gem_index = i,
+					name = g.nameSpec or ge.name or "",
+					delta_combined_dps = _tc_combined_dps(out) - base_combined,
+					delta_total_dps = _tc_num(out.TotalDPS) - base_total,
+					delta_full_dps = _tc_num(out.FullDPS) - base_full,
+					delta_bleed_dps = _tc_num(out.BleedDPS) - base_bleed,
+					delta_ignite_dps = _tc_num(out.IgniteDPS) - base_ignite,
+					delta_poison_dps = _tc_num(out.PoisonDPS) - base_poison,
+					delta_mana_cost = _tc_num(out.ManaCost) + _tc_cost_per_s(out, "Mana") - base_mana,
+				})
+			end
+		end
+		grp.gemList = {}
+		for i, g in ipairs(orig_gems) do
+			grp.gemList[i] = g
+		end
+		build.skillsTab:ProcessSocketGroup(grp)
+		_tc_flush()
+	end
+
+	-- Candidates take the place of this gem when the link is full; otherwise they are added at the end.
+	local replace_index = tonumber(args.replace_index)
+	if replace_index and not orig_gems[replace_index] then
+		replace_index = nil
+	end
+	local test_index = replace_index or (#orig_gems + 1)
 
 	local results = {}
 	for _, cand_name in ipairs(args.candidates or {}) do
@@ -1579,12 +2268,12 @@ function tc_eval_support_candidates(payload_json)
 				corrupted = false,
 				corruptLevel = 0,
 			}
-			grp.gemList[#orig_gems + 1] = test_gem
+			grp.gemList[test_index] = test_gem
 			build.skillsTab:ProcessSocketGroup(grp)
 			_tc_flush()
 
-			local out = build.calcsTab.mainOutput or {}
-			local comb = _tc_num(out.CombinedDPS)
+			local out = _tc_sustained_output()
+			local comb = _tc_combined_dps(out)
 			local tot = _tc_num(out.TotalDPS)
 			local full = _tc_num(out.FullDPS)
 			local bleed = _tc_num(out.BleedDPS)
@@ -1621,10 +2310,11 @@ function tc_eval_support_candidates(payload_json)
 				delta_poison_dps = pois - base_poison,
 				mana_cost = mana,
 				delta_mana_cost = mana - base_mana,
+				delta_life_cost = _tc_num(out.LifeCost) + _tc_cost_per_s(out, "Life") - base_life_cost,
 				delta_spirit_reserved = base_spirit_unres - sp_unres,
 			})
 
-			grp.gemList[#orig_gems + 1] = nil
+			grp.gemList[test_index] = replace_index and orig_gems[replace_index] or nil
 		end
 	end
 
@@ -1640,6 +2330,7 @@ function tc_eval_support_candidates(payload_json)
 			full_dps = base_full,
 			mana_cost = base_mana,
 		},
+		removals = removals,
 		results = results,
 	})
 end
@@ -1648,6 +2339,12 @@ function tc_eval_passive_candidates(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local spec = build.spec
 	local saved_state = spec:CreateUndoState()
+	-- PoB2 keeps the table it is given and wipes it on the next restore, which would lose ascendancy choices.
+	local function restore()
+		local state = copyTable(saved_state, true)
+		state.hashOverrides = copyTable(saved_state.hashOverrides, true)
+		spec:RestoreUndoState(state)
+	end
 	_tc_flush()
 
 	local base_stats = _tc_collect_stats_table()
@@ -1695,11 +2392,11 @@ function tc_eval_passive_candidates(payload_json)
 					})
 				end
 			end
-			spec:RestoreUndoState(saved_state)
+			restore()
 		end
 	end
 
-	spec:RestoreUndoState(saved_state)
+	restore()
 	spec:BuildAllDependsAndPaths()
 	_tc_flush()
 
@@ -1781,6 +2478,181 @@ function tc_eval_unique_candidates(payload_json)
 	})
 end
 
+-- Measure what each rollable mod is worth on this build, per trade site stat, for every equipped item.
+-- Each mod is measured at its middle roll on the equipped item itself, without the item's own roll of that mod.
+-- PoB2's own weighted search uses an empty item, which hides how weapon rolls multiply each other.
+local _tc_query_mods, _tc_trade_helpers
+function tc_trade_weights(payload_json)
+	local args = dkjson.decode(payload_json or "{}") or {}
+	local dps_weight, ehp_weight = args.dps_weight or 1, args.ehp_weight or 0.5
+	_tc_trade_helpers = _tc_trade_helpers or LoadModule("Classes/TradeHelpers")
+	_tc_query_mods = _tc_query_mods or LoadModule("Data/QueryMods")
+	_tc_flush()
+	local calc_func = build.calcsTab:GetMiscCalculator()
+	-- Passives that only raise the first hit would make some mods look better than they are.
+	local first_hit_nodes = _tc_first_hit_passives(build.calcsTab.mainOutput or {})
+	local function calc(override)
+		override.removeNodes = first_hit_nodes
+		return calc_func(override, true)
+	end
+	local base_out = calc({})
+	local main_group = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+	local main_in_full = main_group and main_group.includeInFullDPS
+
+	local function metric(out)
+		local dps = _tc_combined_dps(out)
+		local full = _tc_num(out.FullDPS)
+		if full > 0 and not _tc_shows_average() then
+			-- Full DPS covers the ticked groups, so the main skill is added only when it is not one of them.
+			dps = main_in_full and full or full + dps
+		end
+		return dps, _tc_num(out.TotalEHP)
+	end
+	local base_dps, base_ehp = metric(base_out)
+
+	local function score(out)
+		local dps, ehp = metric(out)
+		local s = 0
+		if base_dps > 0 then s = s + dps_weight * math.min(dps / base_dps, 2) end
+		if base_ehp > 0 and ehp < math.huge then s = s + ehp_weight * math.min(ehp / base_ehp, 2) end
+		return s * 1000
+	end
+
+	-- PoB2 writes "-30% to Fire Resistance" style lines from the trade text.
+	local function mod_line(entry, value)
+		local case = entry.specialCaseData or {}
+		local line = ((value == 1 or value == -1) and case.overrideModLineSingular)
+			or ((value ~= 1 and value ~= -1) and case.overrideModLinePlural)
+			or case.overrideModLine or entry.tradeMod.text
+		if entry.invertOnNegative and value < 0 then
+			line = _tc_trade_helpers.swapInverse(line):gsub("%-#", "#")
+			value = -value
+		end
+		if line:find("+#", 1, true) and value >= 0 then
+			line = line:gsub("#", tostring(value))
+		elseif entry.usePositiveSign and value >= 0 then
+			line = line:gsub("#", "+" .. tostring(value))
+		else
+			line = line:gsub("%+?#", tostring(value))
+		end
+		return (line:gsub("%s*%(Local%)", ""))
+	end
+
+	local targets = {}
+	for slot_name, slot in pairs(build.itemsTab.slots or {}) do
+		local item = slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId]
+		local node_id = tonumber(slot_name:match("^Jewel (%d+)$"))
+		if item and item.base and (not node_id or build.spec.allocNodes[node_id]) then
+			table.insert(targets, { key = slot_name, slot = slot, item = item })
+		end
+	end
+	table.sort(targets, function(a, b) return a.key < b.key end)
+
+	local results = {}
+	for _, t in ipairs(targets) do
+		local item, slot = t.item, t.slot
+		local query_cat, label = _tc_trade_helpers.getTradeCategory(t.key, item)
+		if label == "Jewel" then label = item.jewelRadiusIndex and "RadiusJewel" or "BaseJewel" end
+		local entry_out = {
+			key = t.key,
+			name = item.title or item.name or "",
+			base_name = item.baseName or "",
+			rarity = item.rarity or "",
+			item_type = item.type or "",
+			category = query_cat or "",
+			level_req = _tc_num(item.requirements and item.requirements.level),
+			base_has_implicit = (item.base.implicit and item.base.implicit ~= "") and true or false,
+			corrupted = item.corrupted and true or false,
+			weights = {},
+			rollable = {}, -- every stat this item type can roll, to tell local stats from global ones
+			lines = {},
+		}
+		local w = item.weaponData and item.weaponData[1]
+		if w then
+			entry_out.pdps = _tc_num(w.PhysicalDPS)
+			entry_out.dps = _tc_num(w.TotalDPS)
+		end
+		local a = item.armourData
+		if a then
+			entry_out.armour, entry_out.evasion, entry_out.energy_shield =
+				_tc_num(a.Armour), _tc_num(a.Evasion), _tc_num(a.EnergyShield)
+		end
+
+		local function add_lines(list, kind)
+			for _, ml in ipairs(list or {}) do
+				if item:CheckModLineVariant(ml) then
+					local text = itemLib.formatModLine(ml) and ml.line or ml.line
+					if ml.range and text:find("%(") then text = itemLib.applyRange(text, ml.range, ml.valueScalar) end
+					local hashes, value, negate = _tc_trade_helpers.findTradeHash(text)
+					local ids = {}
+					for _, h in ipairs(hashes or {}) do table.insert(ids, tostring(h)) end
+					table.insert(entry_out.lines, { text = text, kind = ml.rune and "rune" or kind, hashes = ids,
+						value = value and (negate and -value or value) or nil })
+				end
+			end
+		end
+		add_lines(item.implicitModLines, "implicit")
+		add_lines(item.explicitModLines, "explicit")
+
+		if label and item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC" then
+			local test = new("Item"):Item(item:BuildRaw())
+			local own = { Explicit = test.explicitModLines, Implicit = test.implicitModLines }
+			local function score_with(kind, skip, extra)
+				test.explicitModLines, test.implicitModLines = {}, {}
+				for k, list in pairs(own) do
+					local into = k == "Explicit" and test.explicitModLines or test.implicitModLines
+					for n, ml in ipairs(list) do
+						if not (k == kind and skip and skip[n]) then table.insert(into, ml) end
+					end
+				end
+				if extra then table.insert(test.explicitModLines, { line = extra, custom = true }) end
+				test:BuildAndParseRaw()
+				return score(calc({ repSlotName = slot.slotName, repItem = test }))
+			end
+			-- Which of the item's own lines carry each trade stat.
+			local own_lines = { Explicit = {}, Implicit = {} }
+			for k, list in pairs(own) do
+				for n, ml in ipairs(list) do
+					if not ml.rune then
+						for _, h in ipairs((_tc_trade_helpers.findTradeHash(ml.line))) do
+							h = tostring(h)
+							own_lines[k][h] = own_lines[k][h] or {}
+							own_lines[k][h][n] = true
+						end
+					end
+				end
+			end
+			local full_score, seen = score_with(), {}
+			for _, kind in ipairs({ "Explicit", "Implicit" }) do
+				for hash, entry in pairs(_tc_query_mods[kind] or {}) do
+					local range = entry[label]
+					if range and not seen[entry.tradeMod.id] then
+						seen[entry.tradeMod.id] = true
+						table.insert(entry_out.rollable, entry.tradeMod.id)
+						local value = math.ceil((range.max - range.min) * 0.5 + range.min)
+						if value ~= 0 then
+							local skip = own_lines[kind][tostring(hash)]
+							local without = skip and score_with(kind, skip) or full_score
+							local diff = score_with(kind, skip, mod_line(entry, value)) - without
+							if diff > 0.5 then
+								table.insert(entry_out.weights, {
+									id = entry.tradeMod.id, text = entry.tradeMod.text, weight = diff / value, mean = diff,
+								})
+							end
+						end
+					end
+				end
+			end
+			table.sort(entry_out.weights, function(x, y)
+				if x.mean == y.mean then return x.id < y.id end
+				return x.mean > y.mean
+			end)
+		end
+		table.insert(results, entry_out)
+	end
+	return _tc_ok({ items = results, base_dps = base_dps, base_ehp = base_ehp, level = _tc_num(build.characterLevel) })
+end
+
 function tc_dump_game_data(out_json_path)
 	local data = build.data
 	local tree = build.spec.tree
@@ -1789,7 +2661,8 @@ function tc_dump_game_data(out_json_path)
 	local skill_type_names = {}
 	if SkillType then
 		for name, id in pairs(SkillType) do
-			skill_type_names[id] = name
+			-- Some types have two names. Always take the same one.
+			if not skill_type_names[id] or name < skill_type_names[id] then skill_type_names[id] = name end
 		end
 	end
 

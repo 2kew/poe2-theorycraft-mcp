@@ -7,7 +7,7 @@ import re
 import zlib
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 _GUIDE_CODE_RE = re.compile(r"POE2(?:GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)")
@@ -46,6 +46,9 @@ class LevelingStep(BaseModel):
     headline: str
     uncut_picks: list[str] = Field(default_factory=list)
     socket_changes: list[str] = Field(default_factory=list)
+    # What the player actually uses when this step starts, so requirements can be checked against `level`.
+    gem_levels: dict[str, int] = Field(default_factory=dict)
+    gear_bases: list[str] = Field(default_factory=list)
     passive_tip: str = ""
     gear_or_vendor_tip: str = ""
     combat_tip: str = ""
@@ -62,6 +65,17 @@ class ProgressionStageSpec(BaseModel):
     live_stats: dict[str, Any] = Field(default_factory=dict)
     scenarios: dict[str, Any] = Field(default_factory=dict)
     feel_audit: dict[str, Any] = Field(default_factory=dict)
+    # Keyed ordinary / buffed / rotation; each holds dps, skill, variant, enemy, assumptions, method.
+    # dps is null when PoB2 does not model the damage. total_damage (number or [low, high]) is one whole burst combo.
+    damage_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Each entry holds mechanic, source, action, when.
+    mechanic_upkeep: list[dict[str, Any]] = Field(default_factory=list)
+    # Damage PoB2 leaves out. Each entry holds mechanic, effect, handled, counted_in, adds.
+    damage_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    # Filled in by publishing: one trade site search per equipped item, keyed by PoB2 slot name.
+    trade_searches: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # True allows gear that cannot normally be obtained; every rendered output is marked as hypothetical.
+    simulation_only: bool = False
     skills: list[SkillGroupSpec] = Field(default_factory=list)
     leveling_steps: list[LevelingStep] = Field(default_factory=list)
     passive_milestones: list[str] = Field(default_factory=list)
@@ -93,7 +107,7 @@ class BuildGuideSpec(BaseModel):
     base_class: str
     ascendancy: str
     endgame_pivot_ascendancy: str | None = None
-    budget: str = "league_start"
+    budget: str = ""  # blank shows as "not stated"
     playstyle_tags: list[str] = Field(default_factory=list)
     overview: str = ""
     how_to_play: dict[str, Any] = Field(default_factory=dict)
@@ -104,6 +118,16 @@ class BuildGuideSpec(BaseModel):
     stages: list[ProgressionStageSpec] = Field(default_factory=list)
     verification_tests: list[VerificationTest] = Field(default_factory=list)
     author: str = "poe2-theorycraft"
+    # Written by publishing (see guide_preflight); anything supplied by an author is replaced.
+    validation_findings: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("how_to_play")
+    @classmethod
+    def _rotation_text_to_list(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """Some guides give a rotation as one string; renderers and checks expect a list of steps."""
+        return {
+            k: [v] if k in ("mapping", "bossing", "tips") and isinstance(v, (str, dict)) else v for k, v in value.items()
+        }
 
 
 def encode_guide_share_code(spec: BuildGuideSpec) -> str:
@@ -121,12 +145,15 @@ def encode_guide_view_code(spec: BuildGuideSpec) -> str:
     preserving `allocated_node_ids`, `attr_overrides`, stats, skills, gear cards, and easy upgrades.
     """
     from poe2_mcp.tree_layout import extract_pob_allocated_ids, extract_pob_attr_overrides, extract_pob_weapon_sets
+    from poe2_mcp.web_guide import _extract_pob_equipped_items, _load_sorted_base_names
 
     data = spec.model_dump(exclude_none=True)
     for st in data.get("stages", []):
         pob_code = st.get("pob_code") or ""
         ls = st.get("live_stats") or {}
         if isinstance(ls, dict):
+            if pob_code:
+                ls["view_gear"] = _extract_pob_equipped_items(pob_code, _load_sorted_base_names())
             char = ls.get("character") if isinstance(ls.get("character"), dict) else {}
             if pob_code and not char.get("allocated_node_ids"):
                 pob_nodes = extract_pob_allocated_ids(pob_code)
@@ -160,6 +187,9 @@ def format_guide_share_url(spec: BuildGuideSpec, base_url: str = PUBLIC_VIEWER_B
     return f"{root}#{encode_guide_view_code(spec)}"
 
 
+_MAX_GUIDE_BYTES = 20 * 1024 * 1024
+
+
 def decode_guide_share_code(text: str) -> BuildGuideSpec:
     """Extract and decode a POE2GUIDE1: or POE2VIEW1: token from raw code, URL, or chat text."""
     m = _GUIDE_CODE_RE.search((text or "").strip())
@@ -170,7 +200,12 @@ def decode_guide_share_code(text: str) -> BuildGuideSpec:
     if pad:
         token += "=" * pad
     raw = base64.urlsafe_b64decode(token.encode("ascii"))
-    json_bytes = zlib.decompress(raw)
+    stream = zlib.decompressobj()
+    json_bytes = stream.decompress(raw, _MAX_GUIDE_BYTES + 1)
+    if len(json_bytes) > _MAX_GUIDE_BYTES:
+        raise ValueError("This guide code unpacks to more than 20 MiB, so it was not loaded.")
+    if not stream.eof:
+        raise ValueError("This guide code is cut off. Copy the whole code and try again.")
     return BuildGuideSpec.model_validate_json(json_bytes.decode("utf-8"))
 
 

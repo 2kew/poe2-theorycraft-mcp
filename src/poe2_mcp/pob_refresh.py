@@ -293,6 +293,70 @@ def _sanitize_stats(raw: Any) -> dict[str, Any]:
     return out
 
 
+def _plain_mod_text(raw: Any) -> str:
+    """One mod line without the game's ``[Key|Shown text]`` markup."""
+    text = re.sub(r"\[(?:[^\[\]|]*\|)?([^\[\]|]*)\]", r"\1", str(raw or ""))
+    return " ".join(text.split())[:300]
+
+
+def _import_problems(raw: Any) -> tuple[dict[str, Any], list[str]]:
+    """What the live import had to guess or leave out: structured, and as plain warnings."""
+    if not isinstance(raw, dict):
+        return {}, []
+    notes: dict[str, Any] = {}
+    warnings: list[str] = []
+
+    quests = raw.get("quest_rewards")
+    if isinstance(quests, dict):
+        assumed = [
+            {"quest": _plain_mod_text(q.get("quest")), "reward": _plain_mod_text(q.get("reward"))}
+            for q in quests.get("assumed") or [] if isinstance(q, dict)
+        ]
+        unknown = [_plain_mod_text(q) for q in quests.get("unknown_choices") or []]
+        notes["quest_rewards"] = {"assumed_done": assumed, "unknown_choices": unknown}
+        text = "The game's character service did not send the campaign rewards, so they were filled in by level."
+        if assumed:
+            text += " Counted as done: " + "; ".join(f"{q['reward']} from {q['quest']}" for q in assumed) + "."
+        if unknown:
+            text += (
+                " Rewards where the player picks one are NOT counted, because the pick is unknown: "
+                + "; ".join(unknown) + ". Ask the player what they picked before judging resistances, life or charm slots."
+            )
+        warnings.append(text)
+
+    items = [i for i in raw.get("dropped_items") or [] if isinstance(i, dict)]
+    if items:
+        notes["items_not_imported"] = []
+        for item in items:
+            entry = {
+                "slot": _plain_mod_text(item.get("slot")),
+                "name": ", ".join(x for x in (_plain_mod_text(item.get("name")), _plain_mod_text(item.get("base"))) if x),
+                "mods": [_plain_mod_text(m) for m in item.get("mods") or []],
+            }
+            notes["items_not_imported"].append(entry)
+            warnings.append(
+                f"The character wears {entry['name']}, but Path of Building cannot import it, so nothing it gives is in "
+                f"these numbers: {'; '.join(entry['mods']) or 'no mod lines were sent'}."
+            )
+
+    hands = [h for h in raw.get("empty_main_hands") or [] if isinstance(h, dict) and h.get("set") in (1, 2)]
+    if hands:
+        notes["weapon_sets_without_main_hand"] = [
+            {"set": h["set"], "assumed_shared": h.get("filled") is True} for h in hands
+        ]
+        for hand in hands:
+            number = hand["set"]
+            start = f"Weapon Set {number} came through with an off hand but no main hand weapon. "
+            warnings.append(
+                start + f"The main hand weapon of Set {3 - number} was put in both sets, because a weapon worn in both is "
+                "sent only once. If the player holds something else there, equip that instead."
+                if hand.get("filled") is True else
+                start + f"Damage for attacks used on Set {number} is far too low here. Ask the player what they hold "
+                "there and equip it before judging those skills."
+            )
+    return notes, warnings
+
+
 def _sign_in_required_response(
     action: str,
     timestamp: str,
@@ -1152,7 +1216,8 @@ def _run_impl(
             ts,
         )
 
-    return {
+    notes, import_warnings = _import_problems(payload.get("import_notes"))
+    response: dict[str, Any] = {
         "ok": True,
         "action": "refresh",
         "sign_in_required": False,
@@ -1162,6 +1227,10 @@ def _run_impl(
         "timestamp": ts,
         "source": SOURCE_TAG,
     }
+    if import_warnings:
+        response["import_warnings"] = import_warnings
+        response["import_notes"] = notes
+    return response
 
 
 def run(action: str, name: str = "") -> dict[str, Any]:

@@ -121,13 +121,13 @@ def test_published_guide_matches_plan(plan, guide) -> None:
     for st, first, last in ((s1, 1, len(plan.STAGE1_MAIN)), (s2, len(plan.STAGE1_MAIN) + 1, len(plan.MAIN_ORDER))):
         covered: list[int] = []
         for lv in st.leveling_steps:
-            m = re.match(r"Pts? (\d+)(?:–(\d+))? \(", lv.passive_tip)
+            m = re.match(r"Passive points? (\d+)(?:–(\d+))? \(", lv.passive_tip)
             if m:
                 a, b = int(m.group(1)), int(m.group(2) or m.group(1))
                 covered.extend(range(a, b + 1))
                 # every node named in the tip is the node at that point
-                for n in plan.MAIN_ORDER[a - 1: b]:
-                    assert f"({n}" in lv.passive_tip
+                nodes = plan.MAIN_ORDER[a - 1: b]
+                assert lv.passive_tip.split("): ", 1)[1].startswith(", then ".join(plan._node_label(n) for n in nodes) + ". ")
         assert covered == list(range(first, last + 1))
 
     # The rendered tree follows the authored order.
@@ -157,10 +157,10 @@ def test_rendered_outputs_have_no_stale_claims() -> None:
             "Spirit supports like Clarity I",
         ):
             assert stale not in text, stale
-    assert "Pt 8 Dex (21 Dex) before Wind Dancer; Pt 9 Int (21 Int) before Cold Attunement" in md
+    assert "21 Dexterity before Wind Dancer (passive point 8) and 21 Intelligence before Cold Attunement (passive point 9)" in md
     assert "every socketed support adds 5 of its colour" in md.lower()
     assert "130% of base attack speed" in md
-    assert "Before Pt 29 you have 31 Dex" in md
+    assert "Before passive point 29 you have 31 Dex" in md
 
 
 @pytest.fixture(scope="module")

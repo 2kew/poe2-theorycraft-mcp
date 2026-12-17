@@ -12,6 +12,8 @@ Generates:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import shutil
@@ -19,15 +21,20 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp import tree_layout, web_guide
+from poe2_mcp import privacy, tree_layout, web_guide
 from poe2_mcp.config import DB_PATH, GUIDES_DIR, POB2_DIR
-from poe2_mcp.guide_schema import BuildGuideSpec, PUBLIC_VIEWER_BASE_URL, format_guide_share_url
+from poe2_mcp.guide_schema import BuildGuideSpec, PUBLIC_VIEWER_BASE_URL, decode_guide_share_code, encode_guide_share_code, format_guide_share_url
+from poe2_mcp.guide_preflight import build_report, check_private_data, run_preflight
+from poe2_mcp.pob_codec import strip_code_identifiers
+from poe2_mcp.trade_search import TRADE_LEAGUE
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 SHOWCASE_SLUGS = (
     "shadow-dagger-day1-ascendancy1",
     "shadow-assassin-poison-leveling",
 )
+# Opened through their own ?g=<slug> link, not listed on the front page.
+UNLISTED_SLUGS = ("shadow-infiltrator-spectral-impale-dagger",)
 
 
 def _copy_tree_assets(docs_dir: Path) -> list[str]:
@@ -112,6 +119,14 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
         extra = _extra_meta(nid, n)
         dname = str(n.get("name") or "")
         dstats = list(n.get("stats") or [])
+        # Some passives are different for each class: {class: [name, stats, icon]}
+        by_class = {
+            cls: [opt["name"], opt["stats"], _icon_idx(opt)]
+            for cls, opt in (n.get("options") or {}).items()
+            if cls in class_starts and (opt["name"], opt["stats"]) != (dname, dstats)
+        }
+        if by_class:
+            extra = {**(extra or {}), "cls": by_class}
         row: list[Any] = [nid, n["x"], n["y"], n["kind_code"], dname, dstats, ic_idx]
         if extra:
             row.append(extra)
@@ -332,28 +347,44 @@ def _export_item_meta_json(docs_dir: Path) -> dict[str, Any]:
 
 
 def _export_showcase_guides(docs_dir: Path) -> list[dict[str, Any]]:
-    """Copy public showcase guides (no personal characters) into docs/guides/."""
+    """Copy public guides into docs/guides/. A guide with definite errors stops the build, so it cannot go online."""
     g_dir = docs_dir / "guides"
     g_dir.mkdir(parents=True, exist_ok=True)
     featured: list[dict[str, Any]] = []
-    for slug in SHOWCASE_SLUGS:
+    for slug in (*SHOWCASE_SLUGS, *UNLISTED_SLUGS):
         src = GUIDES_DIR / f"{slug}.guide.json"
         if not src.exists():
             continue
         raw = json.loads(src.read_text(encoding="utf-8"))
         spec_dict = raw.get("spec") or raw
         spec = BuildGuideSpec.model_validate(spec_dict)
+        errors = build_report(run_preflight(spec))["errors"]
+        if errors:
+            listed = "\n".join(f"  {e['path']}: {e['message']}" for e in errors)
+            raise SystemExit(f"{slug} has {len(errors)} errors and was not exported. Republish it first.\n{listed}")
+        for st in spec.stages:
+            if strip_code_identifiers(st.pob_code) != st.pob_code:
+                raise SystemExit(f"{slug} still names the owner of a build or carries items it does not use. Republish it with publish_build_guide first.")
+        spec = web_guide.public_copy(spec)
         share_url = format_guide_share_url(spec)
+        # Everything published comes from the spec that was just checked. The file's own share code was not.
+        share_code = encode_guide_share_code(spec)
+        spec_dict = spec.model_dump()
         # Keep showcase JSON lean (strip bloated live_stats.skills/equipment)
         for st in spec_dict.get("stages", []):
             ls = st.get("live_stats") or {}
             if isinstance(ls, dict):
                 for drop_k in ("skills", "equipment", "inferred_base_flags"):
                     ls.pop(drop_k, None)
+        # Last look at exactly what goes online, codes included.
+        if hits := privacy.scan(spec_dict) + [(f["path"], f["message"]) for f in check_private_data(decode_guide_share_code(share_code))]:
+            raise SystemExit(f"{slug} holds personal data and was not exported: {hits}")
         (g_dir / f"{slug}.guide.json").write_text(
-            json.dumps({"share_code": raw.get("share_code", ""), "share_url": share_url, "spec": spec_dict}, separators=(",", ":"), ensure_ascii=False),
+            json.dumps({"share_code": share_code, "share_url": share_url, "spec": spec_dict}, separators=(",", ":"), ensure_ascii=False),
             encoding="utf-8",
         )
+        if slug in UNLISTED_SLUGS:
+            continue
         sc = spec.scorecard or (spec.stages[-1].feel_audit if spec.stages else {})
         featured.append(
             {
@@ -391,12 +422,88 @@ def _extract_guide_markup_html() -> str:
     return m.group(1)
 
 
+# Viewer-only input cleanup. The shared engine in web_guide renders damage profiles, upkeep and check results;
+# the viewer also opens pasted codes that never passed publishing, so it normalizes those fields first.
+_VIEWER_HELPERS_JS = r"""
+  function plainText(v) {
+    if (v === null || v === undefined || typeof v === "boolean") return "";
+    if (Array.isArray(v)) return v.map(plainText).filter(Boolean).join("; ");
+    if (typeof v === "object") return Object.entries(v).map(([k, x]) => k + ": " + plainText(x)).join("; ");
+    return String(v).trim();
+  }
+
+  // Rotations may be one string, a list of strings, or a list of objects limited to certain stages.
+  function normalizeHowToPlay(raw, stages) {
+    const htp = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+    const toSteps = (v) => (Array.isArray(v) ? v : [v]).map(step => {
+      if (!step || typeof step !== "object" || Array.isArray(step)) return plainText(step);
+      const scope = [].concat(step.stages || step.stage || []).map(plainText).filter(Boolean); // an unknown stage hides the step instead of showing it everywhere
+      return { skill: plainText(step.skill), weapon_set: plainText(step.weapon_set), detail: plainText(step.detail), stages: scope, optional: step.optional === true };
+    }).filter(step => typeof step === "string" ? step : (step.skill || step.detail));
+    return {
+      mapping: toSteps(htp.mapping),
+      bossing: toSteps(htp.bossing),
+      tips: (Array.isArray(htp.tips) ? htp.tips : [htp.tips]).map(plainText).filter(Boolean)
+    };
+  }
+
+  // Shared codes can hold any JSON. Coerce the damage, upkeep and check fields to the shapes the guide engine prints,
+  // so an unknown figure stays unknown and a malformed entry cannot break the page.
+  function normalizeStage(raw) {
+    const st = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+    const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+    const profiles = {};
+    ["ordinary", "buffed", "rotation"].forEach(key => {
+      const p = isObj(st.damage_profiles) ? st.damage_profiles[key] : null;
+      if (!isObj(p)) return;
+      profiles[key] = {
+        dps: (typeof p.dps === "number" && isFinite(p.dps) && p.dps > 0) ? p.dps : null,
+        skill: plainText(p.skill),
+        variant: plainText(p.variant),
+        enemy: plainText(p.enemy),
+        assumptions: (Array.isArray(p.assumptions) ? p.assumptions : [p.assumptions]).map(plainText).filter(Boolean),
+        method: plainText(p.method),
+        total_damage: p.total_damage
+      };
+    });
+    const gaps = (Array.isArray(st.damage_gaps) ? st.damage_gaps : []).filter(isObj).map(g => ({
+      mechanic: plainText(g.mechanic) || "Unnamed mechanic",
+      effect: plainText(g.effect),
+      handled: plainText(g.handled),
+      counted_in: plainText(g.counted_in),
+      adds: g.adds
+    }));
+    const upkeep = (Array.isArray(st.mechanic_upkeep) ? st.mechanic_upkeep : []).filter(isObj).map(u => ({
+      mechanic: plainText(u.mechanic) || "Unnamed mechanic",
+      source: plainText(u.source),
+      action: plainText(u.action) || "action not stated",
+      when: plainText(u.when)
+    }));
+    return Object.assign({}, st, { damage_profiles: profiles, mechanic_upkeep: upkeep, damage_gaps: gaps, simulation_only: st.simulation_only === true });
+  }
+
+  function normalizeFindings(raw) {
+    if (raw == null) return [{
+      severity: "warning", path: "guide", message: "This older guide has no validation report. Check gem levels, gear rolls and passive point budgets before following it."
+    }];
+    return (Array.isArray(raw) ? raw : []).filter(f => f && typeof f === "object" && plainText(f.message)).map(f => ({
+      severity: f.severity === "error" ? "error" : "warning",
+      code: plainText(f.code),
+      path: plainText(f.path),
+      message: plainText(f.message),
+      ...(f.player === undefined ? {} : { player: plainText(f.player) })
+    }));
+  }
+"""
+
+
 def _build_index_html(docs_dir: Path) -> Path:
     theme_css = web_guide._THEME_CSS
     shell_css = web_guide._SHELL_FULL_CSS
     extra_css = web_guide._EXTRA_CSS
     guide_markup = _extract_guide_markup_html()
     engine_js = _extract_guide_engine_js()
+    viewer_helpers_js = _VIEWER_HELPERS_JS
 
     viewer_css = """
 .viewer-bar {
@@ -429,6 +536,7 @@ def _build_index_html(docs_dir: Path) -> Path:
   margin: 24px auto;
 }
 .paste-box {
+  box-sizing: border-box;
   width: 100%;
   min-height: 112px;
   background: #090b12;
@@ -488,12 +596,14 @@ def _build_index_html(docs_dir: Path) -> Path:
 
     guide_markup_json = json.dumps(guide_markup)
     base_url_json = json.dumps(PUBLIC_VIEWER_BASE_URL)
+    budget_labels_json = json.dumps(web_guide.BUDGET_LABELS)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="__CSP__">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 {theme_css}
@@ -515,21 +625,24 @@ def _build_index_html(docs_dir: Path) -> Path:
 
 <div id="landingRoot" class="landing-wrap">
   <div class="card hero-card">
-    <h1 class="title" style="margin-bottom:6px;">PoE2 Patch 1.0 Interactive Build Viewer</h1>
+    <h1 class="title" style="margin-bottom:6px;">Path of Exile 2 Build Guides</h1>
     <p class="subtitle" style="margin-bottom:10px;max-width:100%;">
-      Zero-backend shareable viewer for <strong>poe2-theorycraft-mcp</strong>. Open any <code>#POE2VIEW1:</code> / <code>#POE2GUIDE1:</code> link or paste a code from Antigravity, Claude, ChatGPT, or Codex below.
+      What to take, what to wear and which buttons to press, for Patch 1.0. Pick a guide below.
     </p>
-    <textarea id="pasteInput" class="paste-box" placeholder="Paste a POE2GUIDE1:... or POE2VIEW1:... code (or a full agent share message)..."></textarea>
-    <div id="errBanner" class="err-banner"></div>
-    <div class="toolbar">
-      <button type="button" class="btn primary" id="btnOpenPaste">Open Interactive Guide</button>
-      <button type="button" class="btn" id="btnMakeLink">Copy Shareable Public Link</button>
-      <span class="toast" id="landingToast"></span>
-    </div>
   </div>
   <div class="card">
-    <div class="section-title">Featured Patch 1.0 Guides</div>
+    <div class="section-title">Guides</div>
     <div id="featuredGrid" class="featured-grid"></div>
+  </div>
+  <div class="card">
+    <div class="section-title">Open a Guide Someone Sent You</div>
+    <textarea id="pasteInput" class="paste-box" placeholder="Paste the code or the whole message. Codes start with POE2GUIDE1: or POE2VIEW1:"></textarea>
+    <div id="errBanner" class="err-banner"></div>
+    <div class="toolbar">
+      <button type="button" class="btn primary" id="btnOpenPaste">Open Guide</button>
+      <button type="button" class="btn" id="btnMakeLink">Copy Link to This Guide</button>
+      <span class="toast" id="landingToast"></span>
+    </div>
   </div>
 </div>
 
@@ -539,16 +652,8 @@ def _build_index_html(docs_dir: Path) -> Path:
 (function() {{
   const GUIDE_MARKUP_TEMPLATE = {guide_markup_json};
   const PUBLIC_BASE_URL = {base_url_json};
+  const BUDGET_LABELS = {budget_labels_json};
   const CODE_RE = /POE2(GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)/;
-  const RADAR_AXES = [
-    ["clear_speed", "Clear"],
-    ["boss_dps", "Boss"],
-    ["survivability", "Defense"],
-    ["recovery_sustain", "Sustain"],
-    ["button_comfort", "Comfort"],
-    ["budget_accessibility", "Budget"]
-  ];
-
   let cachedTree = null;
   let cachedGems = null;
   let cachedItems = null;
@@ -617,14 +722,20 @@ def _build_index_html(docs_dir: Path) -> Path:
 
   async function encodeCompactViewToken(spec) {{
     const clone = JSON.parse(JSON.stringify(spec));
-    (clone.stages || []).forEach(st => {{
+    for (const st of (clone.stages || [])) {{
+      if (st.pob_code) {{
+        const {{ itemDb }} = await ensureStaticData();
+        const bases = Object.keys(itemDb || {{}}).filter(k => itemDb[k]?.rarity !== "unique").sort((a,b) => b.length-a.length);
+        st.live_stats = st.live_stats || {{}};
+        st.live_stats.view_gear = await decodePobEquippedJs(st.pob_code, bases);
+      }}
       if (st.live_stats && typeof st.live_stats === "object") {{
         delete st.live_stats.skills;
         delete st.live_stats.equipment;
         delete st.live_stats.inferred_base_flags;
       }}
       st.pob_code = "";
-    }});
+    }}
     const deflated = await zlibDeflate(JSON.stringify(clone));
     return "POE2VIEW1:" + bytesToBase64Url(deflated);
   }}
@@ -778,37 +889,6 @@ def _build_index_html(docs_dir: Path) -> Path:
     return {{ treeDb: t, gemDb: g, itemDb: it }};
   }}
 
-  function buildRadarSvg(scores) {{
-    const cx = 160, cy = 110, r = 68, n = RADAR_AXES.length;
-    const rings = [0.25, 0.5, 0.75, 1.0].map(frac => {{
-      const pts = [];
-      for (let i = 0; i < n; i++) {{
-        const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
-        pts.push((cx + r * frac * Math.cos(ang)).toFixed(1) + "," + (cy + r * frac * Math.sin(ang)).toFixed(1));
-      }}
-      return '<polygon points="' + pts.join(" ") + '" fill="none" stroke="var(--border)" stroke-width="1" opacity="0.65"/>';
-    }});
-    const spokes = [], labels = [], dataPts = [], dots = [];
-    RADAR_AXES.forEach(([key, label], i) => {{
-      const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
-      spokes.push('<line x1="' + cx + '" y1="' + cy + '" x2="' + (cx + r * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r * Math.sin(ang)).toFixed(1) + '" stroke="var(--border)" stroke-width="1" opacity="0.65"/>');
-      const val = Number((scores && scores[key] && scores[key].score) || 0);
-      const frac = Math.max(0.05, Math.min(1.0, val / 10.0));
-      const dx = (cx + r * frac * Math.cos(ang)).toFixed(1);
-      const dy = (cy + r * frac * Math.sin(ang)).toFixed(1);
-      dataPts.push(dx + "," + dy);
-      dots.push('<circle cx="' + dx + '" cy="' + dy + '" r="3.5" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"/>');
-      const lx = (cx + (r + 14) * Math.cos(ang)).toFixed(1);
-      const ly = (cy + (r + 16) * Math.sin(ang) + 4).toFixed(1);
-      const anchor = Math.cos(ang) > 0.35 ? "start" : (Math.cos(ang) < -0.35 ? "end" : "middle");
-      labels.push('<text x="' + lx + '" y="' + ly + '" text-anchor="' + anchor + '" fill="var(--foreground)" font-size="11" font-weight="600">' + escHtml(label) + ' ' + val.toFixed(1) + '</text>');
-    }});
-    return '<svg viewBox="0 0 320 220" width="320" height="220" role="img" aria-label="Build feel radar">' +
-      rings.join("") + spokes.join("") +
-      '<polygon points="' + dataPts.join(" ") + '" fill="var(--primary)" fill-opacity="0.22" stroke="var(--primary)" stroke-width="2"/>' +
-      dots.join("") + labels.join("") + '</svg>';
-  }}
-
   function computeConnectedOrder(allocIds, adjMap, startId, prevOrder, authoredOrder, nodeMapById, deferredIds) {{
     const allocSet = new Set(allocIds.map(Number));
     if (!allocSet.size) return [];
@@ -925,7 +1005,15 @@ def _build_index_html(docs_dir: Path) -> Path:
     return order;
   }}
 
-  async function buildTreePayloadForSpec(spec, treeDb) {{
+  async function buildTreePayloadForSpec(spec, fullTree) {{
+    const forClass = part => Object.assign({{}}, part, {{ nodes: (part.nodes || []).map(r => {{
+      const own = r[7] && r[7].cls && r[7].cls[spec.base_class];
+      return own ? [r[0], r[1], r[2], r[3], own[0], own[1], own[2] >= 0 ? own[2] : r[6], r[7]] : r;
+    }}) }});
+    const treeDb = Object.assign({{}}, fullTree, {{
+      main: forClass(fullTree.main),
+      ascendancies: Object.fromEntries(Object.entries(fullTree.ascendancies || {{}}).map(([name, part]) => [name, forClass(part)]))
+    }});
     const mainNodesById = new Map();
     const mainAdjMap = new Map();
     (treeDb.main.nodes || []).forEach(r => {{ mainNodesById.set(r[0], r); mainAdjMap.set(r[0], []); }});
@@ -952,6 +1040,7 @@ def _build_index_html(docs_dir: Path) -> Path:
       }});
     }});
 
+    for (const graph of [mainAdjMap, ascAdjMap]) graph.forEach(ids => ids.sort((a,b) => a-b));
     const classStartId = (treeDb.classStarts || {{}})[spec.base_class] || null;
     const neededAscs = new Set();
     if (spec.ascendancy && spec.ascendancy !== "None") neededAscs.add(spec.ascendancy);
@@ -1079,6 +1168,7 @@ def _build_index_html(docs_dir: Path) -> Path:
     return out;
   }}
 
+{viewer_helpers_js}
   function runGuideEngine(DATA) {{
     {engine_js}
   }}
@@ -1095,7 +1185,7 @@ def _build_index_html(docs_dir: Path) -> Path:
       const sortedBases = Object.keys(itemDb || {{}}).filter(k => (itemDb[k] && itemDb[k].rarity !== "unique")).sort((a, b) => b.length - a.length);
       const equippedByStage = [];
       for (const st of (spec.stages || [])) {{
-        equippedByStage.push(await decodePobEquippedJs(st.pob_code, sortedBases));
+        equippedByStage.push(!st.pob_code && st.live_stats?.view_gear || await decodePobEquippedJs(st.pob_code, sortedBases));
       }}
       const clsSlug = String(spec.base_class || "shadow").toLowerCase().replace(/[^a-z0-9]+/g, "");
       const treeAssets = {{
@@ -1108,25 +1198,6 @@ def _build_index_html(docs_dir: Path) -> Path:
       const shareUrl = explicitShareUrl || (PUBLIC_BASE_URL + "#" + viewToken);
       const shareCode = rawShareCode || viewToken;
       const agentSnippet = "Load this PoE2 " + (spec.patch || "1.0.0") + " build guide ('" + spec.title + "' - " + spec.base_class + "/" + spec.ascendancy + ") via `import_build_guide` so we can track, customize, or simulate it live:\\n" + shareCode;
-
-      const scorecard = spec.scorecard || ((spec.stages && spec.stages.length) ? (spec.stages[spec.stages.length - 1].feel_audit || {{}}) : {{}});
-      const overallScore = Number(scorecard.overall_score || 0);
-      const grade = String(scorecard.grade || "A");
-      const scores = scorecard.scores || {{}};
-      const radarSvg = buildRadarSvg(scores);
-
-      const barsHtml = RADAR_AXES.map(([key, label]) => {{
-        const entry = scores[key] || {{}};
-        const val = Number(entry.score || 0);
-        const pct = Math.max(0, Math.min(100, val * 10));
-        return '<div class="bar-row"><div class="bar-top"><span>' + escHtml(label) + '</span><span>' + val.toFixed(1) + '/10</span></div>' +
-          '<div class="bar-track"><div class="bar-fill" style="width:' + pct.toFixed(1) + '%;"></div></div>' +
-          '<div class="bar-note">' + escHtml(entry.note || "") + '</div></div>';
-      }}).join("");
-
-      const gatesHtml = (scorecard.gates || []).map(g =>
-        '<span class="gate ' + escHtml(g.status || "PASS") + '">[' + escHtml(g.status || "PASS") + '] ' + escHtml(g.category || "") + ': ' + escHtml(g.message || "") + '</span>'
-      ).join("");
 
       const tagsHtml = (spec.playstyle_tags || []).map(t => '<span class="badge">' + escHtml(t) + '</span>').join("");
       const pivotBadge = spec.endgame_pivot_ascendancy ? '<span class="badge accent">Optional Pivot: ' + escHtml(spec.endgame_pivot_ascendancy) + '</span>' : "";
@@ -1142,18 +1213,12 @@ def _build_index_html(docs_dir: Path) -> Path:
         "__SUBTITLE_ESC__": escHtml(spec.subtitle || String(spec.overview || "").slice(0, 160)),
         "__HERO_MECHANIC_HTML__": heroMechHtml,
         "__MAIN_SECTION_TITLE__": mainSecTitle,
-        "__PATCH_ESC__": escHtml(spec.patch || "1.0.0"),
+        "__PATCH_ESC__": escHtml(String(spec.patch || "1.0.0").replace(/^patch\\s+/i, "")),
         "__CLASS_ESC__": escHtml(spec.base_class || ""),
         "__ASC_ESC__": escHtml(spec.ascendancy || ""),
-        "__BUDGET_ESC__": escHtml(spec.budget || "league_start"),
+        "__BUDGET_HTML__": spec.budget ? `<span class="badge">Cost: ${{escHtml(BUDGET_LABELS[String(spec.budget).trim().toLowerCase().replace(/[- ]/g, "_")] || spec.budget)}}</span>` : "",
         "__PIVOT_BADGE__": pivotBadge,
         "__TAGS_HTML__": tagsHtml,
-        "__GRADE_ESC__": escHtml(grade),
-        "__OVERALL_SCORE__": overallScore.toFixed(1),
-        "__RADAR_SVG__": radarSvg,
-        "__BARS_HTML__": barsHtml,
-        "__VERDICT_ESC__": escHtml(scorecard.verdict || ""),
-        "__GATES_HTML__": gatesHtml,
         "__OVERVIEW_ESC__": escHtml(spec.overview || ""),
         "__MECH_LI__": (spec.mechanic_proof || []).map(m => "<li>" + escHtml(m) + "</li>").join(""),
         "__PROS_LI__": (spec.pros || []).map(p => "<li>" + escHtml(p) + "</li>").join(""),
@@ -1171,10 +1236,12 @@ def _build_index_html(docs_dir: Path) -> Path:
         shareCode,
         shareUrl,
         agentSnippet,
-        howToPlay: spec.how_to_play || {{}},
-        tradeLeague: "Conquerors of Wraeclast",
-        stages: spec.stages || [],
+        howToPlay: normalizeHowToPlay(spec.how_to_play, spec.stages),
+        tradeLeague: "{TRADE_LEAGUE}",
+        stages: (spec.stages || []).map(normalizeStage),
+        validationFindings: normalizeFindings(spec.validation_findings),
         verificationTests: spec.verification_tests || [],
+        scorecard: spec.scorecard || null,
         tree: treePayload,
         treeAssets,
         gemMeta,
@@ -1208,7 +1275,7 @@ def _build_index_html(docs_dir: Path) -> Path:
           '<div class="feat-sub">' + escHtml(g.subtitle) + '</div>' +
           '<div class="badges">' +
             '<span class="badge accent">' + escHtml(g.base_class) + ' &rarr; ' + escHtml(g.ascendancy) + '</span>' +
-            '<span class="badge">Feel ' + escHtml(g.grade) + ' (' + escHtml(g.score) + ')</span>' +
+            '<span class="badge">Final version: ' + escHtml(g.grade) + ' (' + escHtml(g.score) + '/10)</span>' +
             '<span class="badge">Patch ' + escHtml(g.patch) + '</span>' +
           '</div>' +
         '</button>'
@@ -1247,7 +1314,7 @@ def _build_index_html(docs_dir: Path) -> Path:
           if (!r.ok) throw new Error("Guide '" + slug + "' not found");
           return r.json();
         }});
-        await mountGuide(payload.spec || payload, payload.share_code || "", payload.share_url || window.location.href);
+        await mountGuide(payload.spec || payload, payload.share_code || "", PUBLIC_BASE_URL + "?g=" + slug);
         return;
       }} catch (e) {{
         document.getElementById("loadingBox").style.display = "none";
@@ -1313,6 +1380,15 @@ def _build_index_html(docs_dir: Path) -> Path:
 </body>
 </html>
 """
+    # Only this page's own script may run, so nothing hidden in a shared guide can. Browsers hash it with plain line ends.
+    script = html_doc[html_doc.index("<script>") + len("<script>") : html_doc.rindex("</script>")].replace("\r\n", "\n")
+    own = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+    html_doc = html_doc.replace(
+        "__CSP__",
+        f"default-src 'none'; script-src 'sha256-{own}'; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; "
+        "connect-src 'self'; base-uri 'none'; form-action 'none'",
+        1,
+    )
     out_path = docs_dir / "index.html"
     out_path.write_text(html_doc, encoding="utf-8")
     return out_path

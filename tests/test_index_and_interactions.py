@@ -78,6 +78,14 @@ def test_synergies_loops_stacks_and_pivots() -> None:
         assert stacks["total_matches"] > 20
         assert len(stacks["top_stack_pieces"]) > 0
 
+        # One passive is Crashing Wave for a Monk and Assassinate (Critical Damage) for a Shadow.
+        def crit(class_name: str) -> set[str]:
+            found = interactions.find_scaling_stacks(conn, "crit", class_name=class_name, limit=2000)["top_stack_pieces"]
+            return {m["name"] for m in found}
+
+        assert "Assassinate" in crit("Assassin") and "Crashing Wave" not in crit("Assassin")
+        assert "Assassinate" not in crit("Monk")
+
         piv_shadow = interactions.suggest_pivots(conn, "Shadow", level=93, budget="mid")
         assert piv_shadow["class"] == "Shadow"
         assert len(piv_shadow["pivots"]) == 2

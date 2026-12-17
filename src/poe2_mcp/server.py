@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
-from poe2_mcp import build_planner, combat_sim, datamine, db, feel_audit, guides, interactions, ledger, mechanic_sandbox, optimizer, profiles, saved_builds, web_guide
+from poe2_mcp import build_planner, combat_sim, damage_coverage, datamine, db, feel_audit, guide_preflight, guides, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, web_guide
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, GUIDES_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import get_pob_client
@@ -22,21 +25,97 @@ Always ground every gem, unique, passive node, ascendancy, anoint recipe, Spirit
 4. Do not start game-file extraction when refreshing or simulating a build.
 5. Build and verify characters live in Path of Building 2 (`create_build`, `equip_item`, `set_skill_setup`, `modify_passives`, `set_config`, `get_build_stats`).
 6. Check `optimize_supports`, `optimize_passives`, `rank_uniques_for_slot`, and `simulate_combat_loop` to verify sustain, ICDs, Spirit >= 0, resists, and max hit taken.
-7. Check `query_mechanics_ledger` before assuming hidden server interactions; audit any PoB2 blind spots with `audit_unparsed_mods`, model unimplemented mechanics explicitly via `simulate_mechanic_hypothesis` / `set_custom_mods` / `apply_ledger_overrides` (clearly separating `[PoB2 Floor]` vs `[Hypothesis]` vs `[In-Game Confirmed]`), and persist confirmed or busted findings via `record_mechanic_finding`.
-8. Score every build stage with `audit_build_feel` and publish scannable, player-first interactive guides + `POE2GUIDE1:` share codes using `publish_build_guide` (and load any shared `POE2GUIDE1:` code using `import_build_guide`). Every guide MUST include a clear, descriptive `title` and a punchy 1–2 sentence `core_mechanic` explaining the main pack-clear & boss-kill loop right at the top hero card. Keep guide copy ~80% shorter than technical reports: focus strictly on what to equip, what stats to look for, exact skill & support priority order, and `easy_upgrades`. ONLY populate `leveling_steps` on campaign/leveling stages (`stage_type` containing `campaign`/`level`/`act`) — NEVER put leveling-step checklists or "Stage 1/2" boilerplate on `maps`/`endgame` guides (use `easy_upgrades` + `gear_priorities` instead).
+7. **The DPS number is not the whole build.** PoB2 silently skips many effects. After choosing the main skill, read `damage_not_counted` in `get_build_stats`: it is the damage the number leaves out, and `counted_but_has_no_effect` is damage to remove. Look up each mechanic with `explain_keywords` before you describe or calculate it, and never infer a rule from a keyword's name. Estimate what matters (`estimate_impale_combo` for Impale, `simulate_mechanic_hypothesis` otherwise), and do not drop a skill, support or item only because PoB2 shows no gain for it: see `unmeasured_supports` in `optimize_supports`. Every mechanic listed must appear in the stage's `damage_gaps` or publishing is refused.
+   Also check `query_mechanics_ledger` before assuming hidden server interactions; audit any PoB2 blind spots with `audit_unparsed_mods`, model unimplemented mechanics explicitly via `simulate_mechanic_hypothesis` / `set_custom_mods` / `apply_ledger_overrides` (clearly separating `[PoB2 Floor]` vs `[Hypothesis]` vs `[In-Game Confirmed]`), and persist confirmed or busted findings via `record_mechanic_finding`.
+8. Score every build stage with `audit_build_feel` and publish scannable, player-first interactive guides + `POE2GUIDE1:` share codes. Guide workflow: `get_guide_template` -> fill it in -> `validate_build_guide` until `ok` is true -> `publish_build_guide`. Publishing refuses definite errors and returns `repair_steps`. Put every damage number in `damage_profiles` (ordinary/buffed/rotation) with its skill, variant, enemy, assumptions and method, use null with a method that says so when PoB2 does not model it (endgame stages need all three), list what keeps decisive conditions active in `mechanic_upkeep`, and answer every `damage_not_counted` mechanic in `damage_gaps`. Set `gem_levels` and `gear_bases` on each leveling step. Gear that cannot normally be obtained needs `simulation_only: true` on its stage (load any shared `POE2GUIDE1:` code using `import_build_guide`). Accepted `stage_type` values: `campaign_early`, `campaign_late`, `early_maps`, `endgame`, `pinnacle`. Every guide MUST include a clear, descriptive `title` and a punchy 1–2 sentence `core_mechanic` explaining the main pack-clear & boss-kill loop right at the top hero card. Keep guide copy ~80% shorter than technical reports: focus strictly on what to equip, what stats to look for, exact skill & support priority order, and `easy_upgrades`. ONLY populate `leveling_steps` on campaign/leveling stages (`campaign_early`/`campaign_late`) — NEVER put leveling-step checklists or "Stage 1/2" boilerplate on maps or endgame stages (use `easy_upgrades` + `gear_priorities` instead).
 9. For the user's own PoE2 characters, keep live background PoB2 refresh separate from local saved snapshots:
    - Refresh live characters on request using `refresh_pob_character` (with `pob_status` and `list_pob_characters` as needed). Only prompt the user to sign in (or call `pob_login`) when a tool returns `sign_in_required`.
    - Never assume a saved build (`list_saved_builds`, `simulate_saved_build`) is live character data; saved builds are local XML snapshots with a UTC modified timestamp (`source="saved_snapshot"`, `is_live=false`), and `simulate_saved_build` re-reads the file from disk into a fresh `build_id` on every call."""
 
-mcp = MCPServer("poe2-theorycraft", instructions=INSTRUCTIONS)
+# Bad input and PoB2 worker errors: the message tells the model what to correct.
+_EXPLAINED_ERRORS = (ValueError, KeyError, RuntimeError, TimeoutError, FileNotFoundError)
+
+
+class _ExplainingServer(MCPServer):
+    """The SDK hides the text of every exception but ToolError, so a model would see only "Error executing tool equip_item"."""
+
+    def tool(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        register = super().tool(*args, **kwargs)
+
+        def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+            @functools.wraps(fn)
+            def explained(*a: Any, **kw: Any) -> Any:
+                try:
+                    return fn(*a, **kw)
+                except _EXPLAINED_ERRORS as exc:
+                    text = f"missing {exc}" if isinstance(exc, KeyError) else str(exc)
+                    raise ToolError(text or type(exc).__name__) from exc
+
+            register(explained)
+            return fn
+
+        return decorate
+
+
+mcp = _ExplainingServer("poe2-theorycraft", instructions=INSTRUCTIONS)
+
+
+_GEM_KEYS = {"name", "gem_id", "variant_id", "level", "quality", "count", "enabled", "stat_set_index", "skill_part", "stage_count"}
 
 
 def _conn() -> sqlite3.Connection:
     return db.connect_db()
 
 
-def _compact_stats(stats: dict[str, Any], include_node_ids: bool = False) -> dict[str, Any]:
-    return saved_builds.compact_stats(stats, include_node_ids=include_node_ids)
+def _compact_stats(stats: dict[str, Any], include_node_ids: bool = False, include_item_mods: bool = False) -> dict[str, Any]:
+    return saved_builds.compact_stats(stats, include_node_ids=include_node_ids, include_item_mods=include_item_mods)
+
+
+def _with_gem_levels(gems: list[Any], char_level: int) -> list[Any]:
+    """Give skill gems without a level the highest one the character can use. PoB2 would assume level 20 for everyone."""
+    out = []
+    for gem in gems:
+        spec = {"name": gem} if isinstance(gem, str) else dict(gem)
+        if not spec.get("level") and (best := progression_validation.best_gem_level(str(spec.get("name") or ""), char_level)):
+            gem = {**spec, "level": min(best, 20)}
+        out.append(gem)
+    return out
+
+
+def _ranking_caution(build_id: str) -> str | None:
+    """Rankings use PoB2's DPS. Say so when that leaves out a mechanic this build is made of."""
+    missing = [g["mechanic"] for g in damage_coverage.for_build(get_pob_client(), build_id).get("mechanics") or [] if g["needs_answer"]]
+    if not missing:
+        return None
+    check = " Re-measure your top picks with estimate_impale_combo before recommending them." if "Impale" in missing else " Check your top picks against that before recommending them."
+    return f"PoB2's DPS leaves out {', '.join(missing)} on this build, so this ranking can be wrong for the real damage.{check}"
+
+
+def _pick_main_skill(build_id: str) -> list[dict[str, Any]]:
+    """Measure every skill of an imported character and select the strongest one. PoB2 just selects the first it finds."""
+    client = get_pob_client()
+    work = client.call("clone_build", source_build_id=build_id)["build_id"]
+    rows: list[dict[str, Any]] = []
+
+    def select(target: str, group: dict[str, Any]) -> dict[str, Any]:
+        gems = [{k: v for k, v in g.items() if k in _GEM_KEYS and v is not None} for g in group["gems"]]
+        return client.call(
+            "set_skill_group", build_id=target, group_index=group["index"], gems=gems, label=group.get("label") or "",
+            set_as_main=True, include_in_full_dps=bool(group.get("include_in_full_dps")), main_active_skill=group.get("main_active_skill") or 1,
+        )["stats"]  # fmt: skip
+
+    try:
+        groups = [g for g in client.call("get_stats", build_id=work)["stats"]["skills"] if g.get("enabled", True) and (g.get("gems") or [{}])[0].get("gem_id")]
+        for group in groups:
+            offense = select(work, group)["offense"]
+            if (offense.get("combined_dps") or 0) > 0:
+                rows.append({"skill": group["gems"][0]["name"], "group_index": group["index"], "combined_dps": round(offense["combined_dps"])})
+        rows.sort(key=lambda r: -r["combined_dps"])
+        if rows:
+            select(build_id, next(g for g in groups if g["index"] == rows[0]["group_index"]))
+    finally:
+        client.call("delete_session", build_id=work)
+    return rows
 
 
 @atexit.register
@@ -74,9 +153,13 @@ def search_gems(
     limit: int = 20,
     include_unavailable: bool = False,
 ) -> list[dict[str, Any]]:
-    """Search live PoE2 skill, support, buff, and meta gems (excludes retired/unavailable supports by default)."""
+    """Search live PoE2 gems (retired gems excluded by default). Use crafting_level for cutting gems
+    where available. `usable_from_character_level` is the earliest level at which a player can use the gem at all.
+    gem_tier is the PoB tier (0 if unspecified), distinct from natural_max_level.
+    gem_type: 'Support', or 'Active' for every non-support gem, or one kind such as 'Attack', 'Spell', 'Buff', 'Minion',
+    'Warcry', 'Totem' or 'Mark'."""
     with _conn() as conn:
-        return db.search_gems(
+        rows = db.search_gems(
             conn,
             query=query,
             gem_type=gem_type,
@@ -84,6 +167,14 @@ def search_gems(
             limit=min(limit, 50),
             include_unavailable=include_unavailable,
         )
+    for row in rows:
+        if (level := progression_validation.usable_from_level(row["name"])) is not None:
+            row["usable_from_character_level"] = level
+        # Tier 0 means no uncut gem becomes it. Some names (Spark, Unleash) have a granted version next to the normal gem.
+        if row.get("gem_type") != "Support" and not row.get("gem_tier") and not row.get("is_lineage"):
+            row["availability"] = "granted_only"
+            row["note"] = "No uncut gem becomes this skill. An item, passive or other gem has to grant it."
+    return rows
 
 
 @mcp.tool()
@@ -105,7 +196,8 @@ def search_passives(
     limit: int = 25,
     class_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Search passive tree nodes (filter optionally by node_type='Keystone'|'Notable'|'Socket', ascendancy, or switchable class_name)."""
+    """Search passives by node_type, ascendancy or class_name. class_name accepts a class or ascendancy.
+    Unknown names are rejected. matched_class_variants identifies matching versions of a shared node."""
     with _conn() as conn:
         return db.search_passives(
             conn,
@@ -123,11 +215,15 @@ def search_bases_and_runes(
     kind: str = "all",
     slot_or_type: str | None = None,
     limit: int = 20,
+    max_level: int | None = None,
 ) -> dict[str, Any]:
-    """Search PoE2 item bases and Runes / Soul Cores (`kind`: 'all', 'bases', or 'runes')."""
+    """Search PoE2 item bases and Runes / Soul Cores (`kind`: 'all', 'bases', or 'runes').
+
+    Bases are listed from the highest level requirement down. For a leveling character pass `max_level` with the character
+    level, e.g. slot_or_type='bow', max_level=14."""
     with _conn() as conn:
         return db.search_bases_and_runes(
-            conn, query=query, kind=kind, slot_or_type=slot_or_type, limit=min(limit, 50)
+            conn, query=query, kind=kind, slot_or_type=slot_or_type, limit=min(limit, 50), max_level=max_level
         )
 
 
@@ -282,8 +378,21 @@ def list_pob_characters() -> dict[str, Any]:
 
 @mcp.tool()
 def refresh_pob_character(name: str) -> dict[str, Any]:
-    """Refresh a live PoE2 character on request via isolated background Path of Building (PoE2) and return compact stats."""
-    return saved_builds.run_pob_refresh_action("refresh", name=name)
+    """Refresh a live PoE2 character on request via isolated background Path of Building (PoE2) and return compact stats.
+
+    Read `import_warnings` first: it lists what the import had to assume or could not bring in (campaign rewards,
+    granted items, a weapon worn in both sets). Tell the player about them before you judge the numbers.
+    `equipment` lists every item with its stats, so name the weakest piece and the stat to replace. `skill_dps` is PoB2's
+    sustained DPS for each skill; the strongest one is selected as the main skill.
+    """
+    res = saved_builds.run_pob_refresh_action("refresh", name=name)
+    if res.get("ok") and res.get("build_id"):
+        try:
+            res["skill_dps"] = _pick_main_skill(res["build_id"])
+        except (RuntimeError, TimeoutError, KeyError):
+            return res  # The character itself came in; only the ranking is missing.
+        res["stats"] = _compact_stats(get_pob_client().call("get_stats", build_id=res["build_id"])["stats"], include_item_mods=True)
+    return res
 
 
 @mcp.tool()
@@ -321,11 +430,22 @@ def modify_passives(
     dealloc_nodes: list[int | str] | None = None,
     attr_switches: dict[str, str | int] | None = None,
     weapon_set: int = 0,
+    passive_choices: dict[str, str | int] | None = None,
 ) -> dict[str, Any]:
-    """Allocate or deallocate passive nodes (by ID or exact name; auto-paths shortest route) and switch Attribute travel nodes ('str'|'dex'|'int')."""
+    """Allocate or deallocate passive nodes (by ID or exact name; auto-paths shortest route) and switch Attribute travel nodes.
+
+    `attr_switches` maps the ID of an allocated Attribute node to 'str', 'dex' or 'int', e.g. {"55342": "dex"}. Entries that
+    cannot be applied are listed in the returned stats' `warnings`.
+    `passive_choices` picks the option of a passive that offers several, by node name or ID, e.g.
+    {"Lessons in War": "Brinerot"} or {"Brew Concoction": "Fulminating Concoction"}. Without it the first option is used.
+    `points_spent` is the net change, including the travel nodes on the way to a distant passive.
+    To follow an `optimize_passives` row, pass its name here. Attribute nodes on the way give Strength until you switch them.
+    """
     with _conn() as conn:
         alloc_ids = db.resolve_passive_ids(conn, alloc_nodes or [])
         dealloc_ids = db.resolve_passive_ids(conn, dealloc_nodes or [])
+        choices = {str(db.resolve_passive_ids(conn, [node])[0]): pick for node, pick in (passive_choices or {}).items()}
+    before = get_pob_client().call("get_stats", build_id=build_id)["stats"]["character"]
     res = get_pob_client().call(
         "modify_passives",
         build_id=build_id,
@@ -333,8 +453,23 @@ def modify_passives(
         dealloc_ids=dealloc_ids,
         attr_switches=attr_switches or {},
         weapon_set=weapon_set,
+        passive_choices=choices,
     )
-    return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+    after = res["stats"]["character"]
+    spent = {
+        kind: int(after.get(f"{kind}_points_used") or 0) - int(before.get(f"{kind}_points_used") or 0)
+        for kind in ("passive", "ascendancy")
+    }
+    out = {"build_id": res["build_id"], "points_spent": spent, "stats": _compact_stats(res["stats"])}
+    if (asc := int(after.get("ascendancy_points_used") or 0)) > optimizer.MAX_ASCENDANCY_POINTS:
+        out["ascendancy_over_budget"] = f"{asc} ascendancy points are used, but a character gets {optimizer.MAX_ASCENDANCY_POINTS}. Remove {asc - optimizer.MAX_ASCENDANCY_POINTS}."
+    used, level = int(after.get("passive_points_used") or 0), int(after.get("level") or 0)
+    if level and used > (most := progression_validation.most_passive_points(level)):
+        out["over_budget"] = (
+            f"{used} passives are allocated, but a level {level} character has at most {most} points with every campaign quest done. "
+            "Remove some, unless the difference is passives that only one weapon set uses or extra points from an item."
+        )
+    return out
 
 
 @mcp.tool()
@@ -342,38 +477,82 @@ def set_skill_setup(
     build_id: str,
     gems: list[dict[str, Any] | str] | None = None,
     group_index: int | None = None,
-    label: str = "",
+    label: str | None = None,
     slot: str | None = None,
     set_as_main: bool = True,
-    include_in_full_dps: bool = False,
-    weapon_set: int = 0,
-    main_active_skill: int = 1,
+    include_in_full_dps: bool | None = None,
+    weapon_set: int | None = None,
+    main_active_skill: int | None = None,
     stat_set_index: int | str | None = None,
     skill_part: int | None = None,
     remove: bool = False,
 ) -> dict[str, Any]:
-    """Add, update, or remove a socket group (`gems`: list of names or {'name', 'gem_id', 'variant_id', 'level', 'quality', 'count', 'enabled', 'stat_set_index', 'skill_part'})."""
+    """Add, update, or remove a socket group. Omit `group_index` to add one; the reply's `group_index` is where it ended up.
+    When you change an existing group, everything you leave out (gems, label, weapon set, Full DPS) stays as it is.
+    `level` is the gem level, not the character level. Leave it out to get the highest one this character can use.
+    To support a skill granted by an item or passive, pass that skill's current group_index with the skill first (`gems`: list of names or {'name', 'gem_id', 'variant_id', 'level', 'quality', 'count', 'enabled', 'stat_set_index', 'skill_part', 'stage_count'}). `stage_count` sets how many stages a held skill is released at."""
+    known = _GEM_KEYS
+    unknown = sorted({k for g in gems or [] if isinstance(g, dict) for k in g} - known)
+    if unknown:
+        return {
+            "ok": False,
+            "error": "unknown_gem_key",
+            "message": f"Unknown gem key(s): {', '.join(unknown)}. Use: {', '.join(sorted(known))}. Nothing was changed.",
+        }
     client = get_pob_client()
     if remove:
         if group_index is None:
             raise ValueError("group_index is required when remove=True.")
         res = client.call("remove_skill_group", build_id=build_id, group_index=group_index)
     else:
+        groups = client.call("get_stats", build_id=build_id)["stats"].get("skills", []) if group_index is not None else []
+        current = next((g for g in groups if g["index"] == group_index), None)
+        if gems is None:
+            if current is None:
+                raise ValueError("Pass `gems`, or the `group_index` of an existing group to change its other settings.")
+            replaced = {k for k, v in (("stat_set_index", stat_set_index), ("skill_part", skill_part)) if v is not None}
+            gems = [
+                {k: v for k, v in g.items() if k in known and v is not None and not (k in replaced and not g.get("support"))}
+                for g in current["gems"]
+            ]
+        if current:
+            label = current.get("label") if label is None else label
+            include_in_full_dps = current.get("include_in_full_dps") if include_in_full_dps is None else include_in_full_dps
+            main_active_skill = current.get("main_active_skill") if main_active_skill is None else main_active_skill
+        char_level = int(client.call("get_stats", build_id=build_id)["stats"]["character"].get("level") or 0)
+        gems = _with_gem_levels(gems, char_level)
         res = client.call(
             "set_skill_group",
             build_id=build_id,
             group_index=group_index,
-            gems=gems or [],
-            label=label,
+            gems=gems,
+            label=label or "",
             slot=slot,
             set_as_main=set_as_main,
-            include_in_full_dps=include_in_full_dps,
+            include_in_full_dps=bool(include_in_full_dps),
             weapon_set=weapon_set,
-            main_active_skill=main_active_skill,
+            main_active_skill=main_active_skill or 1,
             stat_set_index=stat_set_index,
             skill_part=skill_part,
         )
-    return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+    out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+    if res["stats"].get("group_index"):
+        out["group_index"] = res["stats"]["group_index"]
+    if res["stats"].get("used_granted_group"):
+        out["note"] = "An item or passive already grants this skill, so its own group was changed instead of adding a second copy."
+    level = int((res["stats"].get("character") or {}).get("level") or 0)
+    names = [str(g.get("name") or "") if isinstance(g, dict) else str(g) for g in gems or []]
+    early = [f"{n} (level {need})" for n in names if level and (need := progression_validation.usable_from_level(n)) and need > level]
+    too_high = [
+        f"{g['name']} level {g['level']} (highest is {best})"
+        for g in gems or []
+        if isinstance(g, dict) and g.get("level") and (best := progression_validation.best_gem_level(str(g.get("name") or ""), level)) and int(g["level"]) > best
+    ]
+    if too_high:
+        out["gem_levels_too_high"] = f"A character at level {level} cannot use: {', '.join(too_high)}. `level` means gem level here."
+    if early:
+        out["too_early"] = f"A level {level} character cannot use these yet, whatever gem level you set: {', '.join(early)}. Pick others for this stage."
+    return out
 
 
 @mcp.tool()
@@ -385,6 +564,8 @@ def evaluate_build_scenarios(
     ambush_stat_set: int | str | None = "Ambushing",
 ) -> dict[str, Any]:
     """Evaluate Mapping, Sustained Boss, and secondary/Ambush stat sets on an isolated clone using accurate campaign QuestRewards."""
+    if rejected := _config_problems(build_id, mapping_config, boss_config):
+        return rejected
     return profiles.evaluate_build_scenarios(
         get_pob_client(),
         build_id=build_id,
@@ -402,9 +583,16 @@ def equip_item(
     raw_text: str = "",
     unique_name: str = "",
     unequip: bool = False,
+    simulation_only: bool = False,
 ) -> dict[str, Any]:
-    """Equip a rare/custom item (`raw_text`), equip a Patch 1.0 unique by `unique_name`, or unequip `slot_name`."""
+    """Equip a rare/custom item (`raw_text`), equip a Patch 1.0 unique by `unique_name`, or unequip `slot_name`.
+
+    A `raw_text` item is checked first and returned as `item_validation`. Gear with impossible rolls, too many affixes
+    or mods its base cannot have is not equipped; each finding says what the limit is. Pass `simulation_only=True` to
+    test it anyway. Guides refuse such gear unless the stage sets `simulation_only`.
+    """
     client = get_pob_client()
+    item_validation: dict[str, Any] | None = None
     if unequip:
         if not slot_name:
             raise ValueError("slot_name is required when unequip=True.")
@@ -419,8 +607,32 @@ def equip_item(
             item_raw = u["raw_text"]
             if not slot_name:
                 slot_name = u["slot"]
+        if raw_text:
+            item_validation = guide_preflight.validate_raw_item(raw_text)
+            if item_validation["obtainable"] is False and not simulation_only:
+                item_validation["note"] = "Correct the lines in `findings`, or pass simulation_only=True to test impossible gear."
+                return {"build_id": build_id, "equipped": False, "item_validation": item_validation}
         res = client.call("equip_item", build_id=build_id, raw_text=item_raw, slot_name=slot_name)
-    return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+    out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+    if not unequip:
+        out["equipped_slot"] = res["stats"].get("equipped_slot")
+        if old := res["stats"].get("replaced_item"):
+            out["replaced_item"] = old
+    if item_validation is not None:
+        out["item_validation"] = item_validation
+    return out
+
+
+def _config_problems(build_id: str, *configs: dict[str, Any] | None) -> dict[str, Any] | None:
+    """An error reply when PoB2 would ignore any of these config inputs, else None."""
+    given = [c for c in configs if c]
+    if not given:
+        return None
+    options = get_pob_client().call("config_options", build_id=build_id)["options"]
+    problems = [p for c in given for p in profiles.check_config_inputs(c, options)]
+    if not problems:
+        return None
+    return {"ok": False, "error": "invalid_config_input", "message": " ".join(problems) + " Nothing was changed."}
 
 
 @mcp.tool()
@@ -428,7 +640,12 @@ def set_config(
     build_id: str,
     config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Set PoB2 Config tab inputs (e.g. enemyIsBoss='Pinnacle', conditionCritRecently=True, useFrenzyCharges=True, customMods='...')."""
+    """Set PoB2 Config tab inputs (e.g. enemyIsBoss='Pinnacle', conditionCritRecently=True, useFrenzyCharges=True, multiplierRage=30).
+
+    Unknown names or values are rejected with suggestions and nothing is changed. Pass null to reset an input.
+    """
+    if rejected := _config_problems(build_id, config):
+        return rejected
     res = get_pob_client().call("set_config", build_id=build_id, config=config)
     return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
 
@@ -437,10 +654,56 @@ def set_config(
 def get_build_stats(
     build_id: str,
     include_allocated_node_ids: bool = False,
+    include_item_mods: bool = False,
 ) -> dict[str, Any]:
-    """Return full PoB2 offense, defense, Spirit, EHP, max hit, resistances, skills, gear, and warnings."""
-    res = get_pob_client().call("get_stats", build_id=build_id)
-    return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"], include_node_ids=include_allocated_node_ids)}
+    """Return full PoB2 offense, defense, Spirit, EHP, max hit, resistances, skills, gear, and warnings.
+
+    Skill entries leave out default values: a gem without `enabled`, `quality` or `count` is enabled, has 0 quality and
+    counts once. `include_item_mods` adds the stats on every equipped item.
+
+    `damage_not_counted` lists the damage PoB2 leaves out of the DPS shown, by mechanic. Read it before quoting or
+    comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove."""
+    client = get_pob_client()
+    res = client.call("audit_unparsed_mods", build_id=build_id)  # carries the stats too, so PoB2 calculates once
+    out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"], include_node_ids=include_allocated_node_ids, include_item_mods=include_item_mods)}
+    missing = damage_coverage.summarize(res)
+    if missing:
+        out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing}
+    return out
+
+
+@mcp.tool()
+def explain_keywords(terms: list[str]) -> dict[str, Any]:
+    """The game's own definition of each keyword (e.g. Impale, Spectral Impale, Neurotoxin, Surpassing Chance, Pre-mitigation Damage).
+
+    Use it before describing or calculating any mechanic. Names mislead: Neurotoxin deals no damage itself, it paralyses and adds 20% Chaos damage taken.
+    `related` names further keywords the rule depends on; terms the game does not define come back with close matches."""
+    return keywords.explain(terms)
+
+
+@mcp.tool()
+def estimate_impale_combo(
+    build_id: str,
+    impale_group: int,
+    extract_group: int,
+    impale_weapon_set: int = 1,
+    extract_weapon_set: int = 2,
+    impales_extracted: float | None = None,
+) -> dict[str, Any]:
+    """Estimate stacking Impales with one skill and ripping them out with another, which PoB2 leaves out entirely.
+
+    Groups are skill `index` values from get_build_stats. Returns damage per combo (not DPS) for one use, half the stack
+    and the whole stack: weapon hits, extracted Impales, explosions and the Poison they feed. It is an estimate from the
+    game's rules, not a PoB2 result, so say so in the guide."""
+    return impale.estimate_impale_combo(
+        get_pob_client(),
+        build_id=build_id,
+        impale_group=impale_group,
+        extract_group=extract_group,
+        impale_weapon_set=impale_weapon_set,
+        extract_weapon_set=extract_weapon_set,
+        impales_extracted=impales_extracted,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -451,7 +714,7 @@ def get_build_stats(
 @mcp.tool()
 def optimize_supports(
     build_id: str,
-    group_index: int = 1,
+    group_index: int | None = None,
     objective: str = "combined_dps",
     top_n: int = 10,
     enforce_unique_supports: bool = True,
@@ -463,12 +726,18 @@ def optimize_supports(
 ) -> dict[str, Any]:
     """Rank compatible PoE2 support gems via live PoB2 simulation; set `fill_slots=5` to greedily build a full link.
 
+    Without `group_index` the build's main skill is used. If its support sockets are full, candidates are measured as
+    swaps for the weakest current support (`replaces`), and `current_supports` shows what each one is worth.
     Every compatible support is evaluated unless `max_candidates` is set. Use `progression_profile`
     (e.g. `act1_end`) or `max_support_tier` to keep campaign picks to obtainable Uncut Support tiers,
     and `max_mana_cost` to reject links whose per-use mana cost exceeds your budget.
+    Supports that block the skill between uses (Hit and Run, Combo Finisher) are listed in `usage_limited_supports`,
+    not ranked, because PoB2 ignores the block.
+    `unmeasured_supports` have a damage effect PoB2 ignores, so a low rank says nothing about them. Judge them by their text.
+    A missing `delta_*` is 0. Check warnings, fill_stop_reason and link_alternatives for shorter links and skill limitations.
     """
     with _conn() as conn:
-        return optimizer.optimize_supports(
+        res = optimizer.optimize_supports(
             get_pob_client(),
             conn,
             build_id=build_id,
@@ -482,6 +751,17 @@ def optimize_supports(
             progression_profile=progression_profile,
             max_mana_cost=max_mana_cost,
         )
+    for key in ("top_supports", "recommended_added_links"):
+        rows = res.get(key) or []
+        for row in rows:
+            row.pop("gem_id", None)
+            for name in [k for k, v in row.items() if k.startswith("delta_") and not v and k != "delta_combined_dps"]:
+                del row[name]
+        if rows:
+            res[key] = saved_builds.rounded(rows)
+    if caution := _ranking_caution(build_id):
+        res["caution"] = caution
+    return res
 
 
 @mcp.tool()
@@ -492,9 +772,11 @@ def optimize_passives(
     top_n: int = 15,
     max_candidates: int = 45,
 ) -> dict[str, Any]:
-    """Evaluate reachable Notables, Keystones, and Ascendancy notables in live PoB2 and rank by DPS/EHP per point."""
+    """Evaluate reachable Notables, Keystones, and Ascendancy notables in live PoB2 and rank by DPS/EHP per point.
+
+    Read each row's `warning`. `no_measured_effect` lists passives PoB2 cannot judge: a 0 there does not mean useless."""
     with _conn() as conn:
-        return optimizer.optimize_passives(
+        res = optimizer.optimize_passives(
             get_pob_client(),
             conn,
             build_id=build_id,
@@ -503,6 +785,9 @@ def optimize_passives(
             top_n=top_n,
             max_candidates=max_candidates,
         )
+    if caution := _ranking_caution(build_id):
+        res["caution"] = caution
+    return res
 
 
 @mcp.tool()
@@ -537,15 +822,33 @@ def simulate_combat_loop(
     resources: dict[str, Any] | None = None,
     charges: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run a 33ms discrete-tick combat simulation to verify trigger energy uptime, ICD bottlenecks, charge loops, and mana sustain."""
-    return combat_sim.simulate_combat_loop(
-        duration_s=duration_s,
-        tick_ms=tick_ms,
-        primary_skill=primary_skill,
-        triggers=triggers,
-        resources=resources,
-        charges=charges,
-    )
+    """Run a combat simulation that handles every cast, hit and cooldown at its own time to verify trigger energy uptime, ICD bottlenecks, charge loops, and mana sustain.
+
+    Use the exact keys below. Unknown keys are rejected with suggested corrections.
+    Check `defaulted_inputs` for omitted values and `input_clamps` for adjustments.
+    - `primary_skill`: name, casts_per_sec, hits_per_cast, base_hit_damage, crit_chance, mana_cost, life_cost,
+      ailment_chance, ailment_type, ailment_chances ({"shock": 0.2}), generates_charges, consumes_charges, requires_charges.
+    - `resources`: max_mana, starting_mana, mana_regen_per_sec, mana_leech_per_sec, mana_on_hit, mana_on_crit,
+      max_life, starting_life, life_regen_per_sec, life_leech_per_sec, life_on_hit.
+    - `triggers` (list): name, trigger_on (hit, crit, ailment, interval, or shock/freeze/chill/ignite/electrocute/poison/bleed),
+      energy_per_event, energy_threshold, icd_ms, interval_ms, base_hit_damage, hits_per_proc, crit_chance, mana_cost, life_cost,
+      ailment_chance, ailment_type, ailment_chances, generates_charges, consumes_charges, requires_charges, can_feed_self.
+    - `charges`: max_frenzy, max_power, max_endurance, starting_frenzy, starting_power, starting_endurance.
+
+    Example: primary_skill={"name": "Comet", "casts_per_sec": 0.84, "mana_cost": 577},
+    resources={"max_mana": 2400, "mana_regen_per_sec": 415}.
+    """
+    try:
+        return combat_sim.simulate_combat_loop(
+            duration_s=duration_s,
+            tick_ms=tick_ms,
+            primary_skill=primary_skill,
+            triggers=triggers,
+            resources=resources,
+            charges=charges,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_combat_input", "message": str(exc)}
 
 
 @mcp.tool()
@@ -625,9 +928,27 @@ def audit_build_feel(
     clear_tags: list[str] | None = None,
     ramp_time_s: float = 1.0,
     combat_sim_result: dict[str, Any] | None = None,
-    mandatory_uniques: int = 0,
+    mandatory_uniques: int | None = None,
+    rotation_dps: float | None = None,
 ) -> dict[str, Any]:
-    """Compute a 6-axis Maxroll-style Feel Good scorecard (Clear, Bossing, Tank, Comfort, Sustain, Swap) + PASS/WARN/FAIL gates on a live PoB2 build."""
+    """Compute a 6-axis Maxroll-style Feel Good scorecard (Clear, Bossing, Tank, Comfort, Sustain, Swap) + PASS/WARN/FAIL gates on a live PoB2 build.
+
+    `stage_type` selects the score targets: campaign_early, campaign_late, early_maps, endgame or pinnacle. Names such as
+    'act1' or 'maps' are mapped to one of these; anything else is an error.
+    `active_buttons` is the number of core buttons in the rotation. Leave out optional movement skills.
+    `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded instead of PoB2's number.
+    Sustain covers the selected skill only. Use `estimate_rotation_cost` for the whole rotation.
+    """
+    try:
+        feel_audit.resolve_stage_type(stage_type, 1)
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_stage", "message": str(exc), "accepted": list(feel_audit.STAGE_TYPES)}
+    if combat_sim_result and not combat_sim_result.get("bottleneck_diagnosis"):
+        return {
+            "ok": False,
+            "error": "invalid_combat_sim_result",
+            "message": "combat_sim_result has no 'bottleneck_diagnosis'. Pass the whole simulate_combat_loop result.",
+        }
     res = get_pob_client().call("get_stats", build_id=build_id)
     with _conn() as conn:
         return feel_audit.audit_build_feel(
@@ -636,6 +957,7 @@ def audit_build_feel(
             active_buttons=active_buttons,
             clear_tags=clear_tags,
             ramp_time_s=ramp_time_s,
+            guide_dps=(rotation_dps, "DPS over the whole rotation") if rotation_dps else None,
             combat_sim_result=combat_sim_result,
             mandatory_uniques=mandatory_uniques,
             conn=conn,
@@ -643,17 +965,73 @@ def audit_build_feel(
 
 
 @mcp.tool()
+def estimate_rotation_cost(
+    build_id: str,
+    steps: list[dict[str, Any]],
+    cycle_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Mana, Life and shortest time for one whole round of a rotation. Run it before writing a rotation DPS.
+
+    `get_build_stats` shows the cost of the selected skill only, which leaves out curses, dashes and setup skills.
+    `steps` lists every button the damage depends on, e.g. [{"skill": "Frost Bomb", "uses": 3}, {"skill": "Comet"}].
+    A channelled skill pays per second, so give it "seconds" instead of "uses".
+    With `cycle_seconds` it also says whether the mana lasts at your pace. The build is not changed."""
+    return rotation_cost.estimate_rotation_cost(get_pob_client(), build_id, steps, cycle_seconds)
+
+
+@mcp.tool()
 def publish_build_guide(
     guide_spec: dict[str, Any],
     save_xml_to_pob2: bool = False,
 ) -> dict[str, Any]:
-    """Validate a BuildGuideSpec, hydrate live PoB2 stats/feel scores, audit `how_to_play` rotations (flagging persistent-aura fluff or omitted active 0-Spirit mapping enabler buffs like Blood Sacrifice/Offerings/Warcry), and emit HTML + Markdown + POE2GUIDE1. Populate `how_to_play: {mapping, bossing, tips}` and `weapon_set` ('Set 1'|'Set 2'|'Both') on skills."""
-    spec = BuildGuideSpec.model_validate(guide_spec)
-    return web_guide.publish_guide(
-        spec,
-        client=get_pob_client(),
-        save_xml_to_pob2=save_xml_to_pob2,
-    )
+    """Publish a guide as HTML + Markdown + POE2GUIDE1. Start from `get_guide_template` and run `validate_build_guide` first.
+
+    Stats are refreshed from each stage's `build_id`, then gear, progression and rotation checks run before any file is
+    written. On a definite error nothing is written: the reply has `published: false`, `errors` (path, message, example)
+    and `repair_steps`. Warnings do not block; they are returned in `validation.warnings` and shown in the guide.
+    Populate `how_to_play: {mapping, bossing, tips}` and `weapon_set` ('Set 1'|'Set 2'|'Both') on skills. Mark movement
+    or situational rotation steps with `"optional": true` so they are not counted as core buttons.
+    """
+    spec, spec_findings = guide_preflight.parse_guide_spec(guide_spec)
+    if spec is None:
+        return {"published": False, **guide_preflight.build_report(spec_findings)}
+    try:
+        result = web_guide.publish_guide(
+            spec,
+            client=get_pob_client(),
+            save_xml_to_pob2=save_xml_to_pob2,
+            input_warnings=spec_findings,
+        )
+    except guide_preflight.GuidePreflightError as exc:
+        return {"published": False, **guide_preflight.build_report(exc.findings + spec_findings)}
+    # The code holds every stage, so repeating it three times here would overflow the reply of most models.
+    for key in ("share_code", "share_url", "agent_share_prompt"):
+        if len(str(result.get(key) or "")) > 4000:
+            del result[key]
+            result["share_code_note"] = "The share code is too long to print. It is `share_code` in the file at json_path, and the page has a button that copies it."
+    return result
+
+
+@mcp.tool()
+def get_guide_template(
+    kind: str = "leveling",
+    include_json_schema: bool = False,
+) -> dict[str, Any]:
+    """Return a minimal guide spec to fill in (`kind`: 'leveling' or 'endgame'), the accepted enum values, and optionally the full JSON schema."""
+    try:
+        return guide_preflight.schema_help(kind, include_json_schema=include_json_schema)
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_template_kind", "message": str(exc)}
+
+
+@mcp.tool()
+def validate_build_guide(guide_spec: dict[str, Any]) -> dict[str, Any]:
+    """Run every publishing check on a guide spec without writing files or changing your builds.
+
+    Returns `ok`, `errors` and `warnings` (severity, code, path, message, sometimes a valid `example`), and
+    `repair_steps`. Fix the errors and call it again until `ok` is true, then call `publish_build_guide`.
+    """
+    return web_guide.validate_guide(guide_spec, client=get_pob_client())
 
 
 @mcp.tool()
@@ -662,11 +1040,14 @@ def import_build_guide(
     load_stages_into_pob: bool = True,
 ) -> dict[str, Any]:
     """Import a shared POE2GUIDE1: token (or .guide.json path), render the interactive HTML tracker locally, and load all stages into live PoB2 sessions."""
-    return web_guide.import_guide(
-        share_code_or_path,
-        client=get_pob_client() if load_stages_into_pob else None,
-        load_stages_into_pob=load_stages_into_pob,
-    )
+    try:
+        return web_guide.import_guide(
+            share_code_or_path,
+            client=get_pob_client() if load_stages_into_pob else None,
+            load_stages_into_pob=load_stages_into_pob,
+        )
+    except (ValueError, KeyError, OSError, RuntimeError) as exc:
+        return {"ok": False, "published": False, "error": "import_failed", "message": f"{type(exc).__name__}: {exc}"}
 
 
 @mcp.tool()
@@ -730,16 +1111,27 @@ def audit_unparsed_mods(build_id: str) -> dict[str, Any]:
 @mcp.tool()
 def set_custom_mods(
     build_id: str,
-    mods: list[str] | str,
+    mods: list[str] | str | None = None,
     group_title: str = "poe2-tc: Custom Mods",
     mode: str = "replace",
     enabled: bool = True,
 ) -> dict[str, Any]:
-    """Inject or clear PoB2 Custom Modifier lines in Config (`replace` | `append` | `clear`), reporting parsed vs unparsed lines and live PoB2 stat deltas."""
+    """Add or remove PoB2 Custom Modifier lines in Config. Returns parsed and unparsed lines, every remaining group in `blocks`, and new stats.
+
+    Every mode acts on ONE group, the one named by `group_title`. Omitting it means the default group 'poe2-tc: Custom Mods'.
+    - `replace`: overwrite that group's lines. Other groups stay active.
+    - `append`: add lines to that group.
+    - `clear`: delete that group only. Pass the same `group_title` you used when adding the mods; clearing the default
+      group leaves named groups active. `group_title="*"` with `clear` deletes every group whose title starts with 'poe2-tc:'.
+      A group with any other title must be cleared by name.
+    Omit mods for clear. Check `message` and `active_groups` after clearing.
+    """
+    if mods is None and mode != "clear":
+        return {"ok": False, "error": "mods_required", "message": "Supply mods for replace or append."}
     return get_pob_client().call(
         "set_custom_mods",
         build_id=build_id,
-        mods=mods,
+        mods=mods if mods is not None else [],
         group_title=group_title,
         mode=mode,
         enabled=enabled,
@@ -955,7 +1347,7 @@ def theorycraft_op_build(
         "3. Equip realistic gear (`equip_item`), configure skills (`set_skill_setup`), run `optimize_supports`, `optimize_passives`, and `rank_uniques_for_slot`.\n"
         "4. Verify Spirit >= 0, resists capped, strong Max Hit & EHP, and validate any trigger/charge engine via `simulate_combat_loop`.\n"
         "5. Check `query_mechanics_ledger` and flag any server-side ICD/overlap assumptions to test in-game.\n"
-        "6. Publish an ultra-scannable player-first guide (`publish_build_guide`): punchy `title` + 1–2 sentence `core_mechanic` explaining the exact clear & boss loop in the top hero card, ordered skill & support priority links, crisp gear slot targets (what to equip + 3–4 stats to look for + rune), and concrete `easy_upgrades` bullets. Only include `leveling_steps` on campaign/leveling stages — keep `maps`/`endgame` stages clean with zero leveling-step clutter."
+        "6. Publish an ultra-scannable player-first guide (`get_guide_template` -> `validate_build_guide` until ok -> `publish_build_guide`): punchy `title` + 1–2 sentence `core_mechanic` explaining the exact clear & boss loop in the top hero card, ordered skill & support priority links, crisp gear slot targets (what to equip + 3–4 stats to look for + rune), and concrete `easy_upgrades` bullets. Only include `leveling_steps` on campaign/leveling stages — keep `maps`/`endgame` stages clean with zero leveling-step clutter."
     )
 
 
@@ -992,7 +1384,7 @@ def write_progression_guide(build_id: str) -> str:
     """Turn an existing simulated build_id into a full leveling-to-endgame Markdown guide with PoB2 codes."""
     return (
         f"Inspect live build '{build_id}' via `get_build_stats`, verify upgrades with `optimize_passives` & `optimize_supports`, "
-        "and publish a concise, player-first interactive guide via `publish_build_guide`: write a punchy `title` + 1–2 sentence `core_mechanic` "
+        "and publish a concise, player-first interactive guide via `get_guide_template`, `validate_build_guide` and `publish_build_guide`: write a punchy `title` + 1–2 sentence `core_mechanic` "
         "for the top hero card, focus on what to equip, stats to look for, exact skill/support priority order, and `easy_upgrades`. "
         "Only populate `leveling_steps` for campaign/leveling stages — keep `maps`/`endgame` guides free of leveling-step clutter."
     )

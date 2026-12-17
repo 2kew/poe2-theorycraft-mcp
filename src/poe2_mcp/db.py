@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import heapq
 import json
 import re
@@ -491,7 +492,8 @@ def populate_from_dump(
             ),
         )
 
-    gems = dump.get("gems", [])
+    # Lua lists tables in random order, and some names are shared. A fixed order keeps lookups by name the same each build.
+    gems = sorted(dump.get("gems", []), key=lambda g: str(g.get("id")))
     for g in gems:
         tags = g.get("tags") or []
         wtypes = g.get("weapon_types") or []
@@ -570,7 +572,7 @@ def populate_from_dump(
             ),
         )
 
-    uniques = dump.get("uniques", [])
+    uniques = sorted(dump.get("uniques", []), key=lambda u: (str(u.get("name")), str(u.get("base_type")), str(u.get("raw_text"))))
     for u in uniques:
         mods_text = "\n".join(str(m) for m in (u.get("mods") or []))
         uname = u.get("name", "")
@@ -605,7 +607,7 @@ def populate_from_dump(
             ),
         )
 
-    bases = dump.get("bases", [])
+    bases = sorted(dump.get("bases", []), key=lambda b: str(b.get("id")))
     for b in bases:
         bname = b.get("name", "")
         b_icon = str(b.get("icon_path") or "").strip() or base_icon_by_name.get(bname.strip().lower(), "")
@@ -698,6 +700,92 @@ def _build_fts_expr(query: str, mode: str = "AND") -> str:
     if mode == "OR":
         return " OR ".join(f'"{t}"*' for t in tokens)
     return " AND ".join(f'"{t}"*' for t in tokens)
+
+
+def _exact_name_rows(
+    conn: sqlite3.Connection, table: str, alias: str, query: str, where: list[str], params: list[Any]
+) -> list[sqlite3.Row]:
+    """Rows named exactly ``query`` (any case, straight or curly apostrophe) that also pass the caller's filters."""
+    name = (query or "").strip().replace("\u2019", "'")
+    if not name:
+        return []
+    return conn.execute(
+        f"SELECT {alias}.* FROM {table} {alias} WHERE {alias}.name = ? COLLATE NOCASE "
+        f"AND {' AND '.join(where)} ORDER BY {alias}.id",
+        [name, *params],
+    ).fetchall()
+
+
+def _exact_first(exact: list[sqlite3.Row], ranked: list[sqlite3.Row], limit: int) -> list[sqlite3.Row]:
+    """Text relevance can rank a gem that mentions the query above the gem called that; put the named one first."""
+    ids = {r["id"] for r in exact}
+    return [*exact, *(r for r in ranked if r["id"] not in ids)][: max(0, limit)]
+
+
+def _fts_matches(expr: str, texts: list[str]) -> set[int]:
+    """Indexes of ``texts`` that match an FTS expression, with the same tokenizer as the passive index."""
+    if not expr or not texts:
+        return set()
+    mem = sqlite3.connect(":memory:")
+    try:
+        mem.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
+        mem.executemany("INSERT INTO t(rowid, body) VALUES (?, ?)", enumerate(texts))
+        return {int(r[0]) for r in mem.execute("SELECT rowid FROM t WHERE t MATCH ?", (expr,))}
+    finally:
+        mem.close()
+
+
+def _class_variant_keys(
+    conn: sqlite3.Connection, class_name: str | None, ascendancy: str | None = None
+) -> tuple[str, ...]:
+    """Lower-case ``options_json`` keys that apply to a character, most specific first.
+
+    Accepts a class or an ascendancy as ``class_name``. An unknown name raises ValueError, because ignoring it
+    would return another class's passive text.
+    """
+    wanted = [n.strip().lower() for n in (ascendancy, class_name) if n and n.strip()]
+    if not wanted:
+        return ()
+    owner: dict[str, str] = {}
+    names: list[str] = []
+    for r in conn.execute("SELECT name, ascendancies_json FROM classes ORDER BY id").fetchall():
+        cls = str(r["name"])
+        for label in [cls, *(str(a["name"]) for a in json.loads(r["ascendancies_json"]))]:
+            owner[label.lower()] = cls.lower()
+            names.append(label)
+    keys: list[str] = []
+    for w in wanted:
+        if w not in owner:
+            close = difflib.get_close_matches(w, list(owner), n=1)
+            hint = f" Did you mean '{next(n for n in names if n.lower() == close[0])}'?" if close else ""
+            raise ValueError(f"Unknown class or ascendancy '{w}'.{hint}")
+        keys.extend(k for k in (w, owner[w]) if k not in keys)
+    # An ascendancy entry is more specific than its class, whichever argument it came from.
+    return tuple(sorted(keys, key=lambda k: owner[k] == k))
+
+
+def _class_variant(variants: Any, keys: tuple[str, ...]) -> tuple[str, dict[str, Any]] | None:
+    """The (class name, {name, stats}) version of a switchable node for these keys, or None for the default text."""
+    if not isinstance(variants, dict):
+        return None
+    for key in keys:
+        for label, option in variants.items():
+            if label.lower() == key and isinstance(option, dict):
+                return label, option
+    return None
+
+
+def _base_ascendancy(conn: sqlite3.Connection, ascendancy: str) -> str:
+    """Tree owner of an ascendancy's nodes: an alternate ascendancy (Abyssal Lich) reuses its base's nodes (Lich)."""
+    name = ascendancy.strip()
+    if conn.execute("SELECT 1 FROM passives WHERE ascendancy = ? COLLATE NOCASE LIMIT 1", (name,)).fetchone():
+        return name
+    for r in conn.execute(
+        "SELECT ascendancy, options_json FROM passives WHERE ascendancy != '' AND options_json IS NOT NULL"
+    ).fetchall():
+        if _class_variant(json.loads(r["options_json"]), (name.lower(),)):
+            return str(r["ascendancy"])
+    return name
 
 
 def _current_pob2_head() -> str | None:
@@ -851,29 +939,35 @@ def get_class_overview(conn: sqlite3.Connection, class_name: str | None = None) 
     asc_names = [matched_asc] if matched_asc else [a["name"] for a in matched_cls["ascendancies"]]
     asc_nodes: dict[str, list[dict[str, Any]]] = {}
     for aname in asc_names:
+        tree_asc = _base_ascendancy(conn, aname)
         nrows = conn.execute(
-            "SELECT id, name, node_type, stats_json FROM passives WHERE ascendancy = ? AND is_notable = 1 ORDER BY id",
-            (aname,),
+            "SELECT id, name, node_type, stats_json, options_json FROM passives WHERE ascendancy = ? AND is_notable = 1 ORDER BY id",
+            (tree_asc,),
         ).fetchall()
         if not nrows:
             nrows = conn.execute(
-                "SELECT id, name, node_type, stats_json FROM passives WHERE ascendancy = ? AND stats_text != '' ORDER BY id",
-                (aname,),
+                "SELECT id, name, node_type, stats_json, options_json FROM passives WHERE ascendancy = ? AND stats_text != '' ORDER BY id",
+                (tree_asc,),
             ).fetchall()
-        asc_nodes[aname] = [
-            {
-                "id": nr["id"],
-                "name": nr["name"],
-                "node_type": nr["node_type"],
-                "stats": json.loads(nr["stats_json"]),
-            }
-            for nr in nrows
-        ]
+        keys = _class_variant_keys(conn, matched_cls["name"], aname)
+        asc_nodes[aname] = []
+        for nr in nrows:
+            own = _class_variant(json.loads(nr["options_json"]) if nr["options_json"] else None, keys)
+            option = own[1] if own else {}
+            asc_nodes[aname].append(
+                {
+                    "id": nr["id"],
+                    "name": option.get("name") or nr["name"],
+                    "node_type": nr["node_type"],
+                    "stats": option.get("stats") or json.loads(nr["stats_json"]),
+                }
+            )
 
     nearby_keystones = get_reachable_notables_and_keystones(
         conn,
         [matched_cls["start_node_id"]],
         max_distance=16,
+        class_name=matched_cls["name"],
     )
     keystones = [k for k in nearby_keystones if k["node_type"] == "Keystone"][:15]
 
@@ -898,12 +992,15 @@ def search_gems(
     params: list[Any] = []
     if not include_unavailable and "availability" in gem_cols:
         where.append("g.availability != 'retired_or_unavailable'")
-    if gem_type:
+    if gem_type and gem_type.strip().lower() in ("active", "skill"):
+        where.append("g.gem_type != 'Support'")
+    elif gem_type:
         where.append("LOWER(g.gem_type) LIKE ?")
         params.append(f"%{gem_type.strip().lower()}%")
     if weapon_type:
         where.append("LOWER(g.weapon_types) LIKE ?")
-        params.append(f"%{weapon_type.strip().lower()}%")
+        # Players write "Two Handed Sword"; the game data says "Two Hand Sword".
+        params.append(f"%{re.sub(r'\b(one|two)[- ]?handed\b', r'\1 hand', weapon_type.strip().lower())}%")
 
     expr = _build_fts_expr(query)
     if expr:
@@ -923,6 +1020,7 @@ def search_gems(
     else:
         sql = f"SELECT g.* FROM gems g WHERE {' AND '.join(where)} ORDER BY g.name LIMIT ?"
         rows = conn.execute(sql, [*params, limit]).fetchall()
+    rows = _exact_first(_exact_name_rows(conn, "gems", "g", query, where, params), rows, limit)
 
     return [
         {
@@ -931,6 +1029,7 @@ def search_gems(
             "gem_type": r["gem_type"],
             "availability": r["availability"] if "availability" in r.keys() else "unknown",
             "crafting_level": r["crafting_level"] if "crafting_level" in r.keys() else 0,
+            "gem_tier": r["gem_tier"] if "gem_tier" in r.keys() else 0,
             "is_lineage": bool(r["is_lineage"]) if "is_lineage" in r.keys() else False,
             "icon_path": r["icon_path"] if "icon_path" in r.keys() else "",
             "tag_string": r["tag_string"],
@@ -981,6 +1080,7 @@ def search_uniques(
     else:
         sql = f"SELECT u.* FROM uniques u WHERE {' AND '.join(where)} ORDER BY u.name LIMIT ?"
         rows = conn.execute(sql, [*params, limit]).fetchall()
+    rows = _exact_first(_exact_name_rows(conn, "uniques", "u", query, where, params), rows, limit)
 
     return [
         {
@@ -1031,9 +1131,16 @@ def search_passives(
     if node_type:
         where.append("LOWER(p.node_type) = ?")
         params.append(node_type.strip().lower())
+    asc_key: str | None = None
     if ascendancy:
+        tree_asc = _base_ascendancy(conn, ascendancy)
         where.append("LOWER(p.ascendancy) LIKE ?")
-        params.append(f"%{ascendancy.strip().lower()}%")
+        params.append(f"%{tree_asc.strip().lower()}%")
+        if tree_asc.lower() != ascendancy.strip().lower():
+            asc_key = ascendancy
+    class_keys = _class_variant_keys(conn, class_name, asc_key)
+    # Nodes that only match through another class's text are dropped below, so do not let them use up the limit.
+    row_limit = -1 if class_keys and query else limit
 
     expr = _build_fts_expr(query)
     if expr:
@@ -1045,11 +1152,12 @@ def search_passives(
             ORDER BY p.is_keystone DESC, p.is_notable DESC, rank, p.name
             LIMIT ?
         """
-        rows = conn.execute(sql, [expr, *params, limit]).fetchall()
+        rows = conn.execute(sql, [expr, *params, row_limit]).fetchall()
         if not rows:
             expr_or = _build_fts_expr(query, mode="OR")
             if expr_or and expr_or != expr:
-                rows = conn.execute(sql, [expr_or, *params, limit]).fetchall()
+                rows = conn.execute(sql, [expr_or, *params, row_limit]).fetchall()
+                expr = expr_or
     else:
         sql = f"""
             SELECT p.* FROM passives p
@@ -1057,9 +1165,8 @@ def search_passives(
             ORDER BY p.is_keystone DESC, p.is_notable DESC, p.name
             LIMIT ?
         """
-        rows = conn.execute(sql, [*params, limit]).fetchall()
+        rows = conn.execute(sql, [*params, row_limit]).fetchall()
 
-    cls_low = (class_name or "").strip().lower()
     passive_cols = {r[1] for r in conn.execute("PRAGMA table_info(passives)").fetchall()}
     has_unlock = "unlock_requires_json" in passive_cols
     has_anoint = "anoint_recipe_json" in passive_cols
@@ -1079,6 +1186,25 @@ def search_passives(
             sorted(prereq_ids),
         ).fetchall():
             prereq_names[int(pr["id"])] = str(pr["name"])
+
+    # For switchable nodes, find which versions of the text the query really matched ("" is the default version).
+    version_keys: list[tuple[int, str]] = []
+    version_texts: list[str] = []
+    if expr:
+        for r in rows:
+            versions = json.loads(r["options_json"]) if r["options_json"] else None
+            if not isinstance(versions, dict):
+                continue
+            default = {"name": r["name"], "stats": json.loads(r["stats_json"])}
+            for label, option in {"": default, **versions}.items():
+                if isinstance(option, dict):
+                    version_keys.append((int(r["id"]), label))
+                    version_texts.append(
+                        "\n".join(
+                            [str(option.get("name") or ""), r["ascendancy"], r["node_type"], *(option.get("stats") or [])]
+                        )
+                    )
+    matched_versions = {version_keys[i] for i in _fts_matches(expr, version_texts)}
 
     out: list[dict[str, Any]] = []
     for r in rows:
@@ -1105,28 +1231,23 @@ def search_passives(
                 item["anoint_recipe"] = oils
         if isinstance(opts_raw, dict) and opts_raw:
             item["class_variants"] = opts_raw
-            if cls_low:
-                own = next(
-                    (cv for ck, cv in opts_raw.items() if ck.lower() == cls_low and isinstance(cv, dict)),
-                    None,
-                )
+            if class_keys:
+                own = _class_variant(opts_raw, class_keys)
                 if own is not None:
                     item["default_name"] = name
-                    item["name"] = own.get("name") or name
-                    item["stats"] = own.get("stats") or stats
-                    item["variant_class"] = next(ck for ck in opts_raw if ck.lower() == cls_low)
-                else:
-                    # Matched only through another class's switchable variant name: that version of the
-                    # node is not available to this class.
-                    q_low = (query or "").strip().lower()
-                    other_hit = q_low and any(
-                        isinstance(cv, dict) and q_low in str(cv.get("name") or "").lower()
-                        for cv in opts_raw.values()
-                    )
-                    if other_hit and q_low not in name.lower():
-                        continue
+                    item["name"] = own[1].get("name") or name
+                    item["stats"] = own[1].get("stats") or stats
+                    item["variant_class"] = own[0]
+                # Matched only through text this class does not have on the node.
+                if expr and (int(r["id"]), own[0] if own else "") not in matched_versions:
+                    continue
+            elif expr and (int(r["id"]), "") not in matched_versions:
+                # The listed name and stats are the default version; say which classes have the matching one.
+                item["matched_class_variants"] = [
+                    label for label in opts_raw if (int(r["id"]), label) in matched_versions
+                ]
         out.append(item)
-    return out
+    return out[: max(0, limit)]
 
 
 def search_bases_and_runes(
@@ -1135,6 +1256,7 @@ def search_bases_and_runes(
     kind: str = "all",
     slot_or_type: str | None = None,
     limit: int = 20,
+    max_level: int | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     expr = _build_fts_expr(query)
@@ -1146,6 +1268,9 @@ def search_bases_and_runes(
             where.append("(LOWER(b.slot) LIKE ? OR LOWER(b.item_class) LIKE ?)")
             s = f"%{slot_or_type.strip().lower()}%"
             params.extend([s, s])
+        if max_level is not None:
+            where.append("b.req_level <= ?")
+            params.append(max_level)
         if expr:
             sql = f"""
                 SELECT b.*, bm25(bases_fts) AS rank
@@ -1213,6 +1338,12 @@ def resolve_passive_ids(
 ) -> list[int]:
     resolved: list[int] = []
     cls_low = (class_name or "").strip().lower()
+    # A class may also use the names its alternate ascendancies give to nodes (Witch -> Abyssal Lich).
+    own_variants = {cls_low}
+    if cls_low:
+        cls_row = conn.execute("SELECT ascendancies_json FROM classes WHERE name = ? COLLATE NOCASE", (cls_low,)).fetchone()
+        if cls_row:
+            own_variants.update(str(a["name"]).lower() for a in json.loads(cls_row["ascendancies_json"]))
     variant_rows: list[tuple[int, int, int, dict[str, Any]]] | None = None
 
     def _get_variant_rows() -> list[tuple[int, int, int, dict[str, Any]]]:
@@ -1242,7 +1373,7 @@ def resolve_passive_ids(
         if cls_low:
             for nid, _, _, opts in _get_variant_rows():
                 for ck, cv in opts.items():
-                    if ck.lower() == cls_low and isinstance(cv, dict):
+                    if ck.lower() in own_variants and isinstance(cv, dict):
                         if str(cv.get("name") or "").strip().lower() == name:
                             found_id = nid
                             break
@@ -1250,17 +1381,20 @@ def resolve_passive_ids(
                     break
 
         if found_id is None:
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT id FROM passives
+                SELECT id, is_notable, stats_json FROM passives
                 WHERE LOWER(name) = ?
                 ORDER BY is_keystone DESC, is_notable DESC, id
-                LIMIT 1
                 """,
                 (name,),
-            ).fetchone()
-            if row:
-                found_id = int(row["id"])
+            ).fetchall()
+            notables = [r for r in rows if r["is_notable"]]
+            if len(notables) > 1:
+                choices = "; ".join(f"{r['id']} ({', '.join(json.loads(r['stats_json']))})" for r in notables)
+                raise ValueError(f"{len(notables)} different notables are called '{item}'. Pass the ID of the one you mean: {choices}.")
+            if rows:
+                found_id = int(rows[0]["id"])
 
         if found_id is None and not cls_low:
             for nid, _, _, opts in _get_variant_rows():
@@ -1287,7 +1421,7 @@ def resolve_passive_ids(
         if found_id is None:
             for nid, _, _, opts in _get_variant_rows():
                 for ck, cv in opts.items():
-                    if cls_low and ck.lower() != cls_low:
+                    if cls_low and ck.lower() not in own_variants:
                         continue
                     if isinstance(cv, dict) and name in str(cv.get("name") or "").strip().lower():
                         found_id = nid
@@ -1346,17 +1480,17 @@ def find_shortest_passive_path(
     if target_id not in graph:
         return {"found": False, "error": f"Unknown passive node ID {target_id}"}
 
+    variant_keys = tuple(n.strip().lower() for n in (allowed_ascendancy, class_name) if n and n.strip())
+
     def display_name(pid: int) -> str:
         node = graph[pid]
-        if class_name and isinstance(node["variants"], dict):
-            for cls, option in node["variants"].items():
-                if cls.lower() == class_name.strip().lower() and isinstance(option, dict):
-                    return option.get("name") or node["name"]
-        return node["name"]
+        own = _class_variant(node["variants"], variant_keys)
+        return (own[1].get("name") if own else None) or node["name"]
 
     target_node = {**graph[target_id], "name": display_name(target_id)}
     allowed_asc_norm = (allowed_ascendancy or "").strip()
     if allowed_asc_norm:
+        allowed_asc_norm = _base_ascendancy(conn, allowed_asc_norm)
         known_asc = {str(n["ascendancy"]).lower() for n in graph.values() if n["ascendancy"]}
         if allowed_asc_norm.lower() not in known_asc:
             return {
@@ -1490,8 +1624,13 @@ def get_reachable_notables_and_keystones(
     allocated_ids: list[int],
     max_distance: int = 5,
     ascendancy_name: str | None = None,
+    class_name: str | None = None,
 ) -> list[dict[str, Any]]:
+    """List Notables, Keystones, Sockets and ascendancy nodes in range, with the text this class sees on them."""
     graph = _load_passive_graph(conn)
+    class_keys = _class_variant_keys(conn, class_name, ascendancy_name)
+    if ascendancy_name:
+        ascendancy_name = _base_ascendancy(conn, ascendancy_name)
     alloc_set = {int(a) for a in allocated_ids if int(a) in graph}
     if not alloc_set:
         return []
@@ -1525,14 +1664,16 @@ def get_reachable_notables_and_keystones(
             else:
                 q.append(nb)
             if nb_node["node_type"] in ("Notable", "Keystone", "Socket") or nb_asc:
+                own = _class_variant(nb_node["variants"], class_keys)
+                option = own[1] if own else {}
                 out.append(
                     {
                         "id": nb,
-                        "name": nb_node["name"],
+                        "name": option.get("name") or nb_node["name"],
                         "node_type": nb_node["node_type"],
                         "ascendancy": nb_asc,
                         "distance": nd,
-                        "stats": nb_node["stats"],
+                        "stats": option.get("stats") or nb_node["stats"],
                     }
                 )
 
