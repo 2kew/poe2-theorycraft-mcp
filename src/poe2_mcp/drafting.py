@@ -277,16 +277,19 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
 def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, main_index: int, stage: str) -> list[dict[str, Any]]:
     """A summoner runs several kinds of minion at once. Spend free Spirit on the ones that add the most damage, all counted together."""
     rows = conn.execute(
-        "SELECT name, MIN(spirit_cost) AS spirit_cost FROM gems WHERE gem_type = 'Minion' AND spirit_cost > 0 AND availability = 'craftable' GROUP BY name ORDER BY name"
+        # Offerings and Raise Zombie cost no Spirit and still add a lot, so every minion gem is measured.
+        "SELECT name, MIN(spirit_cost) AS spirit_cost FROM gems WHERE gem_type = 'Minion' AND availability = 'craftable' GROUP BY name ORDER BY name"
     ).fetchall()
     added: list[dict[str, Any]] = []
     kinds = {r["name"].lower() for r in conn.execute("SELECT name FROM gems WHERE gem_type = 'Minion'")}
+    main_name = next((str(g["gems"][0]["name"]) for g in client.call("get_stats", build_id=build_id)["stats"].get("skills") or []
+                      if g.get("index") == main_index and g.get("gems")), "")  # fmt: skip
     for group in client.call("get_stats", build_id=build_id)["stats"].get("skills") or []:
         name = str((group.get("gems") or [{}])[0].get("name") or "").lower()
         if name in kinds and group.get("enabled", True) and not group.get("is_main") and not group.get("include_in_full_dps"):
             # A minion an item grants, such as a sceptre's Skeletal Warrior, fights too.
             client.call("set_skill_group", build_id=build_id, group_index=group["index"], only_full_dps=True)
-    for _ in range(3):
+    for _ in range(6):  # stops early once nothing left adds 5%
         stats = client.call("get_stats", build_id=build_id)["stats"]
         free = float(stats["defense"].get("spirit_unreserved") or 0)
         have = {str(g.get("name")).lower() for grp in stats.get("skills") or [] for g in grp.get("gems") or []}
@@ -318,13 +321,59 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         client.call("set_skill_group", build_id=build_id, group_index=None, gems=[best[1]], label="", set_as_main=False, include_in_full_dps=True, main_active_skill=1)
         index = _index_of(client, build_id, best[1]["name"])
         supports = _link(client, conn, build_id, best[1]["name"], index, level, stage)  # selects it for a moment
+        # Some supports raise the Spirit a minion reserves. Drop them from the end until it fits, or drop the minion.
+        while float(client.call("get_stats", build_id=build_id)["stats"]["defense"].get("spirit_unreserved") or 0) < 0 and supports:
+            supports = supports[:-1]
+            client.call("set_skill_group", build_id=build_id, group_index=index, gems=[best[1], *[_gem(s, level) for s in supports]], label="",
+                        set_as_main=False, include_in_full_dps=True, main_active_skill=1)
+        if float(client.call("get_stats", build_id=build_id)["stats"]["defense"].get("spirit_unreserved") or 0) < 0:
+            client.call("remove_skill_group", build_id=build_id, group_index=index)
+            _reselect(client, build_id, _index_of(client, build_id, main_name) if main_name else main_index)
+            break
         client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
         _reselect(client, build_id, main_index)
+        reserves = best[3] > 0
         added.append({"supports": supports,
-            "role": "Minion", "note": "Another kind of minion. Summon it once; it stays while its Spirit is reserved.", "skill": best[1]["name"], "gem_level": best[1]["level"],
+            "role": "Minion" if reserves else "Minion buff",
+            "note": "Another kind of minion. Summon it once; it stays while its Spirit is reserved." if reserves
+            else "Costs no Spirit, so it is cast during the fight, as its text says (on a corpse or one of your minions). Put it in the rotation.",
+            "skill": best[1]["name"], "gem_level": best[1]["level"],
             "spirit": best[3], "damage_pct": round(best[0], 1), "toughness_pct": 0.0,
         })  # fmt: skip
     return added
+
+
+_CURSE_GAIN = 8.0  # a curse is one more button, so it has to be worth it
+
+
+def _add_curse(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, main_index: int) -> dict[str, Any] | None:
+    """The curse that adds the most damage, if it adds enough to be worth a button."""
+    names = [r["name"] for r in conn.execute(
+        "SELECT DISTINCT name FROM gems WHERE gem_type = 'Spell' AND availability = 'craftable' AND tags_json LIKE '%\"curse\"%' ORDER BY name"
+    ) if progression_validation.best_gem_level(r["name"], level) is not None]  # fmt: skip
+    if not names:
+        return None
+    base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
+    best: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+    work = client.call("clone_build", source_build_id=build_id)["build_id"]
+    try:
+        index: int | None = None
+        for name in names:
+            gem = {"name": name, "level": min(progression_validation.best_gem_level(name, level) or 1, 20)}
+            after = client.call("set_skill_group", build_id=work, group_index=index, gems=[gem], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
+            index = index or after.get("group_index")
+            row = client.call("measure_changes", build_id=work, changes=[])["baseline"]
+            gain = upgrades._pct(row["dps"], base["dps"])
+            if not row["unmet"] and gain >= _CURSE_GAIN and (best is None or gain > best[0]):
+                best = (gain, gem, row)
+    finally:
+        client.call("delete_session", build_id=work)
+    if best is None:
+        return None
+    client.call("set_skill_group", build_id=build_id, group_index=None, gems=[best[1]], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
+    _reselect(client, build_id, main_index)
+    return {"supports": [], "role": "Curse", "skill": best[1]["name"], "gem_level": best[1]["level"], "spirit": 0, "damage_pct": round(best[0], 1), "toughness_pct": 0.0,
+            "note": "Cast it on rare monsters and bosses before attacking; packs die without it. Put it in the bossing rotation."}
 
 
 def _level_within_attributes(client: PoB2Client, build_id: str, name: str, level: int) -> int | None:
@@ -495,7 +544,9 @@ def rank_main_skills(
                 best = max(range(len(options)), key=lambda i: res[i]["dps"])
                 dps, weapon, hits = res[best]["dps"], options[best], res[best]["hits_per_use"]
                 # The comparison build has no passives yet. The class's own attributes come from its tree, so only the others count.
-                short = {k: v for k, v in (res[best].get("unmet") or {}).items() if k.lower() not in usual}
+                # A few dozen points of another attribute come from tree travel and gear by mid levels (a Huntress's spear needs Strength).
+                allow = max(0, level - 20)
+                short = {k: v for k, v in (res[best].get("unmet") or {}).items() if k.lower() not in usual and v > allow}
             else:
                 dps, weapon = float(stats["offense"].get("combined_dps") or 0), "any"
                 short = {}
@@ -670,7 +721,8 @@ def draft_stage(
     gear = gearing.equip_realistic_gear(client, conn, build_id, price=price, replace=True, stage=stage)
     minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage) if skill.get("minion") else []
     auras, fitting = _add_auras(client, conn, build_id, level, stage, skill["weapon_types"])
-    auras = [*minions, *auras]
+    curse = None if stage == "campaign_early" else _add_curse(client, conn, build_id, level, _index_of(client, build_id, skill["name"]))
+    auras = [*minions, *auras, *([curse] if curse else [])]
     notes: list[str] = []
     index = _index_of(client, build_id, skill["name"])
     if swapped := _save_mana(client, conn, build_id, index, skill["name"], supports, level):

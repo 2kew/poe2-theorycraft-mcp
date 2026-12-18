@@ -142,3 +142,17 @@ def test_skill_text_from_explain_keywords_is_readable() -> None:
 
     text = keywords.explain(["Galvanic Rounds"]).get("explained_by_these_skills", {}).get("Galvanic Rounds", "")
     assert text and "=" not in text and "_" not in text
+
+
+# --- Summoners: what the engine measured against the old draft (14.8k damage at level 90) ---
+
+
+def test_summoner_draft_uses_free_minion_skills_minion_levels_and_a_curse(builds: list[str]) -> None:
+    res = server.draft_stage("Skeletal Brute", 90, class_name="Witch", ascendancy="Infernalist", stage_type="endgame")
+    builds.append(res["build_id"])
+    roles = {a.get("role") for a in res["auras"]}
+    assert {"Minion", "Minion buff", "Curse"} <= roles
+    assert res["measured"]["spirit_free"] >= 0 and res["measured"]["damage"] > 25_000
+    gear = get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]["equipment"]
+    for slot in ("Helmet", "Amulet"):
+        assert any("Level of all Minion Skills" in m for m in gear[slot]["mods"]), slot

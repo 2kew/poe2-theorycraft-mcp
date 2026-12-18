@@ -37,6 +37,7 @@ _MOVEMENT = "#% increased movement speed"
 _SPIRIT = "# to spirit"
 _LIFE = "# to maximum life"
 _ES = "# to maximum energy shield"
+_MINION_LEVELS = "# to level of all minion skills"
 
 
 def _plain(conn: sqlite3.Connection, slot: str, base: str, item_level: int, rarity: str = "RARE") -> str:
@@ -258,7 +259,10 @@ def equip_realistic_gear(
     uncounted = {i["line"] for i in client.call("audit_unparsed_mods", build_id=build_id)["items"] if damage_coverage.mechanics_of(i["line"])}
     equipped: list[dict[str, Any]] = []
     raws: dict[str, str] = {}
-    dry = upgrades.runs_dry(client.call("get_stats", build_id=build_id)["stats"])
+    dressed = client.call("get_stats", build_id=build_id)["stats"]
+    dry = upgrades.runs_dry(dressed)
+    # Minion damage grows fastest with minion gem levels, and Spirit pays for more minions. PoB2's per-line weights miss both.
+    summoner = bool((dressed.get("offense") or {}).get("minion"))
     for slot, base in bases.items():
         now = _state(client, build_id)
         # What helps most changes while the character gets dressed: once it hits hard enough, toughness is worth more.
@@ -278,6 +282,8 @@ def equip_realistic_gear(
             force.insert(0, _MOVEMENT)
         if now["spirit"] < 0:
             force.insert(0, _SPIRIT)
+        if summoner:
+            force[:0] = [_MINION_LEVELS] + ([_SPIRIT] if _SLOTS.get(slot) in ("Amulet", "Body Armour") and _SPIRIT not in force else [])
         if dry and _SLOTS.get(slot) in ("Ring", "Amulet"):
             force.append(_MANA_REGEN)  # no ranking shows its value, because PoB2 never runs out of mana
         item = dict(measured.get(slot) or {"base_name": base, "lines": []})
