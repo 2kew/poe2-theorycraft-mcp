@@ -4094,6 +4094,13 @@ __EXTRA_CSS__
     return Math.max(0, ...named);
   }
 
+  // The price cap of the stage's stored searches, so a link built here keeps the same budget.
+  function stagePriceCap(stage) {
+    const caps = Object.values((stage || {}).trade_searches || {}).map(s => Number((s || {}).max) || 0).filter(n => n > 0);
+    if (caps.length) return Math.max(...caps);
+    return ({ campaign_early: 5, campaign_late: 10, early_maps: 50, endgame: 400 })[String((stage || {}).stage_type || "")] || 0;
+  }
+
   // Publishing measures what each stat is worth on this build and stores one search per item in trade_searches.
   // Guides without them can only be searched by name or item type.
   function buildPoE2TradeUrl(item) {
@@ -4103,7 +4110,8 @@ __EXTRA_CSS__
     if (item.otherKind) return ""; // nothing was measured for it, and a search by type alone finds poor items
     const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(DATA.tradeLeague);
     const lvl = stageLevel(DATA.stages[activeIdx] || {});
-    const cap = lvl > 0 && lvl < 100 ? { lvl } : {};
+    const price = stagePriceCap(DATA.stages[activeIdx] || {});
+    const cap = { ...(lvl > 0 && lvl < 100 ? { lvl } : {}), ...(price > 0 ? { max: price } : {}) };
     const link = s => baseUrl + "?q=" + encodeURIComponent(JSON.stringify(tradeQuery({ ...cap, ...s })));
 
     const wanted = (item.gp && item.gp.unique_option) || "";
@@ -5473,6 +5481,8 @@ def player_note(finding: dict[str, Any]) -> str:
     if code == "custom_modifiers_active":
         typed = message.split("Typed in: ", 1)[1].rstrip(".") if "Typed in: " in message else ""
         return "This guide's author changed the Path of Building numbers by hand here" + (f" ({typed})" if typed else "") + ", so the numbers can differ from your own character."
+    if code == "damage_best_case":
+        return "Path of Building counts every hit of this skill on one enemy. Against a single boss part of it misses, so the damage shown is a best case."
     if finding.get("severity") == "error" or code in ("feel_audit_failed", "passive_point_budget", "partial_guide"):
         return message
     if code == "profile_unverified" and (m := re.match(r"The (\w+) figure", message)):
@@ -5859,10 +5869,12 @@ def _measured_stats(client: PoB2Client, build_id: str, stats: dict[str, Any]) ->
     return {**shown, "damage_not_counted": damage_coverage.for_build(client, build_id)}
 
 
-def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list[dict[str, Any]]) -> None:
-    """Audit a stage that has no open build, from its own code, so leaving out build_id does not skip the check."""
+def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list[dict[str, Any]]) -> bool:
+    """Audit a stage that has no open build, from its own code, so leaving out build_id does not skip the check.
+
+    True when the code was measured again, so the stage's grade must be worked out again too."""
     if not st.pob_code:
-        return
+        return False
     problem = "no PoB2 session is available"
     if client is not None:
         try:
@@ -5874,7 +5886,7 @@ def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list
                 st.live_stats = _measured_stats(client, temp, opened["stats"])
             finally:
                 client.call("delete_session", build_id=temp)
-            return
+            return True
         except Exception as exc:
             problem = str(exc)
     findings.append(
@@ -5886,6 +5898,7 @@ def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list
             repair="Open the build with import_build or create_build and give its build_id, or paste a code from export_build.",
         )
     )
+    return False
 
 
 def _hydrate_guide(
@@ -5913,25 +5926,28 @@ def _hydrate_guide(
                             repair="To change or re-measure the stage, import its pob_code with import_build and use the new build_id.",
                         )
                     )
-                    _check_saved_code(client, st, i, findings)
-                    continue
-                findings.append(
-                    finding(
-                        "error",
-                        "build_export_failed",
-                        f"stages[{i}].build_id",
-                        f"PoB2 could not export build '{st.build_id}': {exc}",
-                        repair="Use a build_id from this session (create_build, import_build or clone_build), or remove build_id and give a pob_code.",
+                    exp = None
+                else:
+                    findings.append(
+                        finding(
+                            "error",
+                            "build_export_failed",
+                            f"stages[{i}].build_id",
+                            f"PoB2 could not export build '{st.build_id}': {exc}",
+                            repair="Use a build_id from this session (create_build, import_build or clone_build), or remove build_id and give a pob_code.",
+                        )
                     )
-                )
-                continue
-            exp["xml"] = strip_identifiers(drop_unequipped_items(exp["xml"]))
-            st.pob_code = encode_pob_code(exp["xml"])
-            st.live_stats = _measured_stats(client, st.build_id, exp["stats"])
-            refreshed = True
-            xml_by_stage[st.stage_id] = exp["xml"]
+                    continue
+            if exp is None:
+                refreshed = _check_saved_code(client, st, i, findings)
+            else:
+                exp["xml"] = strip_identifiers(drop_unequipped_items(exp["xml"]))
+                st.pob_code = encode_pob_code(exp["xml"])
+                st.live_stats = _measured_stats(client, st.build_id, exp["stats"])
+                refreshed = True
+                xml_by_stage[st.stage_id] = exp["xml"]
         elif refresh_live:
-            _check_saved_code(client, st, i, findings)
+            refreshed = _check_saved_code(client, st, i, findings)
         # Supports and reservation efficiency change what a buff costs, so the typed figure is often wrong.
         spirit = {str(g["gems"][0]["name"]).lower(): g["spirit_reserved"] for g in (st.live_stats or {}).get("skills") or [] if g.get("spirit_reserved") and g.get("gems")}
         for sk in st.skills:

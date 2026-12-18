@@ -33,7 +33,8 @@ def other_set_warnings(client: Any, build_id: str, stats: dict[str, Any]) -> lis
         seen = _select(client, work, other, 1).get("warnings") or []
     finally:
         client.call("delete_session", build_id=work)
-    return [f"With weapon set {other['weapon_set']} out: {w}" for w in seen if "Unmet " in w and w not in (stats.get("warnings") or [])]
+    shown = {w.split(" (needed by")[0] for w in stats.get("warnings") or []}
+    return [f"With weapon set {other['weapon_set']} out: {w}" for w in seen if "Unmet " in w and w.split(" (needed by")[0] not in shown]
 
 
 def _pay_for_rounds(rows: list[dict[str, Any]], pool: float, regen: float, round_s: float, most: int) -> tuple[int, str, float]:

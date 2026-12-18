@@ -409,7 +409,7 @@ local function _tc_unused_slots()
 		local main = item_in(pair[1])
 		local tags = main and main.base and main.base.tags or {}
 		if main and (tags.onehand or tags.bow) and not item_in(pair[2]) then
-			table.insert(found, pair[2] .. ": empty off hand")
+			table.insert(found, pair[2] .. (tags.bow and ": no quiver" or ": empty off hand (a shield, focus or second one-hand weapon)"))
 		end
 	end
 	local amulet = item_in("Amulet")
@@ -455,11 +455,11 @@ end
 -- Rain of Arrows, Firestorm and Ball Lightning keep hitting after the button press, and PoB2 counts those hits as if they
 -- never stopped. With a cooldown (Hourglass) they do stop. This is the part of the time in which the skill really hits.
 -- The second value is true when the length of one use is not known and the skill's base use time stands in for it.
-local function _tc_time_hitting(out)
+local function _tc_time_hitting(out, skill)
 	local uses = _tc_num(out.Speed)
 	if _tc_num(out.Cooldown) <= 0 or uses <= 0 or _tc_num(out.HitSpeed) <= uses * 1.01 then return 1, false end
 	local env = build and build.calcsTab and build.calcsTab.mainEnv
-	local skill = env and env.player and env.player.mainSkill
+	skill = skill or (env and env.player and env.player.mainSkill)
 	local granted = skill and skill.activeEffect and skill.activeEffect.grantedEffect
 	local seconds = _tc_num(out.Duration)
 	for _, set in ipairs(granted and granted.statSets or {}) do
@@ -481,14 +481,46 @@ local function _tc_hits_lost(out)
 	return (_tc_num(out.TotalDPS) + _tc_num(out.ImpaleDPS)) * (1 - _tc_time_hitting(out))
 end
 
--- Full DPS with the same correction, when the main skill is one of the skills it adds up.
-local function _tc_full_dps(out)
-	local group = build.skillsTab and build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
-	local full = _tc_num(out.FullDPS)
-	if full > 0 and group and group.includeInFullDPS then
-		full = math.max(0, full - _tc_hits_lost(out))
+-- PoB2 adds up Full DPS from one calculation per ticked skill. Each of those gets the same correction before it is
+-- added, so the total and its breakdown agree with combined_dps whichever skill is selected.
+-- Every new build loads PoB2's calculation modules again, which puts the originals back, so this runs before each calculation.
+local function _tc_install_full_dps_fix()
+	local calcs = build and build.calcsTab and build.calcsTab.calcs
+	if not calcs or not calcs.calcFullDPS or not calcs.perform then return end
+	calcs._tc_full_pass = calcs._tc_full_pass or 0
+	if calcs.calcFullDPS ~= calcs._tc_full_wrap then
+		local full = calcs.calcFullDPS
+		calcs._tc_full_wrap = function(...)
+			calcs._tc_full_pass = calcs._tc_full_pass + 1
+			local ok, a, b, c = pcall(full, ...)
+			calcs._tc_full_pass = calcs._tc_full_pass - 1
+			if not ok then error(a, 0) end
+			return a, b, c
+		end
+		calcs.calcFullDPS = calcs._tc_full_wrap
 	end
-	return full
+	if calcs.perform == calcs._tc_perform_wrap then return end
+	local perform = calcs.perform
+	calcs._tc_perform_wrap = function(env, ...)
+		local a, b, c = perform(env, ...)
+		local out = calcs._tc_full_pass > 0 and env and env.player and env.player.output
+		if out then
+			local share = _tc_time_hitting(out, env.player.mainSkill)
+			if share < 1 then
+				local lost = (_tc_num(out.TotalDPS) + _tc_num(out.ImpaleDPS)) * (1 - share)
+				out.TotalDPS = _tc_num(out.TotalDPS) * share
+				out.ImpaleDPS = out.ImpaleDPS and _tc_num(out.ImpaleDPS) * share or nil
+				out.CombinedDPS = math.max(0, _tc_num(out.CombinedDPS) - lost)
+			end
+		end
+		return a, b, c
+	end
+	calcs.perform = calcs._tc_perform_wrap
+end
+
+-- Full DPS: corrected per skill as PoB2 adds it up (see above).
+local function _tc_full_dps(out)
+	return _tc_num(out.FullDPS)
 end
 
 local function _tc_combined_dps(out)
@@ -530,6 +562,7 @@ end
 
 local function _tc_flush()
 	if not build then return end
+	_tc_install_full_dps_fix()
 	_tc_select_main_weapon_set()
 	build.modFlag = true
 	build.buildFlag = true
@@ -711,6 +744,16 @@ local function _tc_collect_stats_table()
 	local active_ge_ids = {}
 	for idx, grp in ipairs(build.skillsTab.socketGroupList or {}) do
 		local g_list = {}
+		-- Supports PoB2 applies to a skill of this group: a support that fits none of them does nothing.
+		local applied, has_actives = {}, false
+		for _, active in ipairs(build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.activeSkillList or {}) do
+			if active.socketGroup == grp then
+				has_actives = true
+				for _, eff in ipairs(active.effectList or {}) do
+					if eff.srcInstance then applied[eff.srcInstance] = true end
+				end
+			end
+		end
 		for _, gem in ipairs(grp.gemList or {}) do
 			local ge = gem.grantedEffect or (gem.gemData and gem.gemData.grantedEffect) or (gem.skillId and build.data.skills[gem.skillId])
 			local ge_id = (ge and ge.id) or (gem.gemData and gem.gemData.grantedEffectId) or gem.skillId
@@ -757,6 +800,7 @@ local function _tc_collect_stats_table()
 				skill_part = gem.skillPart,
 				stage_count = gem.skillStageCount,
 				err = gem.errMsg,
+				not_applied = (ge and ge.support and gem.enabled ~= false and has_actives and not applied[gem]) or nil,
 			})
 		end
 		local spirit_reserved = 0 -- supports and efficiency included
@@ -776,6 +820,8 @@ local function _tc_collect_stats_table()
 			is_main = (idx == build.mainSocketGroup),
 			main_active_skill = grp.mainActiveSkill or 1,
 			gems = g_list,
+			-- PoB2 adds groups like Thorns by itself; their gem has no name and nothing is socketed
+			added_by_pob2 = (#g_list == 1 and g_list[1].name == "" and grp.source ~= nil) or nil,
 		})
 	end
 
@@ -889,15 +935,36 @@ local function _tc_collect_stats_table()
 	end
 
 	local warnings = {}
+	-- What asks for more of an attribute than the character has, so the player knows what to fix.
+	local function needed_by(attr, have)
+		local env = build.calcsTab and build.calcsTab.mainEnv
+		local over, top, top_name, seen = {}, 0, nil, {}
+		for _, r in ipairs(env and env.requirementsTable or {}) do
+			local v = tonumber(r[attr]) or 0
+			if v > 0 then
+				local name = r.source
+				if r.sourceItem then
+					name = string.format("%s (%s)", r.sourceItem.name or "an item", tostring(r.sourceSlot or "item"))
+				elseif r.sourceGem then
+					local gem = r.sourceGem
+					name = string.format("%s level %s", (gem.gemData and gem.gemData.name) or gem.nameSpec or "a gem", tostring(gem.level or "?"))
+				end
+				if v > have and not seen[name] then seen[name] = true; table.insert(over, name) end
+				if v > top then top, top_name = v, name end
+			end
+		end
+		if #over == 0 and top_name then over[1] = top_name end
+		return #over > 0 and (" (needed by " .. table.concat(over, ", ") .. ")") or ""
+	end
 	local str_v = _tc_num(out.Str)
 	local dex_v = _tc_num(out.Dex)
 	local int_v = _tc_num(out.Int)
 	local req_str = _tc_num(out.ReqStr)
 	local req_dex = _tc_num(out.ReqDex)
 	local req_int = _tc_num(out.ReqInt)
-	if req_str > str_v then table.insert(warnings, string.format("Unmet Strength: %d / %d", str_v, req_str)) end
-	if req_dex > dex_v then table.insert(warnings, string.format("Unmet Dexterity: %d / %d", dex_v, req_dex)) end
-	if req_int > int_v then table.insert(warnings, string.format("Unmet Intelligence: %d / %d", int_v, req_int)) end
+	if req_str > str_v then table.insert(warnings, string.format("Unmet Strength: %d / %d", str_v, req_str) .. needed_by("Str", str_v)) end
+	if req_dex > dex_v then table.insert(warnings, string.format("Unmet Dexterity: %d / %d", dex_v, req_dex) .. needed_by("Dex", dex_v)) end
+	if req_int > int_v then table.insert(warnings, string.format("Unmet Intelligence: %d / %d", int_v, req_int) .. needed_by("Int", int_v)) end
 	local spirit_total = _tc_num(out.Spirit)
 	local spirit_unres = _tc_num(out.SpiritUnreserved, spirit_total)
 	if spirit_unres < 0 then table.insert(warnings, string.format("Negative unreserved Spirit: %d", spirit_unres)) end
@@ -1252,6 +1319,17 @@ function tc_modify_passives(payload_json)
 		end
 	end
 	table.sort(failed_switch)
+	if #failed_switch > 0 then -- say which IDs would have worked
+		local ids = {}
+		for nid, node in pairs(spec.allocNodes) do
+			if node.isAttribute then table.insert(ids, nid) end
+		end
+		table.sort(ids)
+		local shown = {}
+		for i = 1, math.min(#ids, 12) do shown[i] = tostring(ids[i]) end
+		table.insert(failed_switch, #ids == 0 and "this build has no Attribute nodes allocated yet: allocate them first (search_passives query='Attribute')"
+			or ("the allocated Attribute nodes are " .. table.concat(shown, ", ") .. (#ids > 12 and ", ..." or "")))
+	end
 
 	spec:BuildAllDependsAndPaths()
 	spec:AddUndoState()

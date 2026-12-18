@@ -24,7 +24,7 @@ _QUESTIONS: dict[str, dict[str, str]] = {
     },
     "character": {
         "ask": "What is your character's name? (It is read through Path of Building on your PC; you may be asked to sign in on the official website once.) A Path of Building code or link also works.",
-        "default": "",
+        "default": "Skip this if they already gave a code or link. Otherwise take the highest-level character in the newest league from list_pob_characters, name it in the answer, and offer to redo it for another one.",
     },
     "problem": {
         "ask": "What bothers you most: dying, bosses taking too long, or slow clearing?",
@@ -35,7 +35,7 @@ _QUESTIONS: dict[str, dict[str, str]] = {
 _GUIDE_FINISH = [
     "Fill in get_guide_template. `how_to_play` needs what to press while mapping and on bosses, and every short buff that has to be kept up, with the reason. Auras that stay on are not a step.",
     "Say in `weapon_set` which weapon set each skill uses. List what keeps the damage conditions up in `mechanic_upkeep`.",
-    "Run validate_build_guide until `ok` is true, then work through `improve_before_publishing`. Each entry is something an experienced player would notice: a weak item, a missing anoint, an empty slot.",
+    "Run validate_build_guide until `ok` is true, then work through the `improve_before_publishing` list in its reply. Each entry is something an experienced player would notice: a weak item, a missing anoint, an empty slot.",
     "publish_build_guide, then save_in_game_build_file so the passive tree can be followed inside the game.",
 ]
 

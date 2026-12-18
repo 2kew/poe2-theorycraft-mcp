@@ -88,7 +88,20 @@ def explain(terms: list[str]) -> dict[str, Any]:
             near += [all_terms[t] for t in difflib.get_close_matches(low, list(all_terms), n=5)]
             near += [row["term"] for word in low.split() if (row := lookup(word))]
             unknown[term] = list(dict.fromkeys(near))[:6]
-    out = {"definitions": found, "not_defined_by_the_game": unknown}
+    # damage_not_counted sorts lines into groups such as "Extra hits". Those names are this tool's, not the game's.
+    from poe2_mcp.damage_coverage import MECHANIC_NAMES
+
+    groups = {name.lower(): name for name in MECHANIC_NAMES}
+    ours = {term: groups[term.strip().lower()] for term in list(unknown) if term.strip().lower() in groups}
+    for term in ours:
+        del unknown[term]
+    out: dict[str, Any] = {"definitions": found, "not_defined_by_the_game": unknown}
+    if ours:
+        out["group_names_of_damage_not_counted"] = {
+            term: f"'{name}' is a group in damage_not_counted, not a game keyword. Read the lines listed under it and look up the game words in them "
+            "(for example Projectile, Chain, Shock, Curse); each line names the item, passive or gem it comes from."
+            for term, name in ours.items()
+        }
     # "Unbound" is only explained by the skill Unbound Avatar, and "Avidity" is the name of a passive.
     if unknown and (skills := _skills_named(list(unknown))):
         out["explained_by_these_skills"] = skills

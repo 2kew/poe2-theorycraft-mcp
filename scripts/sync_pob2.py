@@ -43,7 +43,8 @@ def checkout_pob2(branch: str = "tested") -> str:
             f"{POB2_DIR} has changes of its own, so it was left alone. Commit or stash them there, or point POE2_POB2_DIR at another folder, and run setup again."
         )
     git("fetch", "--depth", "1", "origin", TESTED_POB2_COMMIT if branch == "tested" else branch)
-    git("checkout", "-q", "--detach", TESTED_POB2_COMMIT if branch == "tested" else "FETCH_HEAD")
+    # Ignored files of the player's own (settings, builds) are never overwritten by a tracked file of the same name.
+    git("checkout", "-q", "--no-overwrite-ignore", "--detach", TESTED_POB2_COMMIT if branch == "tested" else "FETCH_HEAD")
     return git("rev-parse", "--short", "HEAD")
 
 

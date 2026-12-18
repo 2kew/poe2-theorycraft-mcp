@@ -29,7 +29,7 @@ RULES
 3. PoB2's DPS is not the whole build. Read `damage_not_counted` in `get_build_stats`, look each mechanic up with `explain_keywords`, estimate it (`estimate_impale_combo`, `simulate_mechanic_hypothesis`), and say what a number leaves out.
 4. Do not invent builds by hand. `rank_main_skills` shows what is strong at a level, and `draft_stage` builds a whole guide stage by measuring. Then improve it.
 5. Before you recommend or publish a build, run `find_upgrades` on it. It finds weak items, missing anoints, empty slots and better supports by measuring them.
-6. Guides: `get_guide_template` -> `validate_build_guide` until `ok` -> work through `improve_before_publishing` -> `publish_build_guide`.
+6. Guides: `get_guide_template` -> `validate_build_guide` until `ok` -> work through the `improve_before_publishing` list in its reply -> `publish_build_guide`.
 7. Never recommend a gem marked `retired_or_unavailable` or `granted_only`, or a passive of another ascendancy.
 8. Do not start game-file extraction when refreshing or simulating a build.
 9. Write for the person playing: item names, levels, numbers, buttons. No tool names. Explain game terms to new players.
@@ -248,7 +248,9 @@ def search_passives(
     class_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Search passives by node_type, ascendancy or class_name. class_name accepts a class or ascendancy.
-    Unknown names are rejected. matched_class_variants identifies matching versions of a shared node."""
+    node_type is Normal, Notable, Keystone, Socket (a jewel socket), ClassStart or AscendClassStart. The small attribute
+    nodes are Normal nodes named 'Attribute': search query='Attribute'. Unknown names are rejected.
+    matched_class_variants identifies matching versions of a shared node."""
     with _conn() as conn:
         return db.search_passives(
             conn,
@@ -742,9 +744,34 @@ def get_build_stats(
     client = get_pob_client()
     res = client.call("audit_unparsed_mods", build_id=build_id)  # carries the stats too, so PoB2 calculates once
     out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"], include_node_ids=include_allocated_node_ids, include_item_mods=include_item_mods)}
+    out["dps_to_quote"] = _dps_to_quote(out["stats"])
     missing = damage_coverage.summarize(res)
     out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing} if missing else {"note": "Nothing: PoB2 counts every damage line it found on this build."}
     return out
+
+
+def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
+    """Which of PoB2's damage numbers to quote, because three different ones sit side by side."""
+    off = stats.get("offense") or {}
+    name = off.get("main_skill_name") or "the main skill"
+    main = float(off.get("combined_dps") or 0)
+    full = float(off.get("full_dps") or 0)
+    ticked = [g for g in stats.get("skills") or [] if g.get("include_in_full_dps") and g.get("enabled", True)]
+    main_ticked = any(g.get("is_main") for g in ticked)
+    words = (
+        f"Quote combined_dps ({main:,.0f}) for {name}: its hits plus the ailments PoB2 counts. total_dps is the hits alone."
+    )
+    if off.get("shows_average_damage"):
+        words = f"{name} deals its damage per use, so quote average_damage ({float(off.get('average_damage') or 0):,.0f}) per use, not a per-second number."
+    all_skills = main
+    if full > 0 and not off.get("shows_average_damage"):
+        all_skills = full if main_ticked else full + main
+        names = ", ".join(dict.fromkeys(str(e.get("name")) for e in off.get("full_dps_breakdown") or [] if e.get("name")))
+        words += (
+            f" full_dps ({full:,.0f}) adds up only the skills ticked for Full DPS ({names})"
+            + ("." if main_ticked else f", and {name} is not one of them, so with everything together it is about {all_skills:,.0f}.")
+        )
+    return {"main_skill": round(main, 1), "all_skills_together": round(all_skills, 1), "note": words}
 
 
 @mcp.tool()
@@ -797,7 +824,8 @@ def find_upgrades(
 
     Use it for "what should I upgrade" and on every guide stage before publishing. `fix_first` lists unused slots, unmet
     requirements, low resistances and gem levels. `upgrades` ranks realistic gear for every worn rare (with a trade link),
-    every possible anoint and better supports, each with its measured gain in damage and toughness. `next_passives` are the best
+    every possible anoint and better supports, each with its measured gain in damage and toughness. `best_for_survival` ranks
+    the same changes by toughness alone, so there is no need to run it again for a character that dies. `next_passives` are the best
     reachable passives. `goal`: 'damage', 'survival' or 'balanced'. `budget_exalted` is the highest price per item.
     It takes one or two minutes. `areas` limits it to some of 'gear', 'anoint', 'supports', 'passives' if your app stops long calls."""
     with _conn() as conn:

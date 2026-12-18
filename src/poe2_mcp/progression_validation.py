@@ -198,26 +198,31 @@ def is_basic_attack(name: str) -> bool:
     return bool(gem and gem.basic)
 
 
-def quest_reward_totals(level: int) -> dict[str, float]:
-    """The most each quest reward line can add up to by this level, keyed by its text with the number as '#'.
+def quest_reward_choices(level: int) -> list[dict[str, Any]]:
+    """Every quest reward a character of this level can have: its PoB2 config key and its options.
 
-    For a reward with options, each option counts, since the player picks one."""
+    Each option maps its lines (text with the number as '#') to their numbers. A quest gives exactly one option."""
     path = Path(POB2_SRC_DIR) / "Data" / "QuestRewards.lua"
     if not path.is_file():
-        return {}
-    out: dict[str, float] = {}
+        return []
+    out: list[dict[str, Any]] = []
     for block in path.read_text(encoding="utf-8", errors="replace").split('["Act"]')[1:]:
         area = re.search(r'\["AreaLevel"\]\s*=\s*(\d+)', block)
         if not area or int(area.group(1)) > level + _QUEST_LEVEL_SLACK:
             continue
-        lines = re.findall(r'\["Stat"\]\s*=\s*"([^"]+)"', block) or [ln for opt in re.findall(r'^\s*"([^"]+)",\s*$', block, re.M) for ln in opt.split("\\n\\t")]
-        best: dict[str, float] = {}
-        for line in lines:
-            if m := re.search(r"\d+(?:\.\d+)?", line):
-                key = quest_line_key(line)
-                best[key] = max(best.get(key, 0), float(m.group()))
-        for key, value in best.items():
-            out[key] = out.get(key, 0) + value
+        field = {k: v for k, v in re.findall(r'\["(Description|Area|Info)"\]\s*=\s*"([^"]*)"', block)}
+        stat = re.findall(r'\["Stat"\]\s*=\s*"([^"]+)"', block)
+        texts = stat or re.findall(r'^\s*"([^"]+)",?\s*$', block, re.M)
+        options = []
+        for text in texts:
+            option: dict[str, float] = {}
+            for line in text.split("\\n\\t"):
+                if m := re.search(r"\d+(?:\.\d+)?", line):
+                    option[quest_line_key(line)] = option.get(quest_line_key(line), 0) + float(m.group())
+            if option:
+                options.append(option)
+        if options:
+            out.append({"config_key": f"quest{field.get('Description', '')}{field.get('Area', '')}{field.get('Info', '')}", "options": options})
     return out
 
 

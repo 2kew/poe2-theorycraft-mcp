@@ -132,7 +132,10 @@ def test_upgrades_are_measured_and_explained(found: dict[str, Any]) -> None:
     anoint = next(r for name, r in by_change.items() if name.startswith("Anoint"))
     assert anoint["now"] == "Insulated Treads" and anoint["cost"].count(",") == 2
     assert any(name.startswith("Lightning Arrow: add") for name in by_change)
-    assert not any(key.startswith("_") for row in found["upgrades"] + found["other_anoints"] for key in row)
+    assert not any(key.startswith("_") for row in found["upgrades"] + found["other_anoints"] + found["best_for_survival"] for key in row)
+    # The same measurements ranked by toughness, so a build that dies sees what keeps it alive without a second scan.
+    assert found["best_for_survival"] and all(r["toughness_pct"] >= 2 and r["change"] for r in found["best_for_survival"])
+    assert isinstance(found["passive_points_left"], int) and "toughness_pct" in found["how_to_use"]
 
 
 def test_free_fixes_come_first(found: dict[str, Any]) -> None:
@@ -553,3 +556,93 @@ def test_every_trade_link_keeps_the_price_cap():
     ]}
     found = trade_search.build_trade_searches(measured, "early_maps", budget=10)
     assert found["Ring 1"]["max"] == 10 and found["Flask 1"]["max"] == 10
+
+
+def test_an_unmet_attribute_names_what_needs_it_and_a_useless_curse_comes_first():
+    """Testers could not tell which gem needed 126 Intelligence, and a level 17 curse was counted on level 82 enemies."""
+    build_id = server.create_build("Witch", level=85, name="Needs")["build_id"]
+    server.set_skill_setup(build_id, gems=[{"name": "Fireball"}])
+    server.set_skill_setup(build_id, gems=[{"name": "Despair", "level": 5}], set_as_main=False)
+    fixes = [f["fix"] for f in upgrades.fix_first(get_pob_client(), server._conn(), build_id)]
+    assert any(f.startswith("Unmet Intelligence") and "needed by" in f and "Despair level 5" in f for f in fixes)
+    assert any("Despair does nothing to enemies above level" in f for f in fixes)
+
+
+def test_the_stats_say_which_damage_number_to_quote():
+    """A tester saw 49,705, 49,441 and 8,108 side by side: Full DPS left out the main skill, which was not ticked."""
+    build_id = server.create_build("Witch", level=60, name="Quote")["build_id"]
+    server.set_skill_setup(build_id, gems=[{"name": "Fireball"}], include_in_full_dps=False)
+    server.set_skill_setup(build_id, gems=[{"name": "Frostbolt"}], set_as_main=False, include_in_full_dps=True)
+    stats = server.get_build_stats(build_id)
+    quote, off = stats["dps_to_quote"], stats["stats"]["offense"]
+    assert quote["main_skill"] == pytest.approx(off["combined_dps"], rel=1e-3)
+    assert off["full_dps"] > 0 and quote["all_skills_together"] == pytest.approx(off["full_dps"] + off["combined_dps"], rel=1e-3)
+    assert "is not one of them" in quote["note"]
+
+
+def test_one_quest_gives_one_of_its_rewards():
+    """Seven Pillars gives one choice. Typing two of its choices in a quest block, or one beside PoB2's own setting, is changing numbers by hand."""
+    build_id = server.create_build("Monk", level=70, name="Pillars")["build_id"]
+    server.set_custom_mods(build_id, mods=["12% increased Cooldown Recovery Rate"], group_title="Campaign Quest Rewards")
+    assert "custom_modifiers_active" not in str(server.get_build_stats(build_id))
+    server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "+5 to all Attributes"})
+    assert "custom_modifiers_active" in str(server.get_build_stats(build_id)), "PoB2's own setting already picks this quest's reward"
+    server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "None"})
+    server.set_custom_mods(build_id, mods=["12% increased Cooldown Recovery Rate", "+5% to all Elemental Resistances"], group_title="Campaign Quest Rewards", mode="replace")
+    stats = str(server.get_build_stats(build_id))
+    assert "custom_modifiers_active" in stats and "all Elemental Resistances" in stats
+
+
+def test_a_weapon_the_character_can_hold_is_found_even_if_it_is_old():
+    """At level 90 every new bow needs about 150 Dexterity. A character with 7 must still get a bow it can use."""
+    from poe2_mcp import gearing
+
+    build_id = server.create_build("Witch", level=90, name="Bowless")["build_id"]
+    server.set_skill_setup(build_id, gems=[{"name": "Lightning Arrow", "level": 1}])
+    with server._conn() as conn:
+        base = gearing.best_weapon_base(get_pob_client(), conn, build_id, ["Bow"])
+        need = conn.execute("SELECT req_dex FROM bases WHERE name = ?", (base,)).fetchone()["req_dex"] or 0
+    assert need <= 7, base
+
+
+def test_a_new_skill_with_another_weapon_keeps_the_old_weapon_until_it_is_usable():
+    """Lightning Arrow until level 21 was paired with the crossbow of the next skill."""
+    first = server.draft_stage("Lightning Arrow", 15, class_name="Ranger")
+    second = server.draft_stage("Glacial Bolt", 24, from_build_id=first["build_id"])
+    steps = second["guide_stage"]["leveling_steps"]
+    with server._conn() as conn:
+        classes = [conn.execute("SELECT item_class FROM bases WHERE name = ?", (s["gear_bases"][0],)).fetchone()["item_class"] for s in steps]
+    assert classes == ["Bow", "Crossbow"], (steps, classes)
+    stats = server.get_build_stats(second["build_id"])["stats"]
+    assert "Lightning Arrow" not in str(stats["skills"]) and not stats["warnings"]
+
+
+def test_a_delayed_skill_is_corrected_in_full_dps_when_another_skill_is_selected():
+    """Sol: Rain of Arrows with Hourglass, ticked for Full DPS but not the main skill, kept its uncorrected number."""
+    client = get_pob_client()
+    build_id = server.create_build("Ranger", level=88, name="Both")["build_id"]
+    server.equip_realistic_gear(build_id, slots=["Weapon 1"], weapon_base="Zealot Bow")
+    rain = server.set_skill_setup(build_id, gems=[{"name": "Rain of Arrows"}, {"name": "Hourglass"}], include_in_full_dps=True)["group_index"]
+    alone = client.call("get_stats", build_id=build_id)["stats"]["offense"]["combined_dps"]
+    server.set_skill_setup(build_id, gems=[{"name": "Lightning Arrow"}], include_in_full_dps=False)
+    off = client.call("get_stats", build_id=build_id)["stats"]["offense"]
+    assert off["main_skill_name"] == "Lightning Arrow"
+    entry = next(e for e in off["full_dps_breakdown"] if e["name"] == "Rain of Arrows")
+    assert entry["dps"] == pytest.approx(alone, rel=0.02) and off["full_dps"] == pytest.approx(alone, rel=0.02)
+    assert rain
+
+
+def test_the_tools_own_group_names_are_not_called_unknown_game_words():
+    said = keywords.explain(["Extra hits", "Curses and Marks"])
+    assert not said["not_defined_by_the_game"] and set(said["group_names_of_damage_not_counted"]) == {"Extra hits", "Curses and Marks"}
+
+
+def test_upgrade_and_unique_rankings_take_the_same_goal_words():
+    from poe2_mcp import optimizer
+
+    assert optimizer._checked_objective("survival", ("balanced", "dps", "combined_dps", "ehp")) == "ehp"
+
+
+def test_a_best_case_number_is_explained_to_the_player():
+    note = web_guide.player_note({"code": "damage_best_case", "severity": "warning", "message": "PoB2 lets one enemy be hit 9 times per second"})
+    assert "best case" in note and "PoB2" not in note

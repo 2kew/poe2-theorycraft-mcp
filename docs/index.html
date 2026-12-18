@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-4CaGozNhz/raBbOeQoI1dvpxN60zsvqh/5Vjry6AisA='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ChTk6gGfmxpgifxmoxI7nSUWhA0fF0PO9PRgdHT1BQg='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 :root {
@@ -3862,6 +3862,13 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     return Math.max(0, ...named);
   }
 
+  // The price cap of the stage's stored searches, so a link built here keeps the same budget.
+  function stagePriceCap(stage) {
+    const caps = Object.values((stage || {}).trade_searches || {}).map(s => Number((s || {}).max) || 0).filter(n => n > 0);
+    if (caps.length) return Math.max(...caps);
+    return ({ campaign_early: 5, campaign_late: 10, early_maps: 50, endgame: 400 })[String((stage || {}).stage_type || "")] || 0;
+  }
+
   // Publishing measures what each stat is worth on this build and stores one search per item in trade_searches.
   // Guides without them can only be searched by name or item type.
   function buildPoE2TradeUrl(item) {
@@ -3871,7 +3878,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     if (item.otherKind) return ""; // nothing was measured for it, and a search by type alone finds poor items
     const baseUrl = "https://www.pathofexile.com/trade2/search/poe2/" + encodeURIComponent(DATA.tradeLeague);
     const lvl = stageLevel(DATA.stages[activeIdx] || {});
-    const cap = lvl > 0 && lvl < 100 ? { lvl } : {};
+    const price = stagePriceCap(DATA.stages[activeIdx] || {});
+    const cap = { ...(lvl > 0 && lvl < 100 ? { lvl } : {}), ...(price > 0 ? { max: price } : {}) };
     const link = s => baseUrl + "?q=" + encodeURIComponent(JSON.stringify(tradeQuery({ ...cap, ...s })));
 
     const wanted = (item.gp && item.gp.unique_option) || "";

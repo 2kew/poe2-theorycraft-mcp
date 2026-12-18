@@ -363,7 +363,7 @@ def test_empty_slots_are_reported(builds: list[str]) -> None:
     server.equip_item(bid, raw_text="Rarity: RARE\nNeck\nLapis Amulet\nItem Level: 82\n", simulation_only=True)
     server.equip_item(bid, raw_text=DAGGER, slot_name="Weapon 1", simulation_only=True)
     unused = server.get_build_stats(bid)["stats"]["unused_slots"]
-    assert "Amulet: no anoint" in unused and "Weapon 2: empty off hand" in unused
+    assert "Amulet: no anoint" in unused and any(u.startswith("Weapon 2: empty off hand (a shield") for u in unused)
 
 
 def test_author_is_warned_about_pinnacle_labels_tool_words_and_empty_slots() -> None:

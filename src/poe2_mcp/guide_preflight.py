@@ -616,7 +616,13 @@ def check_authored_fields(spec: BuildGuideSpec) -> list[Finding]:
                     )
                 )
         if not st.build_id and not st.pob_code:
-            out.append(finding("warning", "stage_without_build", base, "No build_id or pob_code, so gear and stats were not checked."))
+            out.append(
+                finding(
+                    "error", "stage_without_build", base,
+                    f"{st.label}: this stage has no build, so players get no skills, gear or numbers to follow.",
+                    repair="Make the stage with draft_stage (or import_build for a code), then put its build_id on the stage.",
+                )
+            )
         out.extend(_check_damage_profiles(st.damage_profiles, base))
         for j, gear in enumerate(st.gear_priorities):
             if gear.trade_url.strip() and not is_trade_search_url(gear.trade_url):
@@ -883,6 +889,9 @@ def check_damage_gaps(st: Any, base: str) -> list[Finding]:
         typed = coverage["custom_modifiers_active"] if isinstance(coverage["custom_modifiers_active"], list) else []
         lines = f" Typed in: {'; '.join(typed[:6])}." if typed else ""
         out.append(finding("warning", "custom_modifiers_active", f"{base}.live_stats", f"Custom modifiers are switched on, so PoB2's figures include adjustments you typed in. Say which in the profile's method.{lines}"))
+    for note in coverage.get("counted_on_every_use") or []:
+        if "best case" in str(note):
+            out.append(finding("warning", "damage_best_case", f"{base}.damage_profiles", str(note)))
     out.extend(_overfull_figures(st, base))
     offense = (st.live_stats or {}).get("offense") or {}
     answered: set[str] = set()
@@ -983,7 +992,10 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
         skills = (st.live_stats or {}).get("skills")  # left out of a saved guide
         main = next((s for s in skills or [] if s.get("is_main")), None)
         # Only supports that are switched on and work with the skill count, and only on the skill the stage is about.
-        linked = sum(1 for g in (main or {}).get("gems") or [] if g.get("support") and g.get("enabled", True) and not g.get("err")) if main and main.get("enabled", True) else 0
+        linked = sum(
+            1 for g in (main or {}).get("gems") or []
+            if g.get("support") and g.get("enabled", True) and not g.get("err") and not g.get("not_applied")
+        ) if main and main.get("enabled", True) else 0
         if skills is not None and level >= 8 and linked < supports:
             add("unfinished_supports", "skills", f"the main skill has {linked} working support gem(s). This stage needs at least {supports}.",
                 f"Run optimize_supports on {build} with fill_slots, then set_skill_setup with the recommended link.")
@@ -993,6 +1005,10 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
         if skills is not None and dps < 0.1 * floor and claimed < floor:
             add("no_damage", "damage_profiles", f"the main skill deals {dps:,.0f} damage per second, and {floor:,.0f} is the least that works here.",
                 f"Check the main skill and its weapon on {build} (get_build_stats). If PoB2 cannot count this build's damage, give your estimate in damage_profiles with its method. Otherwise choose another skill (rank_main_skills, then draft_stage).")
+        spirit = ((st.live_stats or {}).get("defense") or {}).get("spirit_unreserved")
+        if spirit is not None and float(spirit) < 0:
+            add("spirit_negative", "skills", f"the skills need {-float(spirit):.0f} more Spirit than the character has, so the game switches one of them off.",
+                f"Remove a buff or lower its gem level on {build}, or add Spirit (a sceptre, a body armour with Spirit). draft_stage at a later level also works.")
         used = char.get("passive_points_used")
         if used is not None and used < int(share * (level - 1)):
             add("unfinished_passives", "passives", f"only {used} passive points are spent, but a level {level} character has at least {level - 1}.",

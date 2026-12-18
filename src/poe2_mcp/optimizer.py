@@ -21,8 +21,14 @@ MAX_SUPPORTS_PER_SKILL = 5
 MAX_ASCENDANCY_POINTS = 8
 
 
+# The words find_upgrades and players use for the same goals.
+_OBJECTIVE_ALIASES = {"survival": "ehp", "toughness": "ehp", "defence": "ehp", "defense": "ehp", "damage": "dps"}
+
+
 def _checked_objective(value: str, choices: tuple[str, ...]) -> str:
     name = value.strip().lower()
+    if name not in choices and _OBJECTIVE_ALIASES.get(name) in choices:
+        name = _OBJECTIVE_ALIASES[name]
     if name not in choices:
         raise ValueError(f"Unknown objective {value!r}. Choose from {', '.join(choices)}.")
     return name

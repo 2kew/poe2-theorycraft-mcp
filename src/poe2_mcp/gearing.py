@@ -95,15 +95,19 @@ def _weights(goal: str, now: dict[str, Any], stage: str) -> tuple[tuple[float, f
 
 def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str, weapon_types: list[str]) -> str | None:
     """The base of these weapon types that gives the main skill the most damage at the character's level."""
-    level = int(client.call("get_stats", build_id=build_id)["stats"]["character"].get("level") or 1)
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    level = int(stats["character"].get("level") or 1)
+    have = {a: float((stats.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int")}
     options: list[str] = []
     for kind in weapon_types:
         rows = conn.execute(
-            "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
-            "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC LIMIT 8",
+            "SELECT name, req_str, req_dex, req_int FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+            "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC",
             (kind, max(level, 1)),
-        )
-        options += [r["name"] for r in rows]
+        ).fetchall()
+        # The newest bases, and also the best ones the character can already hold: those can be older ones.
+        holdable = [r for r in rows if all((r[f"req_{a}"] or 0) <= have[a] for a in have)]
+        options += list(dict.fromkeys([r["name"] for r in rows[:8]] + [r["name"] for r in holdable[:3]]))
     if not options:
         return None
     res = client.call("measure_changes", build_id=build_id, changes=[{"slot": "Weapon 1", "raw": _plain(conn, "Weapon 1", b, level)} for b in options])

@@ -62,6 +62,7 @@ _ENDGAME_STAGE_RE = re.compile(r"map|endgame|pinnacle|boss|uber", re.I)
 _PASSIVE_ROLE_RE = re.compile(r"aura|spirit|persist|passive|reserv|herald", re.I)
 _OPTIONAL_ROLE_RE = re.compile(r"move|travel|mobility|optional", re.I)
 _UPKEEP_NOTE_RE = re.compile(r"\bkeep\b[^.;]{0,40}\bup\b|\bupkeep\b|100% uptime|\brefresh\b", re.I)
+_GRANTED_RE = re.compile(r"\bgrant(?:s|ed)\b|\bcomes? with\b", re.I)  # the warning asks the guide to say this
 _NOT_A_GEM_RE = re.compile(r"\b(?:flasks?|charms?|dodge(?: roll)?)\b", re.I)
 _STAGE_CUE_RE = re.compile(
     r"\bacts?\s*\d|\b(?:lv|lvl|level)\.?\s*\d|\bonce you\b|\bunlock|\bafter (?:act|level)|"
@@ -841,7 +842,7 @@ def _check_guide_rotation(report: _Report, spec: Any, stages: list[Any], substan
                 mentions.setdefault(hit.group(0).lower(), []).append((phase, step.path, cue))
             if step.skill and has_skills:
                 clean = re.sub(r"\s*\([^)]*\)", "", step.skill).strip().lower()
-                if clean and not _NOT_A_GEM_RE.search(clean) and not any(clean in blob for blob in stage_blob.values()) and not (names and names.search(step.skill)) and not is_basic_attack(clean):
+                if clean and not _NOT_A_GEM_RE.search(clean) and not any(clean in blob for blob in stage_blob.values()) and not (names and names.search(step.skill)) and not is_basic_attack(clean) and not _GRANTED_RE.search(step.text):
                     report.add(
                         "warning", "rotation_skill_not_in_build", step.path,
                         f"'{step.skill}' is not a listed skill in any stage. Add it, or say which item or passive grants it.",

@@ -337,7 +337,7 @@ def runs_dry(stats: dict[str, Any]) -> bool:
     return int(stats["character"].get("level") or 1) >= 45 and income < 0.6 * cost * rate and pool / (cost * rate - income) < 15
 
 
-def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> list[dict[str, str]]:
+def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage_type: str | None = None) -> list[dict[str, str]]:
     """Problems and unused things that cost nothing or little to fix. These come before any purchase."""
     stats = client.call("get_stats", build_id=build_id)["stats"]
     char, defence = stats["character"], stats["defense"]
@@ -349,7 +349,9 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> li
 
     for w in stats.get("warnings") or []:
         if "Unmet" in w:
-            add(w, "The skill or item behind it does not work until this is met.")
+            add(w, "What needs it does not work until this is met. Raise the attribute, or use a lower level of the gem named.")
+    for line in damage_coverage.for_build(client, build_id).get("counted_but_has_no_effect") or []:
+        add(line, "PoB2's damage number counts it anyway, so the real damage is lower until this is fixed.")
     if (spirit := defence.get("spirit_unreserved")) is not None and spirit < 0:
         add(f"The auras need {-spirit:.0f} more Spirit than the character has.", "The game switches off what cannot be paid. On an imported character, first check that the quest Spirit rewards are ticked.")
     offence = stats["offense"]
@@ -365,14 +367,15 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> li
     low = [f"{n} {defence[k]:.0f}%" for n, k in (("Fire", "fire_res"), ("Cold", "cold_res"), ("Lightning", "lightning_res")) if defence.get(k) is not None and defence[k] < target]
     if low:
         add(f"Raise resistances to {target}%: {', '.join(low)}.", "Low resistances are the most common cause of sudden deaths.")
-    stage = feel_audit.resolve_stage_type("campaign_early" if level < 34 else "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame", level)
+    # A guide stage has its own targets (a pinnacle stage needs more than its level alone says), so the two messages agree.
+    stage = feel_audit.resolve_stage_type(stage_type or ("campaign_early" if level < 34 else "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame"), level)
     hits = {kind: defence.get(f"{kind}_max_hit") for kind in ("phys", "fire", "cold", "lightning")}
     weakest = min((float(v) for v in hits.values() if v), default=0.0)  # None is immune
     least = feel_audit.STAGE_TARGETS[stage]["max_hit_floor"]
     if 0 < weakest < least:
         add(
-            f"Too easy to kill in one hit: the biggest hit survived is {weakest:,.0f}, and about {least:,.0f} is the safe minimum at this level.",
-            "More maximum Life and Energy Shield help against everything. Run find_upgrades with goal='survival' for the best items and passives.",
+            f"Too easy to kill in one hit: the biggest hit survived is {weakest:,.0f}, and about {least:,.0f} is the safe minimum for {stage.replace('_', ' ')}.",
+            "More maximum Life and Energy Shield help against everything. `best_for_survival` in find_upgrades lists the changes that add the most toughness.",
         )
     for free in stats.get("unused_slots") or []:
         if "anoint" in free and level < _ANOINT_LEVEL:
@@ -393,6 +396,10 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> li
         have = int(gems[0].get("level") or 0)
         if best and have and min(best, 20) - have >= (1 if group.get("is_main") else 3):
             low_gems.append(f"{name} {have} to {min(best, 20)}")
+        for g in supports:
+            if g.get("not_applied") and g.get("enabled", True):
+                add(f"{g['name']} does nothing on {name}.", "The support does not fit this skill, so it takes a socket for nothing. See `supports` for one that fits.")
+        supports = [g for g in supports if not g.get("not_applied")]
         if group.get("is_main") and level >= 40 and len(supports) < (4 if level >= 65 else 3):
             add(f"{name} has {len(supports)} supports.", "Every free support socket of the main skill is lost damage. See `supports`.")
         for g in gems:
@@ -492,16 +499,30 @@ def find_upgrades(
                     ranked.append({"change": change, "cost": s.get("cost", "a support gem"), **{k: s[k] for k in ("damage_pct", "damage_includes", "warning") if k in s}})
                     supports += found[1:4]
     passives: list[dict[str, Any]] = []
+    points_left = max(0, progression_validation.usual_passive_points(level) - int(stats["character"].get("passive_points_used") or 0))
     if "passives" in areas:
         objective = {"balanced": "balanced", "damage": "dps", "survival": "ehp"}[goal]
         tree = optimizer.optimize_passives(client, conn, build_id, max_distance=5, objective=objective, top_n=5, max_candidates=30)
         passives = [
-            {"passive": n["name"], "points": n["points_cost"], "damage_pct": round(n["pct_dps"], 1), "toughness_pct": n["pct_ehp"], "gives": n["stats"], **({"warning": n["warning"]} if n.get("warning") else {})}
+            {
+                "passive": n["name"], "points": n["points_cost"], "damage_pct": round(n["pct_dps"], 1), "toughness_pct": n["pct_ehp"], "gives": n["stats"],
+                **({"warning": n["warning"]} if n.get("warning") else {}),
+                **({"needs_respec": f"Needs {n['points_cost']} points and about {points_left} are free: take them from weaker passives (a respec costs gold)."}
+                   if n["points_cost"] > points_left else {}),
+            }
             for n in tree["top_nodes"]
             if n["score"] > 0
-        ]
+        ]  # fmt: skip
 
+    # The same measurements ranked by toughness alone, so a build that dies is not shown only damage.
+    tough = sorted(
+        (r for r in [*ranked, *anoint["upgrades"][1:], *passives] if r.get("toughness_pct", 0) >= 2),
+        key=lambda r: -r["toughness_pct"],
+    )[:3] if goal != "survival" else []
     ranked = sorted((r for r in ranked if weighed(r) >= 1), key=weighed, reverse=True)
+    for r in supports:
+        if not r.get("replaces"):
+            r["uses_free_socket"] = True
     for rows in (ranked, anoint["upgrades"]):
         for r in rows:
             for key in ("_raw", "_node", "score_pct"):
@@ -511,7 +532,14 @@ def find_upgrades(
         "goal": goal,
         "fix_first": fix_first(client, conn, build_id),
         "upgrades": ranked[:top],
+        "best_for_survival": [
+            {k: v for k, v in r.items() if not k.startswith("_") and k != "score_pct"}
+            | ({"change": f"Anoint the amulet with {r['anoint']}"} if "anoint" in r and "change" not in r else {})
+            | ({"change": f"Take the passive {r['passive']}"} if "passive" in r else {})
+            for r in tough
+        ],
         "next_passives": passives,
+        "passive_points_left": points_left,
         "other_supports": supports,
         "other_anoints": anoint["upgrades"][1:4],
         "gear_already_fine": gear["already_fine"],
@@ -522,7 +550,10 @@ def find_upgrades(
         ),
         "damage_not_counted": missing if not combo else [m for m in missing if m != "Impale"],
         "how_to_use": (
-            "Each gain is one change on its own, measured on this build; they do not add up exactly. Items in `look_for` are realistic, "
+            "Each gain is one change on its own, measured on this build; they do not add up exactly. `toughness_pct` is the change in "
+            "PoB2's effective life against an average mix of hits, not in the biggest hit survived, so a conditional or evasion bonus can look "
+            "better there than against one big hit. `passive_points_left` assumes every campaign quest that gives points is done. "
+            "A support with `uses_free_socket` goes into an empty support socket. Items in `look_for` are realistic, "
             "not perfect, rolls. Tell the player `fix_first` before any purchase, then the top upgrades in plain words with their links "
             "(the trade site needs a login)."
             + (" Supports and passives are ranked without the mechanics in damage_not_counted or Impale, so check them before recommending." if missing else "")

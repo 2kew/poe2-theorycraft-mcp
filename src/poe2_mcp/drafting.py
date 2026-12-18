@@ -380,7 +380,7 @@ def rank_main_skills(
             bases["Wand"] = _typical_weapon(conn, wand["name"], level)
         usual = set(gearing._CLASS_ATTRIBUTES.get(class_name.strip().title(), ("str", "dex", "int")))
         gems = conn.execute(
-            "SELECT name, weapon_types, gem_type, tags_json, description FROM gems WHERE gem_type IN ('Attack', 'Spell') AND spirit_cost = 0 "
+            "SELECT name, weapon_types, gem_type, tags_json, description FROM gems WHERE (gem_type IN ('Attack', 'Spell') AND spirit_cost = 0 OR gem_type = 'Minion') "
             "AND availability != 'retired_or_unavailable' AND unique_triggered = 0 ORDER BY name"
         ).fetchall()
         index: int | None = None
@@ -393,7 +393,8 @@ def rank_main_skills(
                 continue  # its attribute requirement would cost this class far too much
             stats = _set_skill(client, build_id, index, [gem["name"]], level)
             index = index or stats.get("group_index") or 1
-            options = [wanted] if wanted else kinds or [k for k in ("Wand",) if k in bases]
+            minion = gem["gem_type"] == "Minion"
+            options = [] if minion else [wanted] if wanted else kinds or [k for k in ("Wand",) if k in bases]
             if options:
                 res = client.call(
                     "measure_changes", build_id=build_id,
@@ -401,7 +402,8 @@ def rank_main_skills(
                 )["results"]
                 best = max(range(len(options)), key=lambda i: res[i]["dps"])
                 dps, weapon, hits = res[best]["dps"], options[best], res[best]["hits_per_use"]
-                short = res[best].get("unmet") or {}
+                # The comparison build has no passives yet. The class's own attributes come from its tree, so only the others count.
+                short = {k: v for k, v in (res[best].get("unmet") or {}).items() if k.lower() not in usual}
             else:
                 dps, weapon = float(stats["offense"].get("combined_dps") or 0), "any"
                 short = {}
@@ -410,16 +412,22 @@ def rank_main_skills(
                 unmeasured.append(gem["name"])
                 continue
             held = stats["offense"].get("charged_in_stages") or "channelling" in tags
+            if minion:
+                hits = 0.0
+                if (spirit := float(stats["defense"].get("spirit_unreserved") or 0)) < 0:
+                    short = {**short, "spirit": round(-spirit)}
             rows.append({"skill": gem["name"], "usable_from_level": progression_validation.usable_from_level(gem["name"]) or 1, "damage": round(dps, 1), "weapon": weapon, "tags": [t for t in tags if t in _STYLE_TAGS], "what_it_does": str(gem["description"])[:220],
                          **({"needs_setup": True} if _NEEDS_SETUP_RE.search(str(gem["description"])) or {"payoff", "combo"} & set(tags) else {}),
-                         **({"held_down": True} if held else {}), **({"every_hit_counted": True} if hits > 1.5 else {}), **({"attributes_missing": short} if short else {})})
+                         **({"held_down": True} if held else {}), **({"every_hit_counted": True} if hits > 1.5 else {}), **({"attributes_missing": short} if short else {}),
+                         **({"minions": True} if minion else {})})
     finally:
         client.call("delete_session", build_id=build_id)
     rows.sort(key=lambda r: (bool(r.get("attributes_missing")), -r["damage"]))  # what the character cannot use yet comes last
     others: list[dict[str, Any]] = []
     if not wanted and usual_weapons:
-        others = [r for r in rows if r["weapon"] not in usual_weapons]
-        rows = [r for r in rows if r["weapon"] in usual_weapons]
+        # Minions and skills that need no weapon suit every class.
+        others = [r for r in rows if r["weapon"] not in usual_weapons and r["weapon"] != "any"]
+        rows = [r for r in rows if r["weapon"] in usual_weapons or r["weapon"] == "any"]
     for r in (*rows, *others):
         r["weapon"] = _WEAPON_LABELS.get(r["weapon"], r["weapon"])
     return {
@@ -431,7 +439,9 @@ def rank_main_skills(
         "how_to_read": (
             "Damage of the skill alone against one target, with an ordinary rare weapon of this level and no supports, so only the order means something. Skills that hit an area "
             "(`area`, `chaining`, `projectile`) clear packs better than the number says. `needs_setup`: a corpse, a frozen enemy or a built-up Combo has to be there first, so it is weaker in practice and not a first choice for a new player. "
-            "`attributes_missing`: the character lacks these attributes for the gem and weapon at this level, so it comes after the others. `held_down`: PoB2 counts quick presses, so its number is too high. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
+            "`attributes_missing`: the character lacks these attributes (or `spirit`) for the gem and weapon at this level, so it comes after the others: "
+            "a minion that needs more Spirit than the character has switches off. `minions`: the number is the minions' damage before any minion passive or support, "
+            "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
             "Pick one that is in the upper half and fun, then run draft_stage with it."
         ),
     }
@@ -473,8 +483,19 @@ def _base_at(conn: sqlite3.Connection, weapon: str, level: int) -> list[str]:
     return [row["name"]] if row else []
 
 
+def _same_weapons(conn: sqlite3.Connection, before: str, skill: dict[str, Any], level: int) -> bool:
+    """Whether the earlier skill also works with the new skill's weapon, so both can be in one exported build."""
+    try:
+        old = set(_read_skill(conn, before, level)["weapon_types"])
+    except ValueError:
+        return False
+    new = set(skill["weapon_types"])
+    return not old or not new or bool(old & new)
+
+
 def _leveling_steps(
-    conn: sqlite3.Connection, skill: str, before: str | None, first: int, last: int, weapon: str | None, taken: list[dict[str, Any]], before_weapon: str | None = None
+    conn: sqlite3.Connection, skill: str, before: str | None, first: int, last: int, weapon: str | None, taken: list[dict[str, Any]], before_weapon: str | None = None,
+    before_base: str | None = None,
 ) -> list[dict[str, Any]]:
     """One step, or two when the main skill of the stage can only be had halfway through it."""
     need = progression_validation.usable_from_level(skill) or 1
@@ -490,7 +511,11 @@ def _leveling_steps(
                 "headline": f"Use {name} until {skill} is available at level {need}" if name != skill else f"Use {skill}" + (f" instead of {before}" if len(parts) > 1 else ""),
                 "uncut_picks": [name] if name != before or first == 1 else [],
                 "gem_levels": {name: progression_validation.best_gem_level(name, start) or 1},
-                "gear_bases": _weapon_for(conn, before_weapon, start) if name != skill and before_weapon else _base_at(conn, weapon, start) if weapon else [],
+                # Until the new skill is usable, the old one keeps the weapon it was used with.
+                "gear_bases": (
+                    [before_base] if name != skill and before_base else _weapon_for(conn, before_weapon, start) if name != skill and before_weapon
+                    else _base_at(conn, weapon, start) if weapon else []
+                ),
                 "passive_tip": f"Take in this order: {', '.join(mine)}." if mine else "",
                 "combat_tip": "<replace: which button, when>",
             }
@@ -522,11 +547,13 @@ def draft_stage(
     new_id = f"{re.sub('[^a-z0-9]+', '-', skill['name'].lower()).strip('-')}-{level}-{uuid.uuid4().hex[:4]}"
     previous = 0
     previous_skill: str | None = None
+    previous_base: str | None = None
     kept_gear: list[str] = []
     if from_build_id:
         was = client.call("get_stats", build_id=from_build_id)["stats"]
         previous = int(was["character"].get("level") or 0)
         previous_skill = str(((_main_group(was) or {}).get("gems") or [{}])[0].get("name") or "") or None
+        previous_base = str(((was.get("equipment") or {}).get("Weapon 1") or {}).get("base_name") or "") or None
         if previous > level:
             raise ValueError(f"{from_build_id} is level {previous}. Draft the stages from the lowest level to the highest.")
         build_id = client.call("clone_build", source_build_id=from_build_id, new_build_id=new_id)["build_id"]
@@ -578,17 +605,24 @@ def draft_stage(
         before_weapon: str | None = None
         if need > first_level and not previous and (start := _starter(client, conn, str(stats["character"].get("class_name")), skill["weapon_types"], need)):
             before, before_weapon = start
-        guide_stage["leveling_steps"] = _leveling_steps(conn, skill["name"], before, first_level, level, weapon, tree["taken_in_order"], before_weapon)
-        if before and before != skill["name"] and need > first_level:
+        guide_stage["leveling_steps"] = _leveling_steps(
+            conn, skill["name"], before, first_level, level, weapon, tree["taken_in_order"], before_weapon, previous_base if previous else None
+        )
+        if before and before != skill["name"] and need > first_level and _same_weapons(conn, before, skill, level):
             _set_skill(client, build_id, None, [before], level, main=False)  # so that the exported build has it too
             _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
             guide_stage["skills"].append({"label": f"{before} (until level {need - 1})", "gems": [before], "role": "Leveling", "weapon_set": "Both"})
-    fixes = upgrades.fix_first(client, conn, build_id)
+    fixes = upgrades.fix_first(client, conn, build_id, stage_type=stage)
     out: dict[str, Any] = {
         "build_id": build_id,
         "grade": feel["grade"],
         "measured": {**gearing._shown(gearing._state(client, build_id)), "spirit_free": stats["defense"].get("spirit_unreserved")},
-        "not_good_yet": [g["message"] for g in feel.get("gates") or [] if g.get("status") == "FAIL"],
+        "not_good_yet": [
+            *([f"{skill['name']} and the buffs need {-spirit:.0f} more Spirit than the character has at level {level}, so the game switches something off. "
+               "Spirit comes from quest rewards, a sceptre and some body armours: draft this skill at a later level, or choose another one."]
+              if (spirit := float(stats["defense"].get("spirit_unreserved") or 0)) < 0 else []),
+            *[g["message"] for g in feel.get("gates") or [] if g.get("status") == "FAIL"],
+        ],
         "still_to_fix": fixes,
         "supports": supports,
         "auras": auras,

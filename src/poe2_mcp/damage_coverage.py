@@ -177,7 +177,7 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
         stops = f" Its cooldown stops it in between, so its hits are already reduced to the {share:.0%} of the time in which it hits (Path of Building itself shows more).{guess}" if share < 1 else ""
         out.setdefault("counted_on_every_use", []).append(
             f"PoB2 lets one enemy be hit {hits:.1f} times per second by {offense.get('main_skill_name')}, as if everything it throws or drops hit that enemy. "
-            f"Against a single target much of it misses, so call this number a best case.{stops}"
+            f"Unless the skill's text says every one of them hits the same enemy, part of it misses a single target, so call this number a best case.{stops}"
         )
     if charge := offense.get("charged_in_stages"):
         most = charge.get("max_stages") if isinstance(charge, dict) else None
@@ -202,19 +202,24 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
 def _beyond_quest_rewards(audit: dict[str, Any], level: int) -> list[str]:
     from poe2_mcp import progression_validation
 
-    from poe2_mcp import profiles
-
-    allowed = progression_validation.quest_reward_totals(level or 100)
-    # Rewards that PoB2's own quest settings already count cannot be typed in a second time.
+    # Each quest gives one of its options. A quest already switched on in PoB2's own settings is used up.
     on = audit.get("quest_rewards_on") or {}
-    for quest in profiles.load_quest_rewards():
-        value = on.get(quest["config_key"])
-        chosen = quest["stat"] if not quest["has_options"] else (value if isinstance(value, str) else "")
-        for line in str(chosen).replace("\\n", "\n").splitlines() if value else []:
-            key = progression_validation.quest_line_key(line.strip().strip(","))
-            if (number := re.search(r"\d+(?:\.\d+)?", line)) and key in allowed:
-                allowed[key] = max(0.0, allowed[key] - float(number.group()))
-    used: dict[str, float] = {}
+    # A quest with options reads 'None' in PoB2 until one is picked.
+    taken = {k for k, v in on.items() if v and str(v).strip().lower() not in ("none", "false", "0")}
+    quests = [{**q, "chosen": None} for q in progression_validation.quest_reward_choices(level or 100) if q["config_key"] not in taken]
+
+    def covered(key: str, value: float) -> bool:
+        for q in quests:  # first an option already chosen for another line of the same reward
+            if q["chosen"] is not None and q["chosen"].get(key, 0) >= value - 1e-6:
+                q["chosen"][key] -= value
+                return True
+        for q in quests:
+            if q["chosen"] is None and (option := next((o for o in q["options"] if o.get(key, 0) >= value - 1e-6), None)):
+                q["chosen"] = dict(option)
+                q["chosen"][key] -= value
+                return True
+        return False
+
     typed: list[str] = []
     for block in audit.get("custom_mod_blocks") or []:
         if not block.get("enabled"):
@@ -222,12 +227,9 @@ def _beyond_quest_rewards(audit: dict[str, Any], level: int) -> list[str]:
         reward = "quest" in str(block.get("title")).lower()
         for entry in [*(block.get("parsed_lines") or []), *(block.get("unparsed_lines") or [])]:
             line = str(entry.get("line") or "") if isinstance(entry, dict) else str(entry)
-            key = progression_validation.quest_line_key(line)
             number = re.search(r"\d+(?:\.\d+)?", line)
-            if reward and number and key in allowed:
-                used[key] = used.get(key, 0) + float(number.group())
-                if used[key] <= allowed[key] + 1e-6:
-                    continue
+            if reward and number and covered(progression_validation.quest_line_key(line), float(number.group())):
+                continue
             typed.append(line)
     return typed
 

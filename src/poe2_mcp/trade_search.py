@@ -170,9 +170,12 @@ def _value(line: dict[str, Any]) -> float | None:
 def _minimums(item: dict[str, Any], share: float, limit: int) -> dict[str, float]:
     """Minimum rolls for the item's explicit mods. Two possible ids are skipped: the wrong one would hide every listing."""
     out: dict[str, float] = {}
+    rollable = set(item.get("rollable") or ()) | {w["id"] for w in item.get("weights") or []}
     for line in item.get("lines") or []:
         value = _value(line)
-        ids = _line_stats(line) if line.get("kind") == "explicit" else []
+        ids = _line_stats(line, rollable) if line.get("kind") == "explicit" else []
+        if item.get("rollable") and ids and ids[0] not in rollable:
+            continue  # the same check as the weighted search: nothing for sale can have it
         if len(ids) == 1 and value is not None and value > 0 and len(out) < limit:
             # The top skill level is often not for sale at all, so take one level less.
             out[ids[0]] = _round(max(1, value - 1) if _SKILL_LEVEL_RE.search(line["text"]) else value * share)
