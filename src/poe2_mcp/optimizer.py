@@ -457,6 +457,10 @@ def optimize_supports(
                     max_candidates=max_candidates,
                     max_support_tier=tier_cap,
                 )
+                # The fill takes candidates of its own, so the ones that work against the skill are left out here too.
+                fill_conflicts = _support_conflicts(client, conn, build_id, active_names, [n for n in step_cands if n not in conflicts])
+                step_cands = [n for n in step_cands if n not in conflicts and n not in fill_conflicts]
+                conflicts.update(fill_conflicts)
                 if not step_cands:
                     fill_stop_reason = "No compatible support is left."
                     break

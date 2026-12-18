@@ -42,8 +42,8 @@ def _classes() -> dict[str, list[str]]:
 
 def _candidates(rank: dict[str, Any], per_ascendancy: int) -> list[dict[str, Any]]:
     """The strongest usable skills, with the best minion skill always included so summoners get a fair test."""
-    # A mount carries the character; it is not a main skill.
-    rows = [r for r in rank["skills"] if not r.get("attributes_missing") and "mount" not in r["skill"].lower()]
+    # A mount carries the character, and a skill that needs Glory or charges is a finisher: neither is a main skill.
+    rows = [r for r in rank["skills"] if not r.get("attributes_missing") and not r.get("needs_resource") and "mount" not in r["skill"].lower()]
     picked = rows[:per_ascendancy]
     minion = next((r for r in rows if r.get("minions")), None)
     if minion and minion not in picked:

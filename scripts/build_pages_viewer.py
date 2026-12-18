@@ -32,6 +32,7 @@ DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 SHOWCASE_SLUGS = (
     "shadow-dagger-day1-ascendancy1",
     "shadow-assassin-poison-leveling",
+    "mercenary-gemling-rapid-shot",
 )
 # Opened through their own ?g=<slug> link, not listed on the front page.
 UNLISTED_SLUGS = ("shadow-infiltrator-spectral-impale-dagger",)

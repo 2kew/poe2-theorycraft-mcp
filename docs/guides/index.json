@@ -22,5 +22,17 @@
     "grade": "B",
     "score": 7.3,
     "stages": 4
+  },
+  {
+    "slug": "mercenary-gemling-rapid-shot",
+    "title": "Rapid Shot Gemling Legionnaire: Crossbow Leveling to Endgame (Lv 1-90)",
+    "subtitle": "A one-button fire crossbow from the first acts to endgame maps. No unique items needed.",
+    "base_class": "Mercenary",
+    "ascendancy": "Gemling Legionnaire",
+    "patch": "1.0.0",
+    "budget": "league_start",
+    "grade": "B",
+    "score": 7.1,
+    "stages": 5
   }
 ]

@@ -156,3 +156,39 @@ def test_summoner_draft_uses_free_minion_skills_minion_levels_and_a_curse(builds
     gear = get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]["equipment"]
     for slot in ("Helmet", "Amulet"):
         assert any("Level of all Minion Skills" in m for m in gear[slot]["mods"]), slot
+
+
+def test_gems_sharing_a_name_with_a_legacy_row_are_available() -> None:
+    # A legacy row came first in the game files and hid the live one, so elemental builds never got Elemental Penetration.
+    import json
+
+    from poe2_mcp import datamine
+
+    lookup = {g["name"]: g for g in json.loads(datamine.PACKAGED_LOOKUP.read_text(encoding="utf-8"))["gems"]}
+    assert lookup["Elemental Penetration"]["availability"] == "craftable"
+    assert lookup["Skeletal Sniper"]["availability"] == "craftable"
+    # Bind Spectre and Tame Beast turn a monster into these gems.
+    assert lookup["Spectre: {0}"]["availability"] == lookup["Companion: {0}"]["availability"] == "craftable"
+    with sqlite3.connect(DB_PATH) as conn:
+        found = dict(conn.execute("SELECT name, availability FROM gems WHERE name IN ('Elemental Penetration', 'Skeletal Sniper', 'Summon Spectre')"))
+    assert set(found.values()) == {"craftable"} and len(found) == 3
+
+
+def test_a_bound_monster_minion_explains_itself_instead_of_drafting_nothing() -> None:
+    with pytest.raises(ValueError, match="Bind Spectre on a monster"):
+        server.draft_stage("Summon Spectre", 60, "Witch")
+
+
+def test_a_finisher_that_needs_glory_is_flagged_and_ranked_after_real_main_skills() -> None:
+    ranked = server.rank_main_skills("Warrior", 60, weapon_type="Two Hand Mace", top=40)["skills"]
+    hammer = next(r for r in ranked if r["skill"] == "Hammer of the Gods")
+    assert hammer["needs_resource"] == "Glory"
+    assert ranked.index(hammer) > max(i for i, r in enumerate(ranked) if not r.get("needs_resource") and not r.get("attributes_missing"))
+
+
+def test_a_drafted_ranged_skill_gets_no_support_that_works_against_it(builds: list[str]) -> None:
+    # Oil Barrage used to be linked with Close Combat (melee range only) and Elemental Focus (stops the Ignite it relies on).
+    d = server.draft_stage("Oil Barrage", 90, "Druid", "Shaman", stage_type="endgame")
+    builds.append(d["build_id"])
+    assert not {"Close Combat II", "Elemental Focus"} & set(d["supports"])
+    assert not [f for f in d["still_to_fix"] if "PoB2 still counts its damage" in f["fix"] or "hits from range" in f["fix"]]

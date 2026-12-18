@@ -843,6 +843,8 @@ def _build_snapshot(
     # 1. Decode SkillGems + GrantedEffects
     gems_out: list[dict[str, Any]] = []
     seen_gem_names: set[str] = set()
+    gem_out_by_name: dict[str, dict[str, Any]] = {}
+    gem_name_by_row: dict[int, str] = {}
     if t_skillgems:
         for row in t_skillgems.rows:
             base_row = t_bases.get(row.get("BaseItemType")) if t_bases else None
@@ -858,7 +860,17 @@ def _build_snapshot(
             active_row = t_active.get(active_idx) if (t_active and isinstance(active_idx, int)) else None
             if not display_name and active_row:
                 display_name = str(active_row.get("DisplayedName") or active_row.get("Id") or "").strip()
-            if not display_name or display_name.lower() in seen_gem_names:
+            if display_name:
+                gem_name_by_row[row["_row"]] = display_name.lower()
+            if display_name and display_name.lower() in seen_gem_names:
+                # Some names cover a legacy row and a live one (Elemental Penetration, Skeletal Sniper): the craftable row decides.
+                earlier = gem_out_by_name.get(display_name.lower())
+                dup_level = int(row.get("CraftingLevel") or 0)
+                dup_types = [int(x) for x in (row.get("CraftingTypes") or []) if isinstance(x, int)]
+                if earlier is not None and (dup_level > 0 or dup_types) and earlier["availability"] != "craftable":
+                    earlier.update(availability="craftable", crafting_level=dup_level, crafting_types=dup_types)
+                continue
+            if not display_name:
                 continue
             seen_gem_names.add(display_name.lower())
 
@@ -942,6 +954,14 @@ def _build_snapshot(
                     "is_new": display_name.lower() not in existing["gems"],
                 }
             )
+            gem_out_by_name[display_name.lower()] = gems_out[-1]
+
+        # A gem made by using another one (Spectre from Bind Spectre, Companion from Tame Beast) is as easy to get as that gem.
+        for row in t_skillgems.rows:
+            made = gem_out_by_name.get(gem_name_by_row.get(row["_row"], ""))
+            source = gem_out_by_name.get(gem_name_by_row.get(row.get("BaseSkillGem"), "")) if isinstance(row.get("BaseSkillGem"), int) else None
+            if made is not None and source is not None and made is not source and source["availability"] == "craftable" and made["availability"] == "non_craftable":
+                made.update(availability="craftable", crafting_level=source["crafting_level"], obtained_from=source["name"])
 
     # Also capture any player-facing ActiveSkills not yet in SkillGems
     if t_active:

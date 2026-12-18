@@ -51,6 +51,13 @@ _USUAL_WEAPONS = {
 _WEAPON_LABELS = {"Staff": "Quarterstaff", "Wand": "Wand, or any caster weapon"}
 _ASCENDANCY_ORDER: dict[str, list[str]] = {}  # build_id -> ascendancy passives in the order they were taken
 _NEEDS_SETUP_RE = re.compile(r"corpse|frozen enem|heavy stunned enem|primed", re.I)
+# Skills that can only be used with a resource another skill builds. PoB2 counts them used back to back.
+_RESOURCES = {"glory": "Glory", "frenzy_charges": "Frenzy Charges", "power_charges": "Power Charges", "endurance_charges": "Endurance Charges"}
+
+
+def _needs_resource(stats_text: str) -> str | None:
+    found = re.search(r"active_skill_requires_X_(\w+)", stats_text or "")
+    return _RESOURCES.get(found.group(1), found.group(1).replace("_", " ")) if found else None
 _STYLE_TAGS = {"area", "chaining", "projectile", "melee", "slam", "strike", "channelling", "payoff", "combo", "totem", "trap", "duration", "fire", "cold", "lightning", "chaos", "physical", "cooldown"}
 
 
@@ -83,7 +90,17 @@ def _index_of(client: PoB2Client, build_id: str, skill: str) -> int:
     return next(g["index"] for g in sorted(groups, key=lambda g: not g.get("is_main")) if g.get("gems") and g["gems"][0]["name"] == skill)
 
 
+# Minions made from a monster: the gem is cut by using the second one on that monster, and PoB2 needs the monster chosen by hand.
+_BOUND_MINIONS = {"Summon Spectre": "Bind Spectre", "Tamed Companion": "Tame Beast"}
+
+
 def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, Any]:
+    bound = next((k for k in _BOUND_MINIONS if k.lower() == name.strip().lower()), None)
+    if bound:
+        raise ValueError(
+            f"{bound} comes from using {_BOUND_MINIONS[bound]} on a monster, and how strong it is depends on that monster, which these tools "
+            "cannot choose yet. Draft the stage with another minion gem (rank_main_skills); the player can add the bound monster in PoB2 afterwards."
+        )
     row = conn.execute(
         "SELECT name, weapon_types, gem_type, availability FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' ORDER BY unique_triggered, availability = 'retired_or_unavailable' LIMIT 1",
         (name.strip().lower(),),
@@ -232,19 +249,10 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
         try:
             index: int | None = None
             for name in options:
-                top = min(progression_validation.best_gem_level(name, level) or 1, 20)
-                for gem_level in range(top, max(top - 5, progression_validation.gem_tier(name) - 1, 0), -1):  # a lower gem level needs fewer attributes
-                    after = client.call(
-                        "set_skill_group", build_id=work, group_index=index, gems=[{"name": name, "level": gem_level}], label="", set_as_main=False,
-                        include_in_full_dps=False, main_active_skill=1,
-                    )["stats"]  # fmt: skip
-                    index = index or after.get("group_index")
-                    row = client.call("measure_changes", build_id=work, changes=[], hit_matters=hit_matters)["baseline"]
-                    gain = 100 * (upgrades.score(row, base, weights) / upgrades.score(base, base, weights) - 1)
-                    if not row["unmet"] or max(row["unmet"].values()) > 20:
-                        break
-                if row["spirit"] < 0 or row["unmet"]:
+                gem_level, row, index = _fit_gem(client, work, index, name, level, hit_matters=hit_matters)
+                if gem_level is None or row["spirit"] < 0:
                     continue
+                gain = 100 * (upgrades.score(row, base, weights) / upgrades.score(base, base, weights) - 1)
                 fitting.append(name)
                 if gain >= _AURA_GAIN and (best is None or gain > best[0]):
                     best = (gain, {"name": name, "level": gem_level}, row)
@@ -280,6 +288,7 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         # Offerings and Raise Zombie cost no Spirit and still add a lot, so every minion gem is measured.
         "SELECT name, MIN(spirit_cost) AS spirit_cost FROM gems WHERE gem_type = 'Minion' AND availability = 'craftable' GROUP BY name ORDER BY name"
     ).fetchall()
+    rows = [r for r in rows if r["name"] not in _BOUND_MINIONS]
     added: list[dict[str, Any]] = []
     kinds = {r["name"].lower() for r in conn.execute("SELECT name FROM gems WHERE gem_type = 'Minion'")}
     main_name = next((str(g["gems"][0]["name"]) for g in client.call("get_stats", build_id=build_id)["stats"].get("skills") or []
@@ -303,13 +312,9 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         try:
             index: int | None = None
             for r in options:
-                gem = {"name": r["name"], "level": min(progression_validation.best_gem_level(r["name"], level) or 1, 20)}
-                after = client.call(
-                    "set_skill_group", build_id=work, group_index=index, gems=[gem], label="", set_as_main=False, include_in_full_dps=True, main_active_skill=1,
-                )["stats"]  # fmt: skip
-                index = index or after.get("group_index")
-                row = client.call("measure_changes", build_id=work, changes=[])["baseline"]
-                if row["spirit"] < 0 or row["unmet"]:
+                gem_level, row, index = _fit_gem(client, work, index, r["name"], level, full_dps=True)
+                gem = {"name": r["name"], "level": gem_level}
+                if gem_level is None or row["spirit"] < 0:
                     continue
                 gain = upgrades._pct(row["dps"], base["dps"])
                 if gain >= 5 and (best is None or gain > best[0]):
@@ -359,12 +364,10 @@ def _add_curse(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
     try:
         index: int | None = None
         for name in names:
-            gem = {"name": name, "level": min(progression_validation.best_gem_level(name, level) or 1, 20)}
-            after = client.call("set_skill_group", build_id=work, group_index=index, gems=[gem], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
-            index = index or after.get("group_index")
-            row = client.call("measure_changes", build_id=work, changes=[])["baseline"]
+            gem_level, row, index = _fit_gem(client, work, index, name, level)
+            gem = {"name": name, "level": gem_level}
             gain = upgrades._pct(row["dps"], base["dps"])
-            if not row["unmet"] and gain >= _CURSE_GAIN and (best is None or gain > best[0]):
+            if gem_level is not None and gain >= _CURSE_GAIN and (best is None or gain > best[0]):
                 best = (gain, gem, row)
     finally:
         client.call("delete_session", build_id=work)
@@ -376,20 +379,45 @@ def _add_curse(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
             "note": "Cast it on rare monsters and bosses before attacking; packs die without it. Put it in the bossing rotation."}
 
 
+def _fit_gem(
+    client: PoB2Client, work: str, index: int | None, name: str, level: int, full_dps: bool = False, hit_matters: bool = False
+) -> tuple[int | None, dict[str, Any], int | None]:
+    """Put the highest level of this gem the character has the attributes for into group `index` of the scratch build `work`.
+
+    Returns (gem level or None, the measurement at that level, the group index). The requirement rises with the gem level, and a
+    few levels lower often need nothing at all, so a big shortfall at the top level is no reason to give up on the gem."""
+
+    def measure(gem_level: int) -> dict[str, Any]:
+        nonlocal index
+        after = client.call(
+            "set_skill_group", build_id=work, group_index=index, gems=[{"name": name, "level": gem_level}], label="", set_as_main=False,
+            include_in_full_dps=full_dps, main_active_skill=1,
+        )["stats"]  # fmt: skip
+        index = index or after.get("group_index")
+        return client.call("measure_changes", build_id=work, changes=[], hit_matters=hit_matters)["baseline"]
+
+    top = min(progression_validation.best_gem_level(name, level) or 1, 20)
+    row = measure(top)
+    if not row["unmet"]:
+        return top, row, index
+    low, high, found, found_row = max(progression_validation.gem_tier(name) or 1, 1), top - 1, None, row
+    while low <= high:
+        mid = (low + high) // 2
+        mid_row = measure(mid)
+        if mid_row["unmet"]:
+            high = mid - 1
+        else:
+            found, found_row, low = mid, mid_row, mid + 1
+    return found, found_row, index
+
+
 def _level_within_attributes(client: PoB2Client, build_id: str, name: str, level: int) -> int | None:
     """The highest gem level for which the character has the attributes."""
-    top = min(progression_validation.best_gem_level(name, level) or 1, 20)
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
-    index: int | None = None
     try:
-        for gem_level in range(top, max(top - 5, progression_validation.gem_tier(name) - 1, 0), -1):
-            after = client.call("set_skill_group", build_id=work, group_index=index, gems=[{"name": name, "level": gem_level}], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
-            index = index or after.get("group_index")
-            if not client.call("measure_changes", build_id=work, changes=[])["baseline"]["unmet"]:
-                return gem_level
+        return _fit_gem(client, work, None, name, level)[0]
     finally:
         client.call("delete_session", build_id=work)
-    return None
 
 
 def _granted_skills(conn: sqlite3.Connection, stats: dict[str, Any], known: list[str]) -> list[dict[str, str]]:
@@ -521,7 +549,7 @@ def rank_main_skills(
             bases["Sceptre"] = _typical_weapon(conn, sceptre["name"], level)
         usual = set(gearing._CLASS_ATTRIBUTES.get(class_name.strip().title(), ("str", "dex", "int")))
         gems = conn.execute(
-            "SELECT name, weapon_types, gem_type, tags_json, description FROM gems WHERE (gem_type IN ('Attack', 'Spell') AND spirit_cost = 0 OR gem_type = 'Minion') "
+            "SELECT name, weapon_types, gem_type, tags_json, description, stats_text FROM gems WHERE (gem_type IN ('Attack', 'Spell') AND spirit_cost = 0 OR gem_type = 'Minion') "
             "AND availability = 'craftable' AND unique_triggered = 0 ORDER BY name"  # draft_stage takes only gems a player can cut
         ).fetchall()
         index: int | None = None
@@ -563,10 +591,10 @@ def rank_main_skills(
             rows.append({"skill": gem["name"], "usable_from_level": progression_validation.usable_from_level(gem["name"]) or 1, "damage": round(dps, 1), "weapon": weapon, "tags": [t for t in tags if t in _STYLE_TAGS], "what_it_does": _clip(str(gem["description"]), 240),
                          **({"needs_setup": True} if _NEEDS_SETUP_RE.search(str(gem["description"])) or {"payoff", "combo"} & set(tags) else {}),
                          **({"held_down": True} if held else {}), **({"every_hit_counted": True} if hits > 1.5 else {}), **({"attributes_missing": short} if short else {}),
-                         **({"minions": True} if minion else {})})
+                         **({"minions": True} if minion else {}), **({"needs_resource": need} if (need := _needs_resource(str(gem["stats_text"] or ""))) else {})})
     finally:
         client.call("delete_session", build_id=build_id)
-    rows.sort(key=lambda r: (bool(r.get("attributes_missing")), -r["damage"]))  # what the character cannot use yet comes last
+    rows.sort(key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), -r["damage"]))  # what the character cannot use yet comes last
     others: list[dict[str, Any]] = []
     if not wanted and usual_weapons:
         # Minions and skills that need no weapon suit every class.
@@ -580,12 +608,13 @@ def rank_main_skills(
         **({"with_weapons_unusual_for_the_class": others[:6]} if others else {}),
         **({"ascendancies_to_choose_from": _ascendancies(conn, class_name)} if level >= _ASCENDANCY_FROM_LEVEL and not ascendancy else {}),
         "not_measurable": unmeasured,
+        "not_ranked": [f"{k}: made by using {v} on a monster, so its strength depends on the monster chosen in PoB2." for k, v in _BOUND_MINIONS.items()],
         "how_to_read": (
             "Damage of the skill alone against one target, with an ordinary rare weapon of this level and no supports, so only the order means something. Skills that hit an area "
             "(`area`, `chaining`, `projectile`) clear packs better than the number says. `needs_setup`: a corpse, a frozen enemy or a built-up Combo has to be there first, so it is weaker in practice and not a first choice for a new player. "
             "`attributes_missing`: the character lacks these attributes (or `spirit`) for the gem and weapon at this level, so it comes after the others: "
             "a minion that needs more Spirit than the character has switches off. `minions`: the number is the minions' damage before any minion passive or support, "
-            "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
+            "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `needs_resource`: the skill can only be used once another skill has built this up (Glory, Frenzy Charges), but PoB2 counts it used back to back, so it is a finisher for another main skill, never the main skill itself: these come after the others. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
             "Pick one that is in the upper half and fun, then run draft_stage with it."
         ),
     }
@@ -725,6 +754,11 @@ def draft_stage(
     auras = [*minions, *auras, *([curse] if curse else [])]
     notes: list[str] = []
     index = _index_of(client, build_id, skill["name"])
+    # The supports were chosen before the tree and gear. A passive can make the build rely on an ailment a support stops.
+    if optimizer._support_conflicts(client, conn, build_id, [skill["name"]], supports):
+        supports = _link(client, conn, build_id, skill["name"], index, level, stage)
+        _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
+        index = _index_of(client, build_id, skill["name"])
     if swapped := _save_mana(client, conn, build_id, index, skill["name"], supports, level):
         notes.append(swapped)
     anoint: dict[str, Any] | None = None
@@ -769,6 +803,9 @@ def draft_stage(
                "Spirit comes from quest rewards, a sceptre and some body armours: draft this skill at a later level, or choose another one."]
               if (spirit := float(stats["defense"].get("spirit_unreserved") or 0)) < 0 else []),
             *[g["message"] for g in feel.get("gates") or [] if g.get("status") == "FAIL"],
+            *([f"{skill['name']} can only be used once you have built up {resource}, but PoB2 counts it used back to back, so the damage shown is far too high. "
+               "Make another skill the main one, one that builds the resource, and use this one as its finisher (record its damage per use as total_damage)."]
+              if (resource := _needs_resource(str((conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill["name"],)).fetchone() or [""])[0] or ""))) else []),
         ],
         "still_to_fix": fixes,
         "supports": supports,
