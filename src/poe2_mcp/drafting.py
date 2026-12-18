@@ -167,10 +167,12 @@ def _link(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: st
     )
     supports = [r["name"] for r in found.get("recommended_added_links") or []]
     # Where PoB2 measures no gain, a support whose damage it does not count is still better than an empty socket.
+    # Lineage supports are rare drops, so a draft never relies on them.
+    lineage = optimizer._lineage_supports(conn)
     for row in found.get("unmeasured_supports") or []:
         if len(supports) >= _SUPPORT_SOCKETS[stage]:
             break
-        if row["name"] not in supports and _support_usable(row["name"], level):
+        if row["name"] not in supports and row["name"].lower() not in lineage and _support_usable(row["name"], level):
             supports.append(row["name"])
     stats = _set_skill(client, build_id, index, [skill, *supports], level)
     # PoB2 marks a support that cannot apply to this skill (a minion support on the wrong minion type, for example).
@@ -555,6 +557,8 @@ def rank_main_skills(
         index: int | None = None
         for gem in gems:
             kinds = [w for w in str(gem["weapon_types"] or "").split(", ") if w in bases]
+            if gem["gem_type"] == "Minion" and not kinds and "Sceptre" in bases:
+                kinds = ["Sceptre"]  # minions are measured with a sceptre, so a Sceptre filter keeps them
             if progression_validation.best_gem_level(gem["name"], level) is None or (gem["weapon_types"] and not kinds) or (wanted and wanted not in kinds):
                 continue
             tags = json.loads(gem["tags_json"])

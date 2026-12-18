@@ -661,6 +661,8 @@ def find_synergies(
         raise ValueError("query must name a skill, item, passive or mechanic.")
     if limit < 1:
         raise ValueError("limit must be at least 1.")
+    # "passive" is what most people call notables and keystones together.
+    entity_types = list(dict.fromkeys(x for t in entity_types or [] for x in (("notable", "keystone") if str(t).lower().rstrip("s") == "passive" else (t,)))) or None
     unknown = sorted({str(t) for t in entity_types or []} - {t for t in entity_types or [] if str(t).lower() in ENTITY_TYPES})
     if unknown:
         raise ValueError(f"Unknown entity_types: {', '.join(unknown)}. Use {', '.join(ENTITY_TYPES)}.")

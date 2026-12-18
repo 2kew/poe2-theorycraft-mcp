@@ -192,3 +192,91 @@ def test_a_drafted_ranged_skill_gets_no_support_that_works_against_it(builds: li
     builds.append(d["build_id"])
     assert not {"Close Combat II", "Elemental Focus"} & set(d["supports"])
     assert not [f for f in d["still_to_fix"] if "PoB2 still counts its damage" in f["fix"] or "hits from range" in f["fix"]]
+
+
+def test_a_guide_page_link_resolves_to_its_guide_file(monkeypatch):
+    import io
+    import json as _json
+    import socket
+
+    from poe2_mcp import web_guide
+
+    seen = {}
+    body = {"value": _json.dumps({"spec": {"title": "x"}}).encode()}
+
+    class FakeOpener:
+        def open(self, req, timeout=0):
+            seen["url"] = req.full_url
+            return io.BytesIO(body["value"])
+
+    def fake_dns(host, port, *a, **k):
+        ip = {"example.github.io": "185.199.108.153", "internal.example": "10.0.0.5"}.get(host, "127.0.0.1")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(web_guide.socket if hasattr(web_guide, "socket") else socket, "getaddrinfo", fake_dns)
+    monkeypatch.setattr(web_guide.urllib.request, "build_opener", lambda *a: FakeOpener())
+    assert web_guide._fetch_guide_page("https://example.github.io/site/?g=my_guide") == {"title": "x"}
+    assert seen["url"] == "https://example.github.io/site/guides/my_guide.guide.json"
+    for bad in ("https://example.github.io/?g=../secret", "file:///C:/x.guide.json", "https://example.github.io/page.html",
+                "http://localhost/?g=a", "http://internal.example/?g=a"):
+        with pytest.raises(ValueError):
+            web_guide._fetch_guide_page(bad)
+    body["value"] = b"null"
+    with pytest.raises(ValueError, match="guide file"):
+        web_guide._fetch_guide_page("https://example.github.io/?g=a")
+
+
+# --- Third round (2026-12-17): Haiku newbie caster, Sol finisher and traps, Opus summoner -----------------
+
+
+def test_a_gem_with_a_hidden_tier_0_twin_is_still_cuttable() -> None:
+    # PoB2 lists Skeletal Sniper twice under one effect; the hidden Tier 0 copy made the validator refuse every Sniper build.
+    data = progression_validation._game_data(progression_validation.Path(DB_PATH), progression_validation.Path(progression_validation.POB2_SRC_DIR))
+    assert data.gems_by_effect["SummonSkeletalSnipersPlayer"].tier >= 1
+    assert progression_validation.usable_from_level("Skeletal Sniper") == 1
+
+
+def test_bound_minions_say_where_they_come_from_instead_of_granted_only() -> None:
+    row = server.search_gems("Summon Spectre", limit=1)[0]
+    assert row["availability"] != "granted_only" and "Bind Spectre" in row["note"]
+
+
+def test_a_finisher_is_not_averaged_as_if_it_could_be_pressed_back_to_back() -> None:
+    from poe2_mcp import rotation_cost
+
+    assert rotation_cost._finishers(["Hammer of the Gods", "Sunder"]) == {"Hammer of the Gods": "Glory"}
+
+
+def test_twin_start_classes_explain_why_their_rankings_match() -> None:
+    with server._conn() as conn:
+        out = server.db.get_class_overview(conn, "Sorceress")
+    assert out["shares_start_with"] == ["Witch"] and "ascendanc" in out["note"]
+
+
+def test_passive_is_accepted_as_a_synergy_kind() -> None:
+    out = server.find_synergies("life regeneration", entity_types=["passive"], limit=5)
+    assert all(s.get("entity_type", s.get("type", "notable")) in ("notable", "keystone") for s in out["synergies"])
+
+
+def test_verification_steps_may_be_a_list() -> None:
+    from poe2_mcp.guide_schema import VerificationTest
+
+    assert VerificationTest(id="a", title="t", steps=["Enter a map", "Hit the boss"], expected="x").steps == "1. Enter a map\n2. Hit the boss"
+
+
+def test_regen_is_reported_when_nothing_degenerates_life(builds: list[str]) -> None:
+    # PoB2 sets NetLifeRegen only when the build has a degen, so a plain build used to report 0 regen to the sustain checks.
+    bid = _new(builds, "Warrior", "Titan", 70)
+    server.equip_item(bid, raw_text="Rarity: Rare\nRegen Band\nRuby Ring\n--------\nItem Level: 70\n--------\n12 Life Regeneration per second", slot_name="Ring 1")
+    defense = server.get_build_stats(bid)["stats"]["defense"]
+    assert float(defense["life_regen"]) > 0 and float(defense["net_life_regen"]) == pytest.approx(float(defense["life_regen"]), rel=0.01)
+
+
+def test_removing_the_main_skill_makes_the_damage_skill_main_not_an_aura(builds: list[str]) -> None:
+    bid = _new(builds, "Witch", None, 40)
+    first = server.set_skill_setup(bid, ["Fireball"])["group_index"]
+    server.set_skill_setup(bid, ["Herald of Ash"])
+    server.set_skill_setup(bid, ["Spark"])
+    server.set_skill_setup(bid, group_index=first, set_as_main=True)
+    server.set_skill_setup(bid, group_index=first, remove=True)
+    assert server.get_build_stats(bid)["stats"]["offense"]["main_skill_name"] == "Spark"

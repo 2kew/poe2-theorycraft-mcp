@@ -1042,6 +1042,38 @@ _EXTRA_CSS = """
 }
 .btn:hover { border-color: var(--primary); }
 .toast { font-size: 12px; color: var(--success); font-weight: 600; }
+.ask-menu {
+  position: fixed;
+  z-index: 10000;
+  width: 300px;
+  max-width: calc(100vw - 16px);
+  background: linear-gradient(180deg, #1b1f2d 0%, #11131c 100%);
+  border: 1px solid #c99d49;
+  border-radius: 8px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.8);
+  padding: 6px;
+  font-size: 12.5px;
+}
+.ask-menu[hidden] { display: none; }
+.ask-menu-head { padding: 6px 8px 8px; color: #ece6d8; border-bottom: 1px solid #3a352b; margin-bottom: 4px; }
+.ask-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: #ece6d8;
+  padding: 8px;
+  min-height: 36px;
+  font: inherit;
+  cursor: pointer;
+}
+.ask-menu button:hover, .ask-menu button:focus-visible { background: rgba(201, 157, 73, 0.16); outline: none; }
+.ask-menu-foot { padding: 6px 8px 4px; font-size: 11px; color: var(--muted-foreground); }
+.poe-tip-ask { margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(201, 157, 73, 0.25); font-size: 10.5px; color: #a89f8c; }
+#btnAskMode[aria-pressed="true"] { border-color: #c99d49; color: #f3d28a; }
+body.ask-mode .gem-socket, body.ask-mode [data-item-tip], body.ask-mode #treeCanvas { cursor: help; }
 .share-drawer {
   margin-top: 10px;
   background: var(--code-background);
@@ -2397,6 +2429,7 @@ __EXTRA_CSS__
       <button class="btn primary" id="btnDownloadBuild" type="button">Save In-Game .build</button>
       <button class="btn" id="btnCopyPublicUrl" type="button">Copy Public Link</button>
       <button class="btn" id="btnShareAgent" type="button">Copy for an AI Assistant</button>
+      <button class="btn" id="btnAskMode" type="button" aria-pressed="false" title="Right-click a gem, item or passive to ask your AI about it. Turn this on to do it with a click or tap.">Ask mode: off</button>
       <button class="btn" id="btnResetProgress" type="button">Reset Checklists</button>
       <span class="toast" id="toastMsg"></span>
     </div>
@@ -3728,7 +3761,9 @@ __EXTRA_CSS__
     canvas.addEventListener("contextmenu", e => {
       e.preventDefault();
       const { node } = hitTest(e.clientX, e.clientY);
-      if (node && treeEditing) toggleNodeAllocation(node, true);
+      // In edit mode a right-click removes the passive; Alt+right-click still asks about it.
+      if (node && treeEditing && !e.altKey) toggleNodeAllocation(node, true);
+      else if (node) openAsk(passiveSubject(node), e.clientX, e.clientY);
     });
     canvas.addEventListener("pointermove", e => {
       if (drag.active) {
@@ -3761,7 +3796,9 @@ __EXTRA_CSS__
     const endDrag = e => {
       if (drag.active && !drag.moved) {
         const { node, x, y } = hitTest(e.clientX, e.clientY);
-        if (node && treeEditing) {
+        if (node && (askMode || e.altKey)) {
+          openAsk(passiveSubject(node), e.clientX, e.clientY);  // asking never changes the tree
+        } else if (node && treeEditing) {
           toggleNodeAllocation(node, false);
         } else if (node) {
           selectNode(node);
@@ -3791,6 +3828,7 @@ __EXTRA_CSS__
     });
     canvas.addEventListener("wheel", e => {
       e.preventDefault();
+      closeAsk();  // zooming the tree moves the passive the menu points at
       const rect = canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
@@ -5193,10 +5231,10 @@ __EXTRA_CSS__
       btn.addEventListener("click", ev => {
         selectedGemKey = gName;
         bodyEl.querySelectorAll('.gem-socket').forEach(b => b.classList.toggle("selected", b.getAttribute("data-gem") === gName));
-        showHoverTip(buildGemTipHtml(gName), gTheme, ev);
+        showHoverTip(buildGemTipHtml(gName) + ASK_HINT, gTheme, ev);
       });
       btn.addEventListener("mouseenter", ev => {
-        showHoverTip(buildGemTipHtml(gName), gTheme, ev);
+        showHoverTip(buildGemTipHtml(gName) + ASK_HINT, gTheme, ev);
       });
       btn.addEventListener("mousemove", positionHoverTip);
       btn.addEventListener("mouseleave", hideHoverTip);
@@ -5221,7 +5259,7 @@ __EXTRA_CSS__
       el.addEventListener("mouseenter", ev => {
         const it = hoverRegistry[rk];
         if (!it || it.rarity === "empty") return;
-        showHoverTip(buildItemTipHtml(it), "r-" + (it.rarity || "rare"), ev);
+        showHoverTip(buildItemTipHtml(it) + ASK_HINT, "r-" + (it.rarity || "rare"), ev);
       });
       el.addEventListener("mousemove", positionHoverTip);
       el.addEventListener("mouseleave", hideHoverTip);
@@ -5264,6 +5302,177 @@ __EXTRA_CSS__
   window.addEventListener("resize", () => {
     if (document.getElementById("treeCanvas")) drawTree();
   });
+
+  // Ask your AI about one gem, item or passive: the question is copied together with the guide, the stage and what the page shows.
+  function guideLink() {
+    if (DATA.guideLink) return DATA.guideLink;
+    if (/^https?:$/.test(location.protocol) && new URLSearchParams(location.search).get("g") === DATA.slug) {
+      return location.origin + location.pathname + "?g=" + encodeURIComponent(DATA.slug);
+    }
+    return DATA.shareUrl || "";
+  }
+  function gemSubject(name) {
+    const gm = GEM_META[name] || {};
+    const st = DATA.stages[activeIdx] || {};
+    const details = [];
+    if (gm.type) details.push("Type: " + gm.type + (gm.tier > 0 ? " (tier " + gm.tier + ")" : "") + (gm.spirit > 0 ? ", " + gm.spirit + " Spirit" : ""));
+    (st.skills || []).filter(s => (s.gems || []).includes(name)).forEach(s => {
+      details.push("In the guide: " + (s.role || "Main") + " link " + (s.gems || []).join(" + ") + (s.weapon_set && s.weapon_set !== "Both" ? " (" + s.weapon_set + ")" : ""));
+    });
+    if (gm.desc) details.push("Gem text: " + gm.desc);
+    return { kind: "gem", name: name, details: details, questions: gemQuestions(name, gm, st) };
+  }
+  // Questions that fit what was clicked: a support is not a main skill, a unique is not bought by its stats.
+  function gemQuestions(name, gm, st) {
+    const link = (st.skills || []).find(s => (s.gems || []).includes(name)) || {};
+    const role = String(link.role || "Main");
+    const head = (link.gems || [])[0];
+    const where = "Where do I get it, and what gem level should it be at this stage?";
+    if (gm.type === "Support" || (head && head !== name)) {
+      const skill = head || "this skill";
+      return ["What does this support add to " + skill + "?", "Is there a better support for " + skill + " at my level?", "Which supports should I add first when I have few sockets?"];
+    }
+    if (role === "Main") {
+      return ["How do I play " + name + ": what do I press, and when?", "Why is " + name + " the main skill, and what makes it stronger?", "What should I change if it feels weak or runs out of mana?"];
+    }
+    if (gm.spirit > 0 || /buff|aura|minion/i.test(role + " " + (gm.type || ""))) {
+      return ["What does " + name + " do for the build, and is it worth its Spirit?", "Do I need to press it, or does it stay on?", "What can I use instead if I am short on Spirit?"];
+    }
+    return ["When should I use " + name + " in my rotation?", "Is " + name + " worth a button, or can I skip it?", where];
+  }
+  function itemSubject(it) {
+    const eq = it.eq || {}, gp = it.gp || {};
+    const generic = /^(suggested|placeholder|any)\\b/i.test(it.displayName || "");
+    const shown = (generic && it.baseName ? it.baseName : it.displayName) || it.baseName || "";
+    const details = [];
+    if (it.slotLabel) details.push("Slot: " + it.slotLabel);
+    if (it.baseName && it.baseName !== shown) details.push("Base: " + it.baseName);
+    if (it.rarity) details.push("Rarity: " + it.rarity);
+    (eq.imp || []).concat(eq.mods || []).forEach(m => details.push(String(m)));
+    if (eq.runes && eq.runes.length) details.push("Socketed: " + eq.runes.join(", "));
+    if (gp.priority_stats && gp.priority_stats.length) details.push("The guide says to look for: " + gp.priority_stats.join("; "));
+    return { kind: "item", name: shown || it.slotLabel || "item", details: details, questions: itemQuestions(it, shown) };
+  }
+  function itemQuestions(it, shown) {
+    const slot = String(it.slotLabel || "");
+    const name = shown || "this item";
+    if (/flask|charm/i.test(slot)) {
+      return ["When should I use " + name + ", and which mods matter on it?", "Is a different " + slot.replace(/\\s*\\d+$/, "").toLowerCase() + " better for this build?"];
+    }
+    if (String(it.rarity).toLowerCase() === "unique") {
+      return ["What does " + name + " do for this build, and why this unique?", "What can I wear until I get it?", "Is it worth buying now, or later in the build?"];
+    }
+    if (/jewel/i.test(slot)) {
+      return ["Which stats matter most on this jewel, in order?", "What should I look for when I buy one, and what is a fair price?"];
+    }
+    return ["Which stats matter most on my " + (slot || "item").toLowerCase() + ", in order?", "What should I look for when I buy one, and what is a fair price?", "Is my current one good enough, or what should I upgrade first?"];
+  }
+  function passiveSubject(n) {
+    const state = getActiveTreeState();
+    const info = getNodeTextDetails(n, state.attrMap);
+    const details = [getNodeKindLabel(n) + (state.activeSet.has(n.id) ? ", taken in this stage" : ", not taken in this stage")].concat(info.stats || []);
+    return { kind: "passive", name: info.title, details: details, questions: passiveQuestions(n, state.activeSet.has(n.id)) };
+  }
+  function passiveQuestions(n, taken) {
+    if (n.kind === 4) return taken ? ["What jewel should go in this socket?", "Is this socket worth the points it takes?"] : ["Would a jewel socket here be worth the points?"];
+    if (n.kind === 1) return taken ? ["Why does the guide take this attribute here?", "Should it be a different attribute for my gear?"] : ["Would I need this attribute for my gems or gear?"];
+    if (n.isAsc) return taken ? ["What does this ascendancy passive do for the build?", "In what order should I take my ascendancy passives?"] : ["Why does the guide skip this ascendancy passive?", "Would it be better than one the guide takes?"];
+    if (n.kind === 3) return taken ? ["What does this keystone change, and what are its downsides here?", "What should I watch out for after taking it?"] : ["Would this keystone work with the build?", "Why does the guide skip it?"];
+    if (!taken) return ["Would this passive help the build, and what would I give up for it?", "Why does the guide skip this passive?"];
+    return ["What does this passive do for the build?", "Is it worth the points, or what could I take instead?"];
+  }
+  const ASK_QUESTIONS = {
+    gem: ["What does this gem do, and why is it in this build?", "Is there a better or cheaper choice at this stage?", "Where do I get it, and what level should it be?"],
+    item: ["Why does the build want this item, and which stats matter most?", "What should I look for when I buy one, and what is a fair price?", "What can I use until I find a good one?"],
+    passive: ["What does this passive do for the build?", "Is it worth the points, or what could I take instead?"],
+  };
+  function askText(subject, question) {
+    const st = DATA.stages[activeIdx] || {};
+    const main = (((st.skills || []).find(s => (s.role || "Main") === "Main") || {}).gems || [])[0];
+    const who = [DATA.baseClass, DATA.ascendancy].filter(Boolean).join(" / ");
+    const link = guideLink();
+    return [
+      'I am following the Path of Exile 2 build guide "' + (DATA.title || DATA.slug) + '"' + (who ? " (" + who + ")" : "") + ".",
+      link ? "Guide: " + link : "Saved guide: " + DATA.slug,
+      "Stage: " + (st.label || "") + (st.level_range ? " (" + st.level_range + ")" : "") + (main ? ". Main skill: " + main : "") + ".",
+      "",
+      "About this " + subject.kind + ": " + subject.name,
+    ].concat(subject.details.map(d => "- " + d), [
+      "",
+      "My question: " + (question || ""),
+      "",
+      "If you have the poe2-theorycraft tools, " + (link ? "open the guide with import_build_guide('" + link + "')" : "find the guide with list_saved_guides") + " and check your answer in Path of Building.",
+    ]).join("\\n");
+  }
+  let askMode = false;
+  let askOpenedAt = 0;
+  const ASK_HINT = '<div class="poe-tip-ask">Right-click to ask your AI about this</div>';
+  // The viewer can mount another guide on the same page: drop the last guide's menu and listeners first.
+  if (typeof window.__askCleanup === "function") window.__askCleanup();
+  const askAbort = new AbortController();
+  const askOpts = { signal: askAbort.signal };
+  const askMenuEl = document.createElement("div");
+  window.__askCleanup = () => { askAbort.abort(); askMenuEl.remove(); document.body.classList.remove("ask-mode"); };
+  askMenuEl.className = "ask-menu";
+  askMenuEl.setAttribute("role", "menu");
+  askMenuEl.hidden = true;
+  document.body.appendChild(askMenuEl);
+  function closeAsk() { askMenuEl.hidden = true; }
+  function openAsk(subject, x, y) {
+    hideHoverTip();
+    const qs = subject.questions || ASK_QUESTIONS[subject.kind] || [];
+    askMenuEl.innerHTML =
+      '<div class="ask-menu-head">Ask your AI about <strong>' + esc(subject.name) + '</strong></div>' +
+      qs.map((q, i) => '<button type="button" role="menuitem" data-ask="' + i + '">' + esc(q) + '</button>').join("") +
+      '<button type="button" role="menuitem" data-ask="own">My own question&hellip;</button>' +
+      '<div class="ask-menu-foot">Copies the question with this guide and stage. Paste it into your AI chat.</div>';
+    askMenuEl.hidden = false;
+    const r = askMenuEl.getBoundingClientRect();
+    askMenuEl.style.left = Math.max(8, Math.min(x, window.innerWidth - r.width - 8)) + "px";
+    askMenuEl.style.top = Math.max(8, Math.min(y, window.innerHeight - r.height - 8)) + "px";
+    askOpenedAt = Date.now();
+    askMenuEl.querySelectorAll("[data-ask]").forEach(b => b.addEventListener("click", async () => {
+      const k = b.getAttribute("data-ask");
+      closeAsk();
+      if (await copyText(askText(subject, k === "own" ? "" : qs[Number(k)]), "the question")) {
+        showToast(k === "own" ? "Copied. Paste it into your AI chat and type your question at the end." : "Copied. Paste it into your AI chat.");
+      }
+    }));
+    const first = askMenuEl.querySelector("button");
+    if (first) first.focus();
+  }
+  function askSubjectAt(target) {
+    if (!target || !target.closest) return null;
+    const gemBtn = target.closest(".gem-socket");
+    if (gemBtn) return gemSubject(gemBtn.getAttribute("data-gem"));
+    const itemEl = target.closest("[data-item-tip]");
+    const it = itemEl ? hoverRegistry[itemEl.getAttribute("data-item-tip")] : null;
+    return it && it.rarity !== "empty" ? itemSubject(it) : null;
+  }
+  document.addEventListener("contextmenu", e => {
+    const subject = askSubjectAt(e.target);
+    if (!subject) return;
+    e.preventDefault();
+    openAsk(subject, e.clientX, e.clientY);
+  }, askOpts);
+  document.addEventListener("click", e => {
+    if (!askMenuEl.hidden && !askMenuEl.contains(e.target) && Date.now() - askOpenedAt > 300) closeAsk();
+    if (!(askMode || e.altKey)) return;
+    const subject = askSubjectAt(e.target);
+    if (!subject) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openAsk(subject, e.clientX, e.clientY);
+  }, { capture: true, signal: askAbort.signal });
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && !askMenuEl.hidden) closeAsk(); }, askOpts);
+  window.addEventListener("scroll", () => { if (!askMenuEl.hidden && Date.now() - askOpenedAt > 300) closeAsk(); }, { passive: true, signal: askAbort.signal });
+  document.getElementById("btnAskMode")?.addEventListener("click", ev => {
+    askMode = !askMode;
+    ev.currentTarget.setAttribute("aria-pressed", String(askMode));
+    ev.currentTarget.textContent = "Ask mode: " + (askMode ? "on" : "off");
+    document.body.classList.toggle("ask-mode", askMode);
+    showToast(askMode ? "Ask mode on: click or tap a gem, item or passive to ask your AI about it." : "Ask mode off.");
+  }, askOpts);
 
   renderTabs();
   renderSectionPills();
@@ -5322,6 +5531,8 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
     payload = {
         "slug": spec.slug,
         "title": spec.title,
+        "baseClass": spec.base_class,
+        "ascendancy": spec.ascendancy,
         "shareCode": embed_share_code,
         "shareUrl": share_url,
         "agentPrefix": agent_prefix,
@@ -6293,6 +6504,63 @@ def _authored_content(guide: BuildGuideSpec | Path) -> dict[str, Any] | None:
     return content
 
 
+_GUIDE_FETCH_LIMIT = 8 * 1024 * 1024
+
+
+def _public_web_address(url: str) -> None:
+    """Refuse a link that is not http(s) or that points at this machine or a private network."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("A guide link starts with http:// or https:// and names a website.")
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise ValueError(f"Could not find the website {parts.hostname}.") from exc
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValueError(f"{parts.hostname} is not a public website. Open a local guide by its .guide.json file path instead.")
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201 - urllib's signature
+        _public_web_address(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_guide_page(url: str) -> dict[str, Any]:
+    """The spec behind a guide page link (`...?g=<slug>`) or a direct `.guide.json` link, from a public website only."""
+    from urllib.parse import parse_qs, urlsplit
+
+    _public_web_address(url)
+    parts = urlsplit(url)
+    slug = (parse_qs(parts.query).get("g") or [""])[0]
+    if slug:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", slug):
+            raise ValueError(f"'{slug}' is not a guide name.")
+        folder = parts.path if parts.path.endswith("/") else parts.path.rsplit("/", 1)[0] + "/"
+        url = f"{parts.scheme}://{parts.netloc}{folder}guides/{slug}.guide.json"
+    elif not parts.path.endswith(".guide.json"):
+        raise ValueError("A guide link ends in ?g=<guide name> (the page) or .guide.json (the file).")
+    req = urllib.request.Request(url, headers={"User-Agent": "poe2-theorycraft"})
+    opener = urllib.request.build_opener(_CheckedRedirects)
+    with opener.open(req, timeout=20) as resp:  # noqa: S310 - a public http(s) link the user gave
+        body = resp.read(_GUIDE_FETCH_LIMIT + 1)
+    if len(body) > _GUIDE_FETCH_LIMIT:
+        raise ValueError("That link returns far more than a guide file.")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError("That link does not return a guide file.") from exc
+    spec = payload.get("spec", payload) if isinstance(payload, dict) else None
+    if not isinstance(spec, dict):
+        raise ValueError("That link does not return a guide file.")
+    return spec
+
+
 def import_guide(
     share_code_or_path: str,
     client: PoB2Client | None = None,
@@ -6305,6 +6573,9 @@ def import_guide(
     if from_code:
         spec = decode_guide_share_code(raw_in)
         incoming = _authored_content(spec)
+    elif re.match(r"https?://", raw_in, re.I):
+        spec = BuildGuideSpec.model_validate(_fetch_guide_page(raw_in))
+        incoming, from_code = _authored_content(spec), True  # someone else's guide, like a code
     else:
         p = Path(raw_in)
         if not p.exists():

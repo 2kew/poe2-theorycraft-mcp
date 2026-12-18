@@ -226,6 +226,10 @@ def search_gems(
             row["usable_from_character_level"] = level
         # Tier 0 means no uncut gem becomes it. Some names (Spark, Unleash) have a granted version next to the normal gem.
         if row.get("gem_type") != "Support" and not row.get("gem_tier") and not row.get("is_lineage"):
+            if source := drafting._BOUND_MINIONS.get(row["name"]):
+                row["availability"], row["obtained_from"] = "from_another_gem", source
+                row["note"] = f"No uncut gem becomes it directly: cut {source}, and using {source} on a monster gives you this skill for that monster."
+                continue
             row["availability"] = "granted_only"
             row["note"] = "No uncut gem becomes this skill. An item, passive or other gem has to grant it."
     return rows
@@ -310,7 +314,10 @@ def find_synergies(
     entity_types: list[str] | None = None,
     limit: int = 25,
 ) -> dict[str, Any]:
-    """Find uniques, keystones, ascendancies, skills, and supports that mechanically synergize with `query`."""
+    """Find uniques, keystones, ascendancies, skills, and supports that mechanically synergize with `query`.
+
+    `entity_types` narrows the kinds: unique, keystone, ascendancy, notable, skill, support ("passive" means notable and keystone).
+    A match only shares a mechanic: check each one's own text for what it cannot support (minions, totems, a weapon)."""
     with _conn() as conn:
         return interactions.find_synergies(
             conn, query=query, class_name=class_name, entity_types=entity_types, limit=min(limit, 50)
@@ -801,6 +808,12 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
             f" full_dps ({full:,.0f}) adds up only the skills ticked for Full DPS ({names})"
             + ("." if main_ticked else f", and {name} is not one of them, so with everything together it is about {all_skills:,.0f}.")
         )
+    if name != "the main skill" and (need := rotation_cost._finishers([name]).get(name)):
+        words = (
+            f"Do not quote combined_dps ({main:,.0f}) for {name}: it can only be used after you build up {need}, and PoB2 counts it used back to back. "
+            f"Quote average_damage ({float(off.get('average_damage') or 0):,.0f}) as its damage per use, and make the skill that builds {need} the main one."
+        )
+        return {"main_skill": None, "damage_per_use": round(float(off.get("average_damage") or 0), 1), "all_skills_together": None, "note": words}
     return {"main_skill": round(main, 1), "all_skills_together": round(all_skills, 1), "note": words}
 
 
@@ -1262,7 +1275,8 @@ def import_build_guide(
     share_code_or_path: str,
     load_stages_into_pob: bool = True,
 ) -> dict[str, Any]:
-    """Import a shared POE2GUIDE1: token (or .guide.json path), render the interactive HTML tracker locally, and load all stages into live PoB2 sessions."""
+    """Import a shared POE2GUIDE1: token, a guide page link (https://...?g=<guide name>) or a .guide.json path, render the interactive
+    HTML tracker locally, and load all stages into live PoB2 sessions. Questions copied from a guide page with "Ask your AI" carry the link."""
     try:
         return web_guide.import_guide(
             share_code_or_path,
@@ -1384,6 +1398,8 @@ def simulate_mechanic_hypothesis(
     - `custom_override`: plain multipliers when no model fits. `dps_mult`, `poison_dps_mult`, `ehp_mult`, `max_hit_mult`
       (a number or [low, expected, high]), `added_dps`, `added_ehp`, `notes`.
     Base every number on the skill's own text, and say where it came from in the guide's damage_gaps.
+    `provenance` is one of `hypothesis_unverified` (default), `pob2_verified`, `in_game_confirmed` or `in_game_busted`;
+    put where the numbers came from in `label`, not here.
     """
     return mechanic_sandbox.simulate_mechanic_hypothesis(
         get_pob_client(),

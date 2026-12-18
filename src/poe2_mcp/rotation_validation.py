@@ -429,7 +429,7 @@ def _check_profiles(report: _Report, stage: Any, path: str, raw: Any, strict: bo
                 if not (_BASIS_RE.search(method) or _UNKNOWN_RE.search(method) or _HEDGE_RE.search(method)):
                     report.add("warning", "profile_method_unclear", f"{ppath}.method", f"State how the {key} damage was obtained: simulation, manual estimate or in-game test.")
             elif _UNKNOWN_RE.search(f"{_text(raw_dps)} {method} {assumptions}"):
-                report.add("warning", "profile_unverified", f"{ppath}.dps", f"The {key} figure is declared unverified. Nothing to fix: the page tells the player it is an estimate.")
+                report.add("warning", "profile_unverified", f"{ppath}.dps", f"The {key} figure is left blank as not measured. Nothing to fix: the page says it was not measured.")
             else:
                 report.add(
                     required,

@@ -979,6 +979,9 @@ local function _tc_collect_stats_table()
 	if mana_unres < 0 then table.insert(warnings, string.format("Negative unreserved Mana: %d", mana_unres)) end
 	local life_unres = _tc_num(out.LifeUnreserved, _tc_num(out.Life))
 	if life_unres <= 0 and _tc_num(out.Life) > 0 then table.insert(warnings, string.format("Unreserved Life <= 0: %d", life_unres)) end
+	if asc_points > 8 then
+		table.insert(warnings, string.format("%d ascendancy points are spent, but the game gives 8 at most. Remove ascendancy passives, including the small ones that connect them.", asc_points))
+	end
 
 	-- PoB2 applies these supports' bonuses but not the condition that blocks the skill between uses.
 	local usage_limits = {}
@@ -1097,11 +1100,11 @@ local function _tc_collect_stats_table()
 			chaos_res_overcap = _tc_num(out.ChaosResistOverCap),
 			chaos_inoculation = out.ChaosInoculation and true or false,
 			life_regen = _tc_num(out.LifeRegenRecovery),
-			net_life_regen = _tc_num(out.NetLifeRegen),
+			net_life_regen = _tc_num(out.NetLifeRegen or out.LifeRegenRecovery),  -- PoB2 sets Net* only when the build has a degen
 			mana_regen = _tc_num(out.ManaRegenRecovery),
-			net_mana_regen = _tc_num(out.NetManaRegen),
+			net_mana_regen = _tc_num(out.NetManaRegen or out.ManaRegenRecovery),
 			es_regen = _tc_num(out.EnergyShieldRegenRecovery),
-			net_es_regen = _tc_num(out.NetEnergyShieldRegen),
+			net_es_regen = _tc_num(out.NetEnergyShieldRegen or out.EnergyShieldRegenRecovery),
 			life_leech_rate = _tc_leech_rate(out, "Life"),
 			mana_leech_rate = _tc_leech_rate(out, "Mana"),
 			movement_speed_mod = _tc_num(out.EffectiveMovementSpeedMod, 1),
@@ -1682,6 +1685,7 @@ function tc_remove_skill_group(payload_json)
 	if not idx or not sgl[idx] then
 		return _tc_err("Invalid skill group index: " .. tostring(args.group_index))
 	end
+	local was_main = idx == (build.mainSocketGroup or 1)
 	table.remove(sgl, idx)
 	if idx < (build.mainSocketGroup or 1) then
 		build.mainSocketGroup = build.mainSocketGroup - 1 -- the main skill moved up one place
@@ -1690,6 +1694,20 @@ function tc_remove_skill_group(payload_json)
 		build.mainSocketGroup = math.max(1, #sgl)
 	end
 	_tc_flush()
+	-- The main skill was removed: make the group that deals the most damage main, not whatever slid into its place.
+	if was_main and #sgl > 1 then
+		local fallback, best, best_dps = build.mainSocketGroup, nil, 0
+		for i, g in ipairs(sgl) do
+			if g.enabled ~= false and not g.source then
+				build.mainSocketGroup = i
+				_tc_flush()
+				local dps = _tc_combined_dps(build.calcsTab.mainOutput or {}) -- counts minions and average-damage skills too
+				if dps > best_dps then best, best_dps = i, dps end
+			end
+		end
+		build.mainSocketGroup = best or fallback
+		_tc_flush()
+	end
 	return _tc_ok(_tc_collect_stats_table())
 end
 
@@ -2628,6 +2646,7 @@ function tc_eval_unique_candidates(payload_json)
 			combined_dps = base_comb,
 			total_ehp = base_ehp,
 			phys_max_hit = base_mhit,
+			warnings = base_st.warnings,
 		},
 		results = results,
 	})

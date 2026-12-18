@@ -70,6 +70,24 @@ def _pay_for_rounds(rows: list[dict[str, Any]], pool: float, regen: float, round
     return most, "", lowest
 
 
+def _finishers(skills: list[str]) -> dict[str, str]:
+    """Skills of the round that need Glory or charges before they can be used: PoB2 counts them used back to back."""
+    from poe2_mcp import db, drafting
+
+    found: dict[str, str] = {}
+    try:
+        conn = db.connect_db()
+    except Exception:  # noqa: BLE001 - without the database the round is still measured
+        return found
+    with conn:
+        for name in dict.fromkeys(skills):
+            row = conn.execute("SELECT stats_text FROM gems WHERE name = ? COLLATE NOCASE AND gem_type != 'Support' LIMIT 1", (name,)).fetchone()
+            if row and (what := drafting._needs_resource(str(row[0] or ""))):
+                found[name] = what
+    conn.close()
+    return found
+
+
 def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any]], cycle_seconds: float | None = None) -> dict[str, Any]:
     """Cost and time of `steps` ([{"skill": name, "uses": n}], or "seconds" for a channelled skill), each skill measured as the selected skill of a copy of the build."""
     if not steps:
@@ -87,21 +105,28 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
     try:
         stats = client.call("get_stats", build_id=work)["stats"]
         where: dict[str, tuple[dict[str, Any], int]] = {}
+        proper: dict[str, str] = {}  # how the build spells each skill
         for group in stats["skills"]:
             if not group.get("enabled", True):
                 continue
             actives = [g for g in group["gems"] if not g.get("support") and g.get("enabled", True)]
             for n, gem in enumerate(actives, 1):
                 where.setdefault(str(gem["name"]).lower(), (group, n))
+                proper.setdefault(str(gem["name"]).lower(), str(gem["name"]))
         missing = [s["skill"] for s in steps if str(s["skill"]).strip().lower() not in where]
         if missing:
             names = ", ".join(sorted({g["name"] for group, _ in where.values() for g in group["gems"] if not g.get("support") and g["name"]}))
             raise ValueError(f"Not a skill of this build: {', '.join(missing)}. It has: {names}.")
 
         rows: list[dict[str, Any]] = []
+        leech_by_skill: dict[str, float] = {}
         for step in steps:
-            group, active = where[str(step["skill"]).strip().lower()]
-            off = _select(client, work, group, active)["offense"]
+            key = str(step["skill"]).strip().lower()
+            step = {**step, "skill": proper.get(key, str(step["skill"]).strip())}
+            group, active = where[key]
+            measured = _select(client, work, group, active)
+            off = measured["offense"]
+            leech_by_skill[step["skill"]] = float((measured.get("defense") or {}).get("mana_leech_rate") or 0)
             per_s = {k: float(off.get(f"{k}_cost_while_channelling", off.get(f"{k}_cost_per_s")) or 0) for k in ("mana", "life")}
             if any(per_s.values()):
                 if "seconds" not in step:
@@ -157,6 +182,19 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
         "note": "Regeneration only: leech, flasks, mana on hit or kill and effects PoB2 does not count can shorten the round. Cooldowns assume one charge. "
         "Walking and dodging make it longer. Average the damage of a round over this time.",
     }
+    if leechers := {k: round(v, 1) for k, v in leech_by_skill.items() if v > 0}:
+        out["mana_leech_per_s_while_using"] = leechers
+        out["note"] = out["note"].replace("Regeneration only: leech,", "Regeneration only. Leech (mana_leech_per_s_while_using, while that skill hits) can make the round shorter, and so can")
+    finishers = _finishers([r["skill"] for r in rows])
+    if finishers:
+        builders = [r["skill"] for r in rows if r["skill"] not in finishers]
+        out["needs_a_resource"] = [
+            f"{name} can only be used after you build up {what}. "
+            + (f"Check that {', '.join(dict.fromkeys(builders))} builds it, and give it enough uses in this round to fill it."
+               if builders else "No step here builds it, so the player cannot repeat this round. Add the skill that builds it, with enough uses to fill it.")
+            for name, what in finishers.items()
+        ]
+        out["note"] = out["note"].replace(" Average the damage of a round over this time.", " Do not average damage over this round until needs_a_resource is answered.")
     fastest = max(limits["using the skills"], limits["cooldowns"])
     paid, stopped_by, lowest = _pay_for_rounds(rows, out["mana_pool"], regen, fastest, 1)
     out["burst_from_full_mana"] = {"one_round_paid": bool(paid), **({"lowest_mana": round(lowest)} if paid else {"runs_out_at": stopped_by})}

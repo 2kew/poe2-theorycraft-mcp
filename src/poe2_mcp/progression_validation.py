@@ -100,7 +100,9 @@ class _Gem:
 def usable_from_level(name: str) -> int | None:
     """Character level at which an uncut gem can first become this skill, or None when PoB2 does not say."""
     gem = _game_data(Path(DB_PATH), Path(POB2_SRC_DIR)).gems_by_name.get(str(name).strip().lower())
-    return (gem.required_level(1) or None) if gem and (gem.support or gem.tier > 0) else None
+    if not gem or not (gem.support or gem.tier > 0) or (need := gem.required_level(1)) is None:
+        return None
+    return max(1, need)  # a requirement of 0 means from the start
 
 
 def best_gem_level(name: str, char_level: int) -> int | None:
@@ -216,8 +218,10 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
             weapons=weapons.get(effect_id.group(1), frozenset()),
             attribute_shares=shares,  # type: ignore[arg-type]
         )
-        by_effect.setdefault(gem.effect_id, gem)
-        # Some names also have hidden Tier 0 variants: players mean the one they can cut.
+        # Some skills also have hidden Tier 0 variants, by name or by effect: players mean the one they can cut.
+        held = by_effect.get(gem.effect_id)
+        if held is None or (held.tier <= 0 < gem.tier):
+            by_effect[gem.effect_id] = gem
         current = by_name.get(gem.name.lower())
         if current is None or (current.tier <= 0 < gem.tier):
             by_name[gem.name.lower()] = gem

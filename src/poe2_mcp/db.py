@@ -969,12 +969,21 @@ def get_class_overview(conn: sqlite3.Connection, class_name: str | None = None) 
     )
     keystones = [k for k in nearby_keystones if k["node_type"] == "Keystone"][:15]
 
-    return {
+    out = {
         "class": matched_cls,
         "selected_ascendancy": matched_asc,
         "ascendancy_nodes": asc_nodes,
         "nearby_keystones": keystones,
     }
+    twins = [c["name"] for c in classes_list if c["start_node_id"] == matched_cls["start_node_id"] and c["name"] != matched_cls["name"]]
+    if twins:
+        out["shares_start_with"] = twins
+        out["note"] = (
+            f"{matched_cls['name']} starts at the same place on the passive tree as {', '.join(twins)}, so the same passives and keystones are near. "
+            "Any skill can be used by any class: the big difference is the ascendancies, so compare their ascendancy_nodes. "
+            "rank_main_skills may still differ, because it measures each class with its usual weapons."
+        )
+    return out
 
 
 def weapon_class(name: str) -> str:

@@ -829,7 +829,15 @@ def rank_uniques_for_slot(
 
     obj = objective.lower()
     ranked: list[dict[str, Any]] = []
+    unmet_re = re.compile(r"Unmet (\w+): \d+ / (\d+)")
+    # What the build already needs and lacks: a unique asking no more than that is no harder to wear than what is there.
+    already = {m.group(1): int(m.group(2)) for w in base.get("warnings") or [] if (m := unmet_re.search(w))}
     for r in eval_res.get("results", []):
+        # A unique whose own requirement the character cannot meet does nothing in game until the attributes are there.
+        # Only the unique's own requirement counts: the warning names it with its slot, e.g. "Mjolner, Torment Club (Weapon 1)".
+        unmet = [w for w in r.get("warnings") or [] if (m := unmet_re.search(w)) and f"({slot_name})" in w and int(m.group(2)) > already.get(m.group(1), 0)]
+        if unmet:
+            r = {**r, "cannot_wear_yet": unmet}
         pct_dps = float(r.get("pct_combined_dps", 0.0))
         pct_ehp = (float(r.get("delta_ehp", 0.0)) / base_ehp) * 100.0
         if obj in ("dps", "combined_dps"):
@@ -850,10 +858,12 @@ def rank_uniques_for_slot(
             }
         )
 
-    ranked.sort(key=lambda x: -x["score"])
+    ranked.sort(key=lambda x: (bool(x.get("cannot_wear_yet")), -x["score"]))
     return {
         "build_id": build_id,
         "slot_name": slot_name,
+        **({"note": "Uniques with cannot_wear_yet come last: they need more of an attribute than the build has, so their gain is not real yet."}
+           if any(x.get("cannot_wear_yet") for x in ranked) else {}),
         "objective": objective,
         "baseline": base,
         "candidates_tested": len(ranked),

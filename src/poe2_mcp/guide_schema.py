@@ -96,9 +96,17 @@ class ProgressionStageSpec(BaseModel):
 class VerificationTest(BaseModel):
     id: str
     title: str
-    steps: str
+    steps: str | list[str]  # a list is stored as one numbered text
     expected: str
     risk_level: str = "medium"
+
+    @field_validator("steps", mode="before")
+    @classmethod
+    def _numbered_steps(cls, value: Any) -> Any:
+        """Steps given as a list read as one numbered text."""
+        if isinstance(value, list):
+            return "\n".join(f"{n}. {str(s).strip()}" for n, s in enumerate(value, 1) if str(s).strip())
+        return value
 
 
 class BuildGuideSpec(BaseModel):

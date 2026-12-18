@@ -1234,6 +1234,10 @@ def _build_index_html(docs_dir: Path) -> Path:
       const DATA = {{
         slug: spec.slug || "shared-build",
         title: spec.title || "Shared Build",
+        baseClass: spec.base_class || "",
+        ascendancy: spec.ascendancy || "",
+        // A guide opened from a pasted code has no page of its own: its share link carries the whole guide.
+        guideLink: new URLSearchParams(location.search).get("g") ? "" : (shareUrl || ""),
         shareCode,
         shareUrl,
         agentSnippet,
