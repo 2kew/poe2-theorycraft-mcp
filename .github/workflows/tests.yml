@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # The Path of Building 2 runtime used here is Windows only.
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install exactly as a player does
+        run: python scripts/setup.py --dev --no-mcp-json
+      - name: Run the tests
+        env:
+          PYTHONUTF8: "1"
+        run: .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests

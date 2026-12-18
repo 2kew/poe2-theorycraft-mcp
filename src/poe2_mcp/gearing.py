@@ -360,6 +360,35 @@ def equip_realistic_gear(
 _LEAST_GAIN = 0.05  # percent per point; less is noise
 
 
+_FOCUS_TAGS = ("minion", "spell", "attack", "projectile", "melee", "fire", "cold", "lightning", "chaos", "physical", "totem", "trap", "bow", "crossbow", "spear", "mace", "staff", "quarterstaff")
+
+
+def _focus_words(conn: sqlite3.Connection, skill: str | None) -> set[str]:
+    """Words a passive that helps this skill tends to use: its kind (minion, spell, attack...) and its damage types."""
+    if not skill:
+        return set()
+    # PoB2 names some minion skills after the minion's base type, e.g. "Skeletal Sniper Minion".
+    plain = re.sub(r"\s+Minion$", "", skill.strip())
+    row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name IN (?, ?) AND gem_type != 'Support' LIMIT 1", (skill, plain)).fetchone()
+    if not row:
+        return set()
+    tags = {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
+    return {t for t in _FOCUS_TAGS if t in tags}
+
+
+def _fit(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) -> int:
+    """How much a passive speaks to the main skill: a skill it grants counts by that skill's own kind, defence lines not at all."""
+    fit = 0
+    for line in (str(s) for s in option.get("stats") or []):
+        granted = re.match(r"Grants Skill: (.+)", line.strip(), re.I)
+        if granted:
+            # A granted skill of another kind is one more button that does nothing for this build.
+            fit += 2 if _focus_words(conn, granted.group(1).strip()) & focus & {"minion", "spell", "attack", "totem", "trap"} else -2
+        elif "taken" not in line.lower():
+            fit += sum(line.lower().count(word) for word in focus)
+    return fit
+
+
 def _ascendancy_points(level: int) -> int:
     """Ascendancy points a player usually has at this level."""
     return 0 if level < 22 else 2 if level < 40 else 4 if level < 60 else 6 if level < 75 else 8
@@ -385,7 +414,9 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     """Take the best reachable passive per point again and again until the level's points are used."""
     if goal not in upgrades.GOALS:
         raise ValueError(f"goal is one of {', '.join(upgrades.GOALS)}.")
-    char = client.call("get_stats", build_id=build_id)["stats"]["character"]
+    first = client.call("get_stats", build_id=build_id)["stats"]
+    char = first["character"]
+    focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name"))
     level = int(char.get("level") or 1)
     start = {int(n) for n in char.get("allocated_node_ids") or []}
     most, most_asc = progression_validation.usual_passive_points(level), _ascendancy_points(level)
@@ -418,7 +449,9 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         for r, row in zip(options, res["results"]):
             r["gain"] = 100 * (upgrades.score(row, res["baseline"], weights) / now - 1) / r["distance"] if now else 0.0
         # Ascendancy points are separate. PoB2 measures some of these passives as 0, but any of them beats an unused point.
-        best = max(options, key=lambda r: (bool(r["ascendancy"]), r["gain"]))
+        # Among equal gains, the passive that speaks about the main skill's kind wins, and one that only adds a button loses.
+        # A gain under the cutoff never wins a tie with one above it, or the loop would stop with a good passive left.
+        best = max(options, key=lambda r: (bool(r["ascendancy"]), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus), r["gain"]))
         if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
             stopped = "no_measured_gain"
             break

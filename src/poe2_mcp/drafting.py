@@ -158,30 +158,55 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
     return base
 
 
-def _link(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: str, index: int, level: int, stage: str) -> list[str]:
+def _link(
+    client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: str, index: int, level: int, stage: str, *, extra: bool = False
+) -> list[str]:
     """The supports that measure best, with a mana saver in the weakest place when the skill runs dry."""
     _set_skill(client, build_id, index, [skill], level)
     profile = profiles.campaign_state(level)[0] if level < 65 else None
     found = optimizer.optimize_supports(
-        client, conn, build_id, group_index=index, top_n=1, max_candidates=90, fill_slots=_SUPPORT_SOCKETS[stage], progression_profile=profile
+        client, conn, build_id, group_index=index, top_n=30, max_candidates=40 if extra else 90, fill_slots=_SUPPORT_SOCKETS[stage], progression_profile=profile
     )
     supports = [r["name"] for r in found.get("recommended_added_links") or []]
     # Where PoB2 measures no gain, a support whose damage it does not count is still better than an empty socket.
     # Lineage supports are rare drops, so a draft never relies on them.
     lineage = optimizer._lineage_supports(conn)
+    # One that PoB2 measures as a loss stays out, even if part of it is not counted.
+    loses = {r["name"] for r in found.get("top_supports") or [] if float(r.get("delta_combined_dps") or 0.0) < 0}
     for row in found.get("unmeasured_supports") or []:
         if len(supports) >= _SUPPORT_SOCKETS[stage]:
             break
-        if row["name"] not in supports and row["name"].lower() not in lineage and _support_usable(row["name"], level):
+        if row["name"] not in supports and row["name"] not in loses and row["name"].lower() not in lineage and _support_usable(row["name"], level):
             supports.append(row["name"])
-    stats = _set_skill(client, build_id, index, [skill, *supports], level)
-    # PoB2 marks a support that cannot apply to this skill (a minion support on the wrong minion type, for example).
-    group = next((g for g in stats.get("skills") or [] if g.get("index") == index), None) or {}
-    dead = {g.get("name") for g in group.get("gems") or [] if g.get("support") and g.get("not_applied")}
-    if dead & set(supports):
+    # A finished stage needs a few supports even when none of them shows a gain in PoB2 (some minions at a low tier cap).
+    # Supports that apply to the skill and cost no damage fill the sockets up to that minimum.
+    need = 0 if extra else guide_preflight._FINISHED.get(stage, (0,))[0]  # the check looks at the main skill only
+    pool = [
+        r["name"] for r in found.get("top_supports") or []
+        if r.get("works_with_skill") and float(r.get("delta_combined_dps") or 0.0) >= 0 and r["name"].lower() not in lineage and _support_usable(r["name"], level)
+    ]  # fmt: skip
+    dead: set[str] = set()
+    while True:
+        for name in pool:
+            if len(supports) >= need:
+                break
+            if name not in supports and name not in dead:
+                supports.append(name)
+        stats = _set_skill(client, build_id, index, [skill, *supports], level)
+        # A support PoB2 cannot apply to this skill (a minion support on the wrong minion type, for example) does not count,
+        # the same as in the guide check.
+        group = next((g for g in stats.get("skills") or [] if g.get("index") == index), None) or {}
+        now_dead = {
+            g.get("name") for g in group.get("gems") or []
+            if g.get("support") and (g.get("not_applied") or g.get("err") or not g.get("enabled", True))
+        } & set(supports)  # fmt: skip
+        if not now_dead:
+            return supports
+        dead |= now_dead
         supports = [s for s in supports if s not in dead]
-        _set_skill(client, build_id, index, [skill, *supports], level)
-    return supports
+        if not any(n not in supports and n not in dead for n in pool) or len(supports) >= need:
+            _set_skill(client, build_id, index, [skill, *supports], level)
+            return supports
 
 
 def _support_usable(name: str, level: int) -> bool:
@@ -327,7 +352,7 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
             break
         client.call("set_skill_group", build_id=build_id, group_index=None, gems=[best[1]], label="", set_as_main=False, include_in_full_dps=True, main_active_skill=1)
         index = _index_of(client, build_id, best[1]["name"])
-        supports = _link(client, conn, build_id, best[1]["name"], index, level, stage)  # selects it for a moment
+        supports = _link(client, conn, build_id, best[1]["name"], index, level, stage, extra=True)  # selects it for a moment
         # Some supports raise the Spirit a minion reserves. Drop them from the end until it fits, or drop the minion.
         while float(client.call("get_stats", build_id=build_id)["stats"]["defense"].get("spirit_unreserved") or 0) < 0 and supports:
             supports = supports[:-1]
@@ -507,6 +532,51 @@ def _guide_stage(
     if not stage.startswith("campaign"):
         out["damage_profiles"] |= {"buffed": unknown, "rotation": dict(unknown)}
     return out
+
+
+_TIMED_RE = re.compile(r"\b(?:bone|pain|soul) offering\b|\bblood sacr(?:ifice|ament)\b|\bsigil of power\b|\bwarcry\b|\b\w+ cry\b", re.I)
+_CORPSE_RE = re.compile(r"corpse", re.I)
+
+
+def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main: bool) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, str]]]:
+    """A starting rotation and the upkeep of timed buffs, from the stage's own skills. Each step names its stage."""
+    where = [guide_stage["stage_id"]]
+    mapping: list[dict[str, Any]] = []
+    bossing: list[dict[str, Any]] = []
+    upkeep: list[dict[str, str]] = []
+    for s in guide_stage["skills"]:
+        name, role = s["gems"][0], str(s.get("role") or "")
+        if float(s.get("spirit_cost") or 0) > 0:
+            continue  # stays on by itself: the rotation must not spend a step on it
+        row = conn.execute("SELECT description, tags_json FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (name,)).fetchone()
+        text = str(row["description"]) if row else ""
+        persistent = "persistent" in (json.loads(row["tags_json"] or "[]") if row else [])
+        if persistent and role != "Main":
+            # A minion that stays, such as one a passive grants for no Spirit: nothing to press in a fight.
+            mapping.append({"skill": name, "detail": "Summon it once; it stays up on its own.", "stages": where, "optional": True})
+            continue
+        if role == "Main" and minion_main and persistent:
+            mapping.append({"skill": name, "detail": "Summon them once; they fight on their own and come back when they die.", "stages": where})
+        elif role == "Main" and not _TIMED_RE.search(name) and not _CORPSE_RE.search(text):
+            mapping.append({"skill": name, "detail": "Use it on every pack.", "stages": where})
+            bossing.append({"skill": name, "detail": "Use it on the boss between dodges.", "stages": where})
+        elif role == "Curse":
+            bossing.insert(0, {"skill": name, "detail": "Cast it on the boss first, and again when it runs out.", "stages": where})
+            mapping.append({"skill": name, "detail": "Only on rare monsters that take long to kill.", "stages": where, "optional": True})
+        elif _TIMED_RE.search(name):
+            mapping.append({"skill": name, "detail": "Use it as a big pack fight starts; it lasts a few seconds.", "stages": where})
+            bossing.insert(0, {"skill": name, "detail": "Use it before you start on the boss, and again whenever it runs out.", "stages": where})
+            upkeep.append({"mechanic": name, "source": f"The {name} skill", "action": f"Press {name}", "when": "At the start of every big fight, and again when it runs out"})
+        elif _CORPSE_RE.search(text) and role == "Main":
+            mapping.append({"skill": name, "detail": "Use it on corpses as each pack dies, and keep it going.", "stages": where})
+            bossing.append({"skill": name, "detail": "Use it before the boss and again whenever it can be used.", "stages": where})
+        elif _CORPSE_RE.search(text):
+            mapping.append({"skill": name, "detail": "Use it on corpses after a pack dies, for extra help.", "stages": where, "optional": True})
+        elif role == "Leveling":
+            mapping.append({"skill": name, "detail": f"Use it until {guide_stage['skills'][0]['gems'][0]} is available.", "stages": where})
+        else:
+            mapping.append({"skill": name, "detail": "Optional: use it when it helps.", "stages": where, "optional": True})
+    return {"mapping": mapping, "bossing": bossing}, upkeep
 
 
 def _typical_weapon(conn: sqlite3.Connection, base: str, level: int) -> str:
@@ -797,6 +867,9 @@ def draft_stage(
             _set_skill(client, build_id, None, [before], level, main=False)  # so that the exported build has it too
             _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
             guide_stage["skills"].append({"label": f"{before} (until level {need - 1})", "gems": [before], "role": "Leveling", "weapon_set": "Both"})
+    how_to_play, upkeep = _rotation(conn, guide_stage, bool(skill.get("minion")))
+    if upkeep:
+        guide_stage["mechanic_upkeep"] = upkeep
     fixes = upgrades.fix_first(client, conn, build_id, stage_type=stage)
     out: dict[str, Any] = {
         "build_id": build_id,
@@ -815,9 +888,11 @@ def draft_stage(
         "supports": supports,
         "auras": auras,
         "guide_stage": guide_stage,
+        "how_to_play": how_to_play,
         "next": (
             "Check the choices, above all the auras and anything in damage_not_counted, because PoB2 cannot see everything. Then draft the next stage with from_build_id, "
-            "and put every `guide_stage` into the `stages` of get_guide_template. Fill in what is marked `<replace:`."
+            "and put every `guide_stage` into the `stages` of get_guide_template. Add this stage's `how_to_play` steps to the guide's how_to_play mapping and "
+            "bossing lists (each step already names its stage) and make their wording fit the build. Fill in what is marked `<replace:`."
         ),
     }
     if notes:

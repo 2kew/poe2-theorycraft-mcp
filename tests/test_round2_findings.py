@@ -280,3 +280,41 @@ def test_removing_the_main_skill_makes_the_damage_skill_main_not_an_aura(builds:
     server.set_skill_setup(bid, group_index=first, set_as_main=True)
     server.set_skill_setup(bid, group_index=first, remove=True)
     assert server.get_build_stats(bid)["stats"]["offense"]["main_skill_name"] == "Spark"
+
+
+def test_a_summoner_prefers_a_passive_that_grants_a_minion_over_one_that_grants_a_spell_form() -> None:
+    from poe2_mcp import db, gearing
+
+    conn = db.connect_db()
+    focus = gearing._focus_words(conn, "Skeletal Sniper Minion")
+    assert "minion" in focus
+    hound = {"stats": ["Grants Skill: Summon Infernal Hound"]}
+    demon = {"stats": ["Grants Skill: Demon Form"]}
+    assert gearing._fit(conn, hound, focus) > 0 > gearing._fit(conn, demon, focus)
+    # Defence lines say nothing about the skill.
+    assert gearing._fit(conn, {"stats": ["10% reduced Fire Damage taken"]}, focus) == 0
+
+
+def test_a_draft_says_how_to_play_its_timed_buffs_and_skips_skills_that_stay() -> None:
+    from poe2_mcp import db, drafting
+
+    def skill(name: str, role: str, spirit: float = 0) -> dict[str, Any]:
+        return {"gems": [name], "role": role, **({"spirit_cost": spirit} if spirit else {})}
+
+    stage = {"stage_id": "late-32", "skills": [
+        skill("Skeletal Sniper", "Main"), skill("Pain Offering", "Minion buff"), skill("Summon Infernal Hound", "Minion"),
+        skill("Herald of Ash", "Buff", 30), skill("Raise Zombie", "Minion"), skill("Elemental Weakness", "Curse"),
+    ]}  # fmt: skip
+    htp, upkeep = drafting._rotation(db.connect_db(), stage, True)
+    steps = htp["mapping"] + htp["bossing"]
+    assert {s["skill"] for s in steps} == {"Skeletal Sniper", "Pain Offering", "Raise Zombie", "Elemental Weakness", "Summon Infernal Hound"}
+    hound = [s for s in steps if s["skill"] == "Summon Infernal Hound"]
+    assert len(hound) == 1 and hound[0]["optional"] and "once" in hound[0]["detail"]
+    assert all(s["stages"] == ["late-32"] for s in steps)
+    assert htp["bossing"][0]["skill"] in ("Pain Offering", "Elemental Weakness")
+    assert [u["mechanic"] for u in upkeep] == ["Pain Offering"]
+    # A main skill that raises corpses or is a warcry is not told to summon once or to hit every pack.
+    zombie, _ = drafting._rotation(db.connect_db(), {"stage_id": "s", "skills": [skill("Raise Zombie", "Main")]}, True)
+    assert "corpse" in zombie["mapping"][0]["detail"] and zombie["bossing"]
+    cry, cry_upkeep = drafting._rotation(db.connect_db(), {"stage_id": "s", "skills": [skill("Infernal Cry", "Main")]}, False)
+    assert [u["mechanic"] for u in cry_upkeep] == ["Infernal Cry"]

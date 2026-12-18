@@ -4,7 +4,7 @@ Ask an AI for Path of Exile 2 builds, guides and upgrades, and have it check its
 
 **See what it makes:** [example guides](https://2kew.github.io/poe2-theorycraft-mcp/)
 
-This project is independent of Grinding Gear Games and the Path of Building maintainers. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
+MIT licensed (see [LICENSE](LICENSE)). This project is independent of Grinding Gear Games and the Path of Building maintainers. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
 
 ## Set up (about 5 minutes, Windows)
 
@@ -52,7 +52,7 @@ Reading your character uses Path of Building's own sign-in on the official websi
 
 ## Read your own character
 
-The Windows integration uses an **experimental PoB2 add-on**. It runs PoB2's own Character Import controls in an isolated portable copy. Your normal PoB window can stay open. The add-on depends on the upstream UI implementation, so use the tested revision above.
+The Windows integration uses an **experimental PoB2 add-on**. It runs PoB2's own Character Import controls in an isolated portable copy. Your normal PoB window can stay open. The add-on depends on PoB2's own screens, so keep the PoB2 revision that setup installs (see For developers below).
 
 1. Run `poe2-tc pob probe` to check the portable copy. The first run prepares its files.
 2. Run `poe2-tc pob login` when sign-in is required. Review the permissions in the browser and approve only if you want to connect this PoB session. Never paste a password, redirect URL, session cookie or token into chat.
