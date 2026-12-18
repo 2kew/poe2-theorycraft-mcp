@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ChTk6gGfmxpgifxmoxI7nSUWhA0fF0PO9PRgdHT1BQg='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-iz94GRvz9MYPhohrPe0B5ULufZLyJo1S2sVgL7rFTu4='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 :root {
@@ -2577,6 +2577,9 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         activeSection = b.getAttribute("data-sec");
         renderSectionPills();
         renderStage(true);
+        // On a phone the chosen section starts below the fold: bring its top into view.
+        const top = secEl.getBoundingClientRect().top;
+        if (top < 0 || top > window.innerHeight * 0.5) secEl.scrollIntoView({ block: "start", behavior: "smooth" });
       });
     });
   }
@@ -4288,9 +4291,10 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     if (!hasScores) return;
     const total = Number(fa.overall_score || 0).toFixed(1);
     set("gradeLetter", fa.grade || "");
-    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? ", " + st.label : ""));
+    // Each stage has its own grade: say which one this is, so a C at level 20 is not read as the build's grade.
+    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? " at the stage " + st.label : ""));
     set("scoreTitle", "How It Plays: Scores and Checks" + (DATA.stages.length > 1 ? " for " + st.label : ""));
-    set("scoreBadge", (fa.grade || "") + " (" + total + "/10)");
+    set("scoreBadge", (DATA.stages.length > 1 ? "This stage: " : "") + (fa.grade || "") + " (" + total + "/10)");
     const body = document.getElementById("scoreBody");
     if (body) body.innerHTML = '<div class="score-grid"><div class="radar-wrap">' + radarSvg(scores) + '</div><div class="bars-wrap">' +
       SCORE_AXES.filter(([key]) => scores[key]).map(([key, label]) => {
@@ -4638,6 +4642,14 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       '</div>'
     ) : "";
 
+    const keptRows = st.kept_on_purpose && typeof st.kept_on_purpose === "object" ? Object.entries(st.kept_on_purpose) : [];
+    const keptHtml = keptRows.length ? (
+      '<div class="easy-upg-box">' +
+        '<div class="easy-upg-title">Kept on purpose</div>' +
+        '<div class="easy-upg-list">' + keptRows.map(([k, v]) => '<span class="easy-upg-pill">' + esc((/^spirit$/i.test(k) ? "Spirit" : /^anoint$/i.test(k) ? "Anoint" : k) + ": " + v) + '</span>').join("") + '</div>' +
+      '</div>'
+    ) : "";
+
     hoverRegistry = {};
     const stageEq = EQUIPPED_BY_STAGE[activeIdx] || st.equipped || { slots: {}, jewels: [] };
     const eqSlots = stageEq.slots || {};
@@ -4839,7 +4851,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const gearSectionHtml = showGear ? (
       '<div class="subpanel">' +
         '<h4>Equipment, Jewels &amp; Upgrade Priority</h4>' +
-        easyUpgHtml +
+        easyUpgHtml + keptHtml +
         paperDollHtml +
         epDrawerHtml +
       '</div>'
@@ -5001,7 +5013,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   function renderVerify() {
     const tests = DATA.verificationTests || [];
     if (!tests.length) {
-      verifyEl.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">No server-side risks flagged.</div>';
+      verifyEl.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">Nothing in this guide needs testing in the game: its numbers come from Path of Building.</div>';
       return;
     }
     verifyEl.innerHTML = tests.map(vt => {

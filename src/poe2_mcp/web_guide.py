@@ -37,6 +37,7 @@ from poe2_mcp.guide_preflight import (
     damage_range,
     figure_range,
     is_valid_dps,
+    kept_on_purpose,
     parse_guide_spec,
     run_preflight,
 )
@@ -2809,6 +2810,9 @@ __EXTRA_CSS__
         activeSection = b.getAttribute("data-sec");
         renderSectionPills();
         renderStage(true);
+        // On a phone the chosen section starts below the fold: bring its top into view.
+        const top = secEl.getBoundingClientRect().top;
+        if (top < 0 || top > window.innerHeight * 0.5) secEl.scrollIntoView({ block: "start", behavior: "smooth" });
       });
     });
   }
@@ -4520,9 +4524,10 @@ __EXTRA_CSS__
     if (!hasScores) return;
     const total = Number(fa.overall_score || 0).toFixed(1);
     set("gradeLetter", fa.grade || "");
-    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? ", " + st.label : ""));
+    // Each stage has its own grade: say which one this is, so a C at level 20 is not read as the build's grade.
+    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? " at the stage " + st.label : ""));
     set("scoreTitle", "How It Plays: Scores and Checks" + (DATA.stages.length > 1 ? " for " + st.label : ""));
-    set("scoreBadge", (fa.grade || "") + " (" + total + "/10)");
+    set("scoreBadge", (DATA.stages.length > 1 ? "This stage: " : "") + (fa.grade || "") + " (" + total + "/10)");
     const body = document.getElementById("scoreBody");
     if (body) body.innerHTML = '<div class="score-grid"><div class="radar-wrap">' + radarSvg(scores) + '</div><div class="bars-wrap">' +
       SCORE_AXES.filter(([key]) => scores[key]).map(([key, label]) => {
@@ -4870,6 +4875,14 @@ __EXTRA_CSS__
       '</div>'
     ) : "";
 
+    const keptRows = st.kept_on_purpose && typeof st.kept_on_purpose === "object" ? Object.entries(st.kept_on_purpose) : [];
+    const keptHtml = keptRows.length ? (
+      '<div class="easy-upg-box">' +
+        '<div class="easy-upg-title">Kept on purpose</div>' +
+        '<div class="easy-upg-list">' + keptRows.map(([k, v]) => '<span class="easy-upg-pill">' + esc((/^spirit$/i.test(k) ? "Spirit" : /^anoint$/i.test(k) ? "Anoint" : k) + ": " + v) + '</span>').join("") + '</div>' +
+      '</div>'
+    ) : "";
+
     hoverRegistry = {};
     const stageEq = EQUIPPED_BY_STAGE[activeIdx] || st.equipped || { slots: {}, jewels: [] };
     const eqSlots = stageEq.slots || {};
@@ -5071,7 +5084,7 @@ __EXTRA_CSS__
     const gearSectionHtml = showGear ? (
       '<div class="subpanel">' +
         '<h4>Equipment, Jewels &amp; Upgrade Priority</h4>' +
-        easyUpgHtml +
+        easyUpgHtml + keptHtml +
         paperDollHtml +
         epDrawerHtml +
       '</div>'
@@ -5233,7 +5246,7 @@ __EXTRA_CSS__
   function renderVerify() {
     const tests = DATA.verificationTests || [];
     if (!tests.length) {
-      verifyEl.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">No server-side risks flagged.</div>';
+      verifyEl.innerHTML = '<div style="font-size:12px;color:var(--muted-foreground);">Nothing in this guide needs testing in the game: its numbers come from Path of Building.</div>';
       return;
     }
     verifyEl.innerHTML = tests.map(vt => {
@@ -5349,7 +5362,7 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         else ""
     )
 
-    mech_li = "".join(f"<li>{html.escape(m)}</li>" for m in spec.mechanic_proof)
+    mech_li = "".join(f"<li>{html.escape(m)}</li>" for m in spec.mechanic_proof) or "<li>The author wrote no proof for this build. Its numbers are Path of Building's.</li>"
     pros_li = "".join(f"<li>{html.escape(p)}</li>" for p in spec.pros)
     cons_li = "".join(f"<li>{html.escape(c)}</li>" for c in spec.cons)
     hero_mech_text = (getattr(spec, "core_mechanic", "") or spec.overview or "").strip()
@@ -5643,6 +5656,10 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
             lines.append("- **Easy Upgrades & Quick Wins:**")
             for u in st.easy_upgrades:
                 lines.append(f"  - {u}")
+        if getattr(st, "kept_on_purpose", None):
+            lines.append("- **Kept on purpose:**")
+            for k, v in st.kept_on_purpose.items():
+                lines.append(f"  - {k}: {v}")
         if getattr(st, "leveling_steps", None):
             is_lvl_st = bool(re.search(r"campaign|level|act", str(getattr(st, "stage_type", "") or ""), re.I))
             lines.append("- **Step-by-Step Leveling Walkthrough:**" if is_lvl_st else "- **Upgrade Roadmap:**")
@@ -6058,6 +6075,8 @@ def _check_weak_points(spec: BuildGuideSpec, client: PoB2Client) -> list[dict[st
             findings.append(finding("warning", "check_not_run", f"stages[{i}].gear_strength", f"Item strength could not be measured ({exc})."))
             continue
         for r in rows:
+            if kept_on_purpose(st, "anoint" if "anoint" in r else str(r.get("slot") or "")):
+                continue
             gain = f"{r['damage_pct']:+.0f}% damage, {r['toughness_pct']:+.0f}% toughness"
             if "anoint" in r:
                 text = f"{st.label}: the anoint {r['anoint']} ({r['cost']}) gives {gain} over {r['now']}."
@@ -6066,7 +6085,8 @@ def _check_weak_points(spec: BuildGuideSpec, client: PoB2Client) -> list[dict[st
                 keep = f" Keep {', '.join(r['keep_if_possible'])}." if r["keep_if_possible"] else ""
                 text = f"{st.label}: {r['slot']} ({r['now']}) is weak. A realistic one with {'; '.join(r['look_for'])} gives {gain}.{keep}"
                 code = "weak_item"
-            findings.append(finding("warning", code, f"stages[{i}].gear", f"{text} Change it on the build, or say in the guide why it stays."))
+            key = "anoint" if code == "weak_anoint" else r["slot"]
+            findings.append(finding("warning", code, f"stages[{i}].gear", f"{text} Change it on the build, or give the reason in the stage's kept_on_purpose: {{\"{key}\": \"why it stays\"}}."))
     return findings
 
 

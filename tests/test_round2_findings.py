@@ -1,0 +1,144 @@
+"""Regressions from the second round of fresh-model runs (2026-12-17): traps that made models write wrong or padded guides."""
+
+from __future__ import annotations
+
+import sqlite3
+from types import SimpleNamespace
+from typing import Any, Iterator
+
+import pytest
+
+from poe2_mcp import damage_coverage, feel_audit, guide_preflight, mechanic_sandbox, optimizer, privacy, progression_validation, server
+from poe2_mcp.config import DB_PATH
+from poe2_mcp.pob_client import get_pob_client
+from poe2_mcp.rotation_validation import validate_rotations
+
+
+@pytest.fixture()
+def builds() -> Iterator[list[str]]:
+    ids: list[str] = []
+    yield ids
+    for bid in ids:
+        get_pob_client().call("delete_session", build_id=bid)
+
+
+def _new(builds: list[str], *args: Any, **kwargs: Any) -> str:
+    bid = server.create_build(*args, **kwargs)["build_id"]
+    builds.append(bid)
+    return bid
+
+
+# --- Checks that used to cry wolf ---------------------------------------------
+
+
+def test_share_codes_are_not_mistaken_for_login_tokens() -> None:
+    blob = "POE2GUIDE1:" + "eNrtXG1v2zgS" * 20 + "sk-abcdefghijklmnopqrstuv" + "Qm9vdHM" * 10 + "=="
+    assert privacy.kinds_in(blob) == []
+    assert privacy.kinds_in("my key is sk-ant-abcdefghijklmnopqrstuvwxyz0123") != []
+
+
+def test_blind_is_not_a_missing_damage_line() -> None:
+    assert damage_coverage.mechanics_of("Enemies you Blind have 20% reduced Accuracy applied to you") == ()
+    assert damage_coverage.mechanics_of("30% more Damage against Blinded Enemies") == ("Damage",)
+
+
+def test_a_reason_silences_unused_spirit_only_when_it_is_a_real_one() -> None:
+    st = SimpleNamespace(kept_on_purpose={"Spirit": "kept for a Herald once the amulet has more Spirit"})
+    assert guide_preflight.kept_on_purpose(st, "spirit")
+    assert not guide_preflight.kept_on_purpose(SimpleNamespace(kept_on_purpose={"spirit": "later"}), "spirit")
+    assert not guide_preflight.kept_on_purpose(SimpleNamespace(), "spirit")
+
+
+def _aura_stage() -> SimpleNamespace:
+    skill = lambda name, **kw: SimpleNamespace(**{"label": name, "gems": [name], "spirit_cost": 0.0, "role": "Main", "weapon_set": "Both", "notes": "", **kw})
+    return SimpleNamespace(
+        stage_id="maps", label="Maps", stage_type="endgame", build_id=None, pob_code="", feel_audit={}, scenarios={}, simulation_only=False,
+        live_stats={"offense": {"combined_dps": 1000.0, "full_dps": 1000.0}},
+        skills=[skill("Spark"), skill("Herald of Thunder", role="Spirit", spirit_cost=30.0)],
+        damage_profiles={
+            k: {"dps": 1000.0, "skill": "Spark", "variant": "Default", "enemy": "Map boss", "assumptions": ["Herald of Thunder on"], "method": "PoB2 combined_dps"}
+            for k in ("ordinary", "buffed", "rotation")
+        },
+        mechanic_upkeep=[{"mechanic": "Herald of Thunder", "source": "Herald of Thunder", "action": "Turn it on once", "when": "always"}],
+    )
+
+
+def test_a_spirit_buff_needs_no_rotation_step() -> None:
+    spec = SimpleNamespace(stages=[_aura_stage()], how_to_play={"mapping": ["Cast Spark into packs."], "bossing": ["Cast Spark at the boss."]})
+    assert "rotation_cue_missing" not in {f["code"] for f in validate_rotations(spec)}
+
+
+def test_a_null_figure_labeled_unknown_says_nothing_needs_fixing() -> None:
+    stage = _aura_stage()
+    stage.damage_profiles["rotation"] = {**stage.damage_profiles["rotation"], "dps": None, "method": "PoB2 does not model this rotation"}
+    spec = SimpleNamespace(stages=[stage], how_to_play={"mapping": ["Cast Spark into packs."], "bossing": ["Cast Spark at the boss."]})
+    found = [f for f in validate_rotations(spec) if f["code"] == "profile_unverified"]
+    assert found and "Nothing to fix" in found[0]["message"] and found[0]["severity"] == "warning"
+
+
+# --- Numbers the tools used to get wrong ---------------------------------------
+
+
+def test_gem_level_advice_respects_attributes_and_tier() -> None:
+    assert progression_validation.best_gem_level_within("Wind Dancer", 88, {"dex": 108}) == 14
+    assert progression_validation.best_gem_level_within("Wind Dancer", 90, {"dex": 999}) == 20
+    tier = progression_validation.gem_tier("Wind Dancer")
+    low = progression_validation.best_gem_level_within("Wind Dancer", 88, {"dex": 0})
+    assert low is None or low >= tier
+
+
+def test_overlap_model_adds_nothing_until_told_how_many_hits_land(builds: list[str]) -> None:
+    bid = _new(builds, "Sorceress", level=40)
+    server.set_skill_setup(bid, ["Spark"])
+    out = mechanic_sandbox.simulate_mechanic_hypothesis(get_pob_client(), build_id=bid, model="multi_hit_overlap")
+    assert out["projections"]["expected_dps"] == pytest.approx(out["projections"]["pob2_floor_dps"], rel=0.01)
+    assert "expected_overlaps" in out["note"]
+    given = mechanic_sandbox.simulate_mechanic_hypothesis(get_pob_client(), build_id=bid, model="multi_hit_overlap", params={"expected_overlaps": 3})
+    assert "note" not in given and given["projections"]["expected_dps"] > given["projections"]["pob2_floor_dps"]
+
+
+def test_running_dry_in_seconds_fails_the_sustain_check(builds: list[str]) -> None:
+    bid = _new(builds, "Sorceress", level=30)
+    server.set_skill_setup(bid, ["Spark"])
+    stats = get_pob_client().call("get_stats", build_id=bid)["stats"]
+    stats["offense"].update(mana_cost=60.0, speed=2.0)
+    stats["defense"].update(mana_regen=5.0, mana_leech_rate=0.0, mana_unreserved=150.0)
+    gate = next(g for g in feel_audit.audit_build_feel(stats, "campaign_late")["gates"] if g["category"] == "Mana Sustain")
+    assert gate["status"] == "WARN" and "runs out" in gate["message"]
+    assert feel_audit.audit_build_feel(stats, "campaign_late")["scores"]["sustain"]["score"] < 5
+
+
+# --- Supports that work against the skill ------------------------------------
+
+
+def test_close_combat_is_left_out_of_a_ranged_skill_but_longshot_is_not(builds: list[str]) -> None:
+    bid = _new(builds, "Ranger", level=60)
+    server.set_skill_setup(bid, ["Lightning Arrow"])
+    with sqlite3.connect(DB_PATH) as conn:
+        found = optimizer._support_conflicts(get_pob_client(), conn, bid, ["Lightning Arrow"], ["Close Combat I", "Longshot I"])
+    assert "Close Combat I" in found and "Longshot I" not in found
+
+
+# --- Tools that were missing a way to do something ---------------------------
+
+
+def test_anoint_goes_on_the_amulet_without_spending_points(builds: list[str]) -> None:
+    bid = _new(builds, "Witch", level=90)
+    server.equip_item(bid, slot_name="Amulet", raw_text="Rarity: Normal\nGold Amulet\n--------\nItem Level: 80")
+    before = get_pob_client().call("get_stats", build_id=bid)["stats"]["character"]["passive_points_used"]
+    with sqlite3.connect(DB_PATH) as conn:
+        name = conn.execute("SELECT name FROM passives WHERE anoint_recipe_json NOT IN ('', '[]') ORDER BY name LIMIT 1").fetchone()[0]
+    out = server.equip_item(bid, anoint=name)
+    assert out["anointed"] == name and out["oils"]
+    stats = get_pob_client().call("get_stats", build_id=bid)["stats"]
+    assert stats["character"]["passive_points_used"] == before
+    assert not any(s.startswith("Amulet: no anoint") for s in stats.get("unused_slots") or [])
+    with pytest.raises(ValueError, match="cannot be anointed"):
+        server.equip_item(bid, anoint="Not A Passive")
+
+
+def test_skill_text_from_explain_keywords_is_readable() -> None:
+    from poe2_mcp import keywords
+
+    text = keywords.explain(["Galvanic Rounds"]).get("explained_by_these_skills", {}).get("Galvanic Rounds", "")
+    assert text and "=" not in text and "_" not in text

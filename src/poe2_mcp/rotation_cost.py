@@ -102,7 +102,7 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
         for step in steps:
             group, active = where[str(step["skill"]).strip().lower()]
             off = _select(client, work, group, active)["offense"]
-            per_s = {k: float(off.get(f"{k}_cost_per_s") or 0) for k in ("mana", "life")}
+            per_s = {k: float(off.get(f"{k}_cost_while_channelling", off.get(f"{k}_cost_per_s")) or 0) for k in ("mana", "life")}
             if any(per_s.values()):
                 if "seconds" not in step:
                     raise ValueError(f"{step['skill']} is channelled and pays per second. Pass 'seconds' (how long it is held each round) instead of 'uses'.")

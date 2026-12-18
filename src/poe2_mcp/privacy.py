@@ -16,8 +16,14 @@ PRIVATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+# A build or guide code: compressed, so nothing in it is readable, and its random letters can look like a token by chance.
+_ENCODED = re.compile(r"(?:[A-Z0-9]+:)?[A-Za-z0-9_\-+/]{200,}={0,2}")
+
+
 def kinds_in(text: str) -> list[str]:
     """Which kinds of personal data a text holds."""
+    if _ENCODED.fullmatch(text):
+        return []
     plain = unquote(text) if "%" in text else text  # links write @ and # as %40 and %23
     return [kind for kind, pattern in PRIVATE_PATTERNS if pattern.search(text) or pattern.search(plain)]
 

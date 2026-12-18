@@ -119,7 +119,7 @@ def _skills_named(terms: list[str]) -> dict[str, str]:
             for term in terms:
                 if len(term.strip()) >= 4:
                     out |= dict(conn.execute(
-                        "SELECT name, description || ' ' || replace(stats_text, char(10), '; ') FROM gems WHERE INSTR(' ' || LOWER(name) || ' ', ' ' || ? || ' ') > 0 AND description != '' LIMIT 3",
+                        "SELECT name, description FROM gems WHERE INSTR(' ' || LOWER(name) || ' ', ' ' || ? || ' ') > 0 AND description != '' LIMIT 3",
                         (term.strip().lower(),),
                     ).fetchall())
     except sqlite3.Error:

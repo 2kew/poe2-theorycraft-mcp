@@ -314,6 +314,11 @@ def optimize_supports(
         max_support_tier=tier_cap,
         tier_excluded=tier_excluded,
     )
+    conflicts = _support_conflicts(client, conn, build_id, active_names, [*candidates, *[g["name"] for g in socketed if g.get("name")]])
+    candidates = [name for name in candidates if name not in conflicts]
+    for g in socketed:
+        if g.get("name") in conflicts:
+            warnings.append(f"Socketed now: {conflicts[g['name']]}")
     swap: dict[str, Any] = {}
     if replaced:
         kept = [name for name in candidates if name.lower() != replaced["name"].lower()]
@@ -540,6 +545,7 @@ def optimize_supports(
         "tier_excluded_count": len(tier_excluded),
         "max_mana_cost": max_mana_cost,
         "mana_rejected_count": len(mana_rejected),
+        **({"left_out_for_mana": mana_rejected[:10]} if mana_rejected else {}),
         "baseline": baseline,
         "open_support_sockets": open_sockets,
         "current_supports": [
@@ -555,8 +561,43 @@ def optimize_supports(
         ),
         "fill_stop_reason": fill_stop_reason,
         "link_alternatives": link_alternatives,
+        **({"left_out_because_they_work_against_the_skill": [{"name": n, "why": w} for n, w in conflicts.items()]} if conflicts else {}),
         "warnings": warnings,
     }
+
+
+_AILMENT_TEXT = {"Shock": r"\bshock(?!wave)", "Ignite": r"\bignit|\bburning", "Freeze": r"\bfreez|\bfrozen|\bchill", "Bleeding": r"\bbleed"}
+# Support stats that stop an ailment, and the ailments they stop.
+_DENIES = {
+    "cannot_inflict_elemental_ailments": ("Shock", "Ignite", "Freeze"), "never_ignite": ("Ignite",), "never_shock": ("Shock",),
+    "never_freeze": ("Freeze",), "cannot_cause_bleeding": ("Bleeding",),
+}  # fmt: skip
+_COVERAGE_AILMENT = {"Shock": "Shock", "Ignite": "Ignite", "Elemental build-up": "Freeze", "Bleeding": "Bleeding"}
+
+
+def _support_conflicts(client: PoB2Client, conn: sqlite3.Connection, build_id: str, active_names: list[str], names: list[str]) -> dict[str, str]:
+    """Supports that work against the skill: they stop an ailment the skill or build is made around, or pay only up close on a ranged skill.
+
+    PoB2 still shows their damage, because it does not know what the build relies on."""
+    if not names or not active_names:
+        return {}
+    rows = [conn.execute("SELECT description, stats_text, tags_json FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (n,)).fetchone() for n in active_names]
+    text = " ".join(f"{r[0] or ''} {r[1] or ''}" for r in rows if r)
+    tags = {t for r in rows if r for t in json.loads(r[2] or "[]")}
+    relied = {a for a, pattern in _AILMENT_TEXT.items() if re.search(pattern, text, re.I)}
+    relied |= {_COVERAGE_AILMENT[g["mechanic"]] for g in damage_coverage.for_build(client, build_id).get("mechanics") or [] if g["mechanic"] in _COVERAGE_AILMENT}
+    ranged = bool({"projectile", "bow", "crossbow"} & tags) and "melee" not in tags
+    skill = active_names[0]
+    out: dict[str, str] = {}
+    for name in names:
+        row = conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type = 'Support' LIMIT 1", (name,)).fetchone()
+        stats = str(row[0] or "") if row else ""
+        stopped = sorted({a for flag, ails in _DENIES.items() if flag in stats for a in ails} & relied)
+        if stopped:
+            out[name] = f"{name} stops {' and '.join(stopped)}, which {skill} or this build relies on. PoB2 still counts its damage."
+        elif ranged and "close_combat" in stats and "from_distance" in stats:
+            out[name] = f"{name} adds damage only to enemies close to you, and {skill} hits from range. PoB2 counts it at full value."
+    return out
 
 
 def _lineage_supports(conn: sqlite3.Connection) -> set[str]:

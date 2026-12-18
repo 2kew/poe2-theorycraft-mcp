@@ -976,6 +976,12 @@ _FINISHED = {
 _LEVELING_ENDS = 60
 
 
+def kept_on_purpose(st: Any, key: str) -> bool:
+    """The guide says why this stays as it is (the stage's kept_on_purpose), with a real reason."""
+    reason = next((v for k, v in (getattr(st, "kept_on_purpose", None) or {}).items() if str(k).strip().lower() == key.strip().lower()), "")
+    return len(str(reason).strip()) >= 12
+
+
 def check_finished(spec: BuildGuideSpec) -> list[Finding]:
     """Refuse a guide that is only a sketch. Readers follow it as written and cannot tell that the hard part is missing."""
     out: list[Finding] = []
@@ -998,7 +1004,8 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
         ) if main and main.get("enabled", True) else 0
         if skills is not None and level >= 8 and linked < supports:
             add("unfinished_supports", "skills", f"the main skill has {linked} working support gem(s). This stage needs at least {supports}.",
-                f"Run optimize_supports on {build} with fill_slots, then set_skill_setup with the recommended link.")
+                f"Run optimize_supports on {build} with fill_slots, then set_skill_setup with the recommended link. If it finds no gain, take from its "
+                "`unmeasured_supports` (damage PoB2 does not count) or a support that helps the skill another way (cost, area, minion life), and say why in the skill's notes.")
         dps = float(((st.live_stats or {}).get("offense") or {}).get("combined_dps") or 0)
         floor = STAGE_TARGETS[kind]["dps_floor"]
         claimed = max((float(p.get("dps") or 0) for p in (st.damage_profiles or {}).values() if isinstance(p, dict)), default=0)
@@ -1066,11 +1073,11 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
         for w in (st.live_stats or {}).get("warnings") or []:
             out.append(finding("warning", "pob2_warning", f"{base}.live_stats.warnings", str(w)))
         if resolve_kind(st) in ("endgame", "pinnacle"):
-            for free in (st.live_stats or {}).get("unused_slots") or []:
+            for free in [f for f in (st.live_stats or {}).get("unused_slots") or [] if not kept_on_purpose(st, f.split(":")[0])]:
                 out.append(finding("warning", "unused_slot", f"{base}.live_stats.unused_slots", f"{free}. Fill it, or tell players what goes there."))
         spare = (((st.live_stats or {}).get("defense") or {}).get("spirit_unreserved")) or 0
-        if spare >= 30 and not st.simulation_only:
-            out.append(finding("warning", "unused_spirit", f"{base}.skills", f"{st.label}: {spare:.0f} Spirit is not used. A persistent buff costs nothing else, so add one or say what the Spirit is kept for."))
+        if spare >= 30 and not st.simulation_only and not kept_on_purpose(st, "spirit"):
+            out.append(finding("warning", "unused_spirit", f"{base}.skills", f"{st.label}: {spare:.0f} Spirit is not used. A persistent buff costs nothing else, so add one, or say what it is kept for in kept_on_purpose: {{\"spirit\": \"...\"}}."))
         out.extend(check_damage_gaps(st, base))
         if not st.pob_code:
             continue
@@ -1136,7 +1143,7 @@ def build_report(findings: list[Finding]) -> dict[str, Any]:
         steps.append(f"These checks crashed or are missing: {', '.join(not_run)}. Tell the player they are unverified.")
     better = list(dict.fromkeys(f["message"] for f in warnings if f["code"] in IMPROVEMENT_CODES))
     report = {"ok": not errors, "errors": errors, "warnings": warnings, "repair_steps": steps, "checks_not_run": not_run}
-    return {**report, "improve_before_publishing": better} if better else report
+    return {**report, "improve_before_publishing": better}
 
 
 class GuidePreflightError(ValueError):

@@ -837,16 +837,23 @@ local function _tc_collect_stats_table()
 
 	-- PoB2 keeps minion damage apart from the character's own, which is 0 for these skills.
 	local minion = nil
+	local all_minions = nil -- a summoner's damage is every kind of minion at once, not only the selected one
 	if dps_out.Minion and _tc_num(dps_out.CombinedDPS) <= 0 then
 		local count = _tc_minion_count()
 		local each = _tc_num(dps_out.Minion.CombinedDPS)
 		local active = build.calcsTab.mainEnv and build.calcsTab.mainEnv.minion
+		local full = _tc_full_dps(dps_out)
+		local main_group = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+		if full > 0 then
+			all_minions = (main_group and main_group.includeInFullDPS) and math.max(full, each * count) or full + each * count
+		end
 		minion = {
 			name = active and active.minionData and active.minionData.name or nil,
 			count = count,
 			dps_each = each,
 			life = _tc_num(dps_out.Minion.Life),
-			note = each > 0 and "combined_dps is the damage of these minions together, not of the character."
+			note = (all_minions and string.format("combined_dps is all the minions together: these (%.0f) and the other groups ticked for Full DPS. It is not the character's own damage.", each * count))
+				or (each > 0 and "combined_dps is the damage of these minions together, not of the character.")
 				or "PoB2 shows no damage for this minion skill, so the 0 does not mean it deals none. Try another skill_part, stat_set_index or the minion's own skill.",
 		}
 	end
@@ -1018,7 +1025,7 @@ local function _tc_collect_stats_table()
 			main_skill_stat_set_label = main_skill_stat_set_label,
 			available_stat_sets = main_available_stat_sets,
 			total_dps = _tc_num(dps_out.TotalDPS) * _tc_time_hitting(dps_out),
-			combined_dps = _tc_combined_dps(dps_out),
+			combined_dps = all_minions or _tc_combined_dps(dps_out),
 			time_hitting = _tc_time_hitting(dps_out),
 			time_hitting_estimated = select(2, _tc_time_hitting(dps_out)) or nil,
 			first_hit_only = first_hit_only,
@@ -1047,8 +1054,10 @@ local function _tc_collect_stats_table()
 			freeze_chance_on_hit = _tc_hand_stat(out, "FreezeChanceOnHit"),
 			mana_cost = _tc_num(out.ManaCost),
 			life_cost = _tc_num(out.LifeCost),
-			mana_cost_per_s = _tc_cost_per_s(out, "Mana"),
-			life_cost_per_s = _tc_cost_per_s(out, "Life"),
+			-- Only channelled skills cost per second; every other skill costs mana_cost per use.
+			mana_cost_while_channelling = _tc_cost_per_s(out, "Mana"),
+			life_cost_while_channelling = _tc_cost_per_s(out, "Life"),
+			mana_spent_per_s = _tc_num(out.ManaCost) * _tc_num(out.Speed) + _tc_cost_per_s(out, "Mana"), -- used back to back
 			cast_rate = _tc_num(out.CastRate or (out.MainHand and out.MainHand.CastRate) or out.Speed),
 			es_cost = _tc_num(out.ESCost),
 			cooldown = _tc_num(out.Cooldown),
@@ -1506,6 +1515,12 @@ function tc_set_skill_group(payload_json)
 	end
 
 	local existing = sgl[idx]
+	if args.only_full_dps ~= nil and existing and tonumber(args.group_index) == idx then
+		-- Only tick or untick the group for Full DPS; a granted group keeps its source this way.
+		existing.includeInFullDPS = args.only_full_dps == true
+		_tc_flush()
+		return _tc_ok(_tc_collect_stats_table())
+	end
 	local wanted = args.gems and args.gems[1]
 	if existing and existing.source and existing.source ~= "Default Attack" and wanted then
 		-- The caller's index is out of date: an item or passive grants the skill that is here now.

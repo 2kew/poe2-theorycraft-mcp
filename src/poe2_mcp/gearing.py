@@ -35,6 +35,8 @@ _MANA_REGEN = "#% increased mana regeneration rate"
 _CHAOS = "#% to chaos resistance"
 _MOVEMENT = "#% increased movement speed"
 _SPIRIT = "# to spirit"
+_LIFE = "# to maximum life"
+_ES = "# to maximum energy shield"
 
 
 def _plain(conn: sqlite3.Connection, slot: str, base: str, item_level: int, rarity: str = "RARE") -> str:
@@ -268,6 +270,10 @@ def equip_realistic_gear(
             force = [_CHAOS]
         unmet = now["unmet"] or {}
         force = [upgrades.ATTR_TEMPLATES[name] for name in sorted(unmet, key=lambda n: -unmet[n])[:1]] + force
+        if level >= 45 and not slot.startswith("Weapon"):
+            # From the late campaign on, every armour piece and jewel needs the pool that one-shots are measured against.
+            # PoB2's averaged toughness often prefers evasion or armour lines, and the character then dies to the first big hit.
+            force.append(_ES if now["energy_shield"] > now["life"] else _LIFE)
         if slot == "Boots":
             force.insert(0, _MOVEMENT)
         if now["spirit"] < 0:
@@ -301,7 +307,10 @@ def equip_realistic_gear(
         free = " ".join(fresh.get("unused_slots") or [])
         for slot, kind in (("Flask 1", "Life"), ("Flask 2", "Mana")):
             row = conn.execute("SELECT name FROM bases WHERE item_class = 'Flask' AND sub_type = ? AND req_level <= ? ORDER BY req_level DESC LIMIT 1", (kind, max(level, 1))).fetchone()
-            if f"{slot}: empty" in free and row:
+            worn = (fresh.get("equipment") or {}).get(slot) or {}
+            # An earlier stage's flask is replaced by the newest one of the level; a unique flask stays.
+            outgrown = bool(worn) and str(worn.get("rarity")).upper() != "UNIQUE" and row is not None and worn.get("base_name") != row["name"]
+            if (f"{slot}: empty" in free or outgrown) and row:
                 client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=_plain(conn, slot, row["name"], level, "NORMAL"))
                 equipped.append({"slot": slot, "base": row["name"], "mods": []})
         if found := re.search(r"Charms: (\d) of (\d) used", free):
@@ -379,6 +388,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     before = now_state = _state(client, build_id)
     taken: list[dict[str, Any]] = []
     refused: set[int] = set()
+    stopped = ""
     for _ in range(80):
         used, used_asc = int(char.get("passive_points_used") or 0), int(char.get("ascendancy_points_used") or 0)
         left, left_asc = most - used, most_asc - used_asc if has_ascendancy else 0
@@ -393,6 +403,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
             if r["node_type"] == "Notable" and r["id"] not in refused and 0 < r["distance"] <= (left_asc if r["ascendancy"] else left)
         ]
         if not options:
+            stopped = "no_notable_within_reach"
             break
         weights, hit_matters = _weights(goal, now_state, stage)
         res = client.call("measure_changes", build_id=build_id, changes=[{"nodes": r["path"]} for r in options], hit_matters=hit_matters)
@@ -403,6 +414,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         # Ascendancy points are separate. PoB2 measures some of these passives as 0, but any of them beats an unused point.
         best = max(options, key=lambda r: (bool(r["ascendancy"]), r["gain"]))
         if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
+            stopped = "no_measured_gain"
             break
         char = client.call(
             "modify_passives", build_id=build_id, alloc_ids=best["path"], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={}
@@ -434,6 +446,15 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
             "and it skips keystones and jewel sockets: look at those yourself with optimize_passives and search_passives."
         ),
     }
+    if out["points_left"] and stopped:
+        why = (
+            f"no notable is {out['points_left']} or fewer points away" if stopped == "no_notable_within_reach"
+            else "no reachable notable measured a gain"
+        )
+        out["points_not_spent"] = (
+            f"{out['points_left']} point(s) were left unspent because {why}. Spend them with modify_passives on small passives "
+            "or Attribute nodes toward the next notable (find_shortest_passive_path shows the way), or keep them for the next levels."
+        )
     if not has_ascendancy and most_asc:
         out["ascendancy"] = f"No ascendancy is chosen. Set one with set_class_and_level and run this again: a level {level} player has about {most_asc} of its points."
     if before["dps"] <= 0:

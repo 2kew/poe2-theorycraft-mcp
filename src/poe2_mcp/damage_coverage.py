@@ -31,7 +31,7 @@ _NAMED: tuple[tuple[str, str], ...] = (
 )  # fmt: skip
 _GENERAL: tuple[tuple[str, str], ...] = (
     ("Critical Hits", r"critical"),
-    ("Extra hits", r"projectile|chain|fork|split|aftershock|repeat|twice|hits? again|additional (?:time|hit|trap|bolt)|echo|cascade|explo|melee splash|rearm|splinter"),
+    ("Extra hits", r"projectile|chain|fork|split|aftershock|repeat|twice|hits? again\b|additional (?:time|hit|trap|bolt)|echo|cascade|explo|melee splash|rearm|splinter"),
     ("Speed", r"(?:attack|cast|skill) speed|cooldown"),
     ("Damage", r"damage|culling|magnitude"),
 )  # fmt: skip
@@ -44,7 +44,7 @@ MECHANIC_NAMES = tuple(name for name, _ in _NAMED + _GENERAL)
 # Lines that are about the player's defence, recovery or upkeep rather than the damage they deal.
 _NOT_DAMAGE_RE = re.compile(
     r"damage taken (?:from|recouped|is|gained)|(?:less|reduced) damage taken|\byou take\b|\btaken as\b|damage from (?:hits|enemies)"
-    r"|\bused when\b|\bwhen used|\brecover|\brecoup|\bleech|regenerat|\bblock|\bdeflect|\bavoid|\bimmun|\b(?:ailment|stun) threshold|\bon you\b|\byour .*resistance"
+    r"|\bapplied to you\b|\bblind\b|\bused when\b|\bwhen used|\brecover|\brecoup|\bleech|regenerat|\bblock|\bdeflect|\bavoid|\bimmun|\b(?:ailment|stun) threshold|\bon you\b|\byour .*resistance"
     r"|\bguard\b|charges? (?:gained|used)|\breservation|\bcosts?\b|\brequires?\b|movement speed|\bendurance charge|flask"
     r"|slow magnitude|\bhinder|\bmaim|immobilisation|limit \d+ marked|corresponding debuff|resets this skill's cooldown"
     r"|^socketed curse skills apply in an aura|^grants item|^supported skills cannot|\bunusable\b|^conditional requirements",

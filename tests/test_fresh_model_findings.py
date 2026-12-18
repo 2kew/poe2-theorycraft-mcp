@@ -268,13 +268,13 @@ def test_channelled_skill_costs_mana_per_second(builds: list[str]) -> None:
     bid = _new(builds, "Shadow", level=90)
     server.equip_item(bid, raw_text="Rarity: RARE\nBig\nCinquedea\nItem Level: 82\n", simulation_only=True)
     off = server.set_skill_setup(bid, ["Blade Vortex"])["stats"]["offense"]
-    assert off["mana_cost"] == 0 and off["mana_cost_per_s"] > 10
+    assert off["mana_cost"] == 0 and off["mana_cost_while_channelling"] > 10
     with pytest.raises(ValueError, match="channelled"):
         server.estimate_rotation_cost(bid, [{"skill": "Blade Vortex"}])
     out = server.estimate_rotation_cost(bid, [{"skill": "Blade Vortex", "seconds": 3}])
-    assert out["mana_per_round"] == pytest.approx(3 * off["mana_cost_per_s"], abs=0.2)
+    assert out["mana_per_round"] == pytest.approx(3 * off["mana_cost_while_channelling"], abs=0.2)
     server.set_skill_setup(bid, ["Viper Strike"])
-    assert server.get_build_stats(bid)["stats"]["offense"]["mana_cost_per_s"] == 0
+    assert server.get_build_stats(bid)["stats"]["offense"]["mana_cost_while_channelling"] == 0
 
 
 def test_the_guides_own_damage_figure_is_what_gets_graded(builds: list[str]) -> None:

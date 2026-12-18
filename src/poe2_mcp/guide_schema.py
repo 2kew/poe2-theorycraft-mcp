@@ -88,6 +88,8 @@ class ProgressionStageSpec(BaseModel):
     ascendancy_order: list[str] = Field(default_factory=list)
     gear_priorities: list[GearSlotPriority] = Field(default_factory=list)
     easy_upgrades: list[str] = Field(default_factory=list)
+    # What the checks would change but the guide keeps, with the reason players read: "spirit", "anoint" or a slot name.
+    kept_on_purpose: dict[str, str] = Field(default_factory=dict)
     swap_checklist: list[ChecklistItem] = Field(default_factory=list)
 
 

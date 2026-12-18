@@ -392,7 +392,8 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
         gems = group["gems"]
         supports = [g for g in gems if g.get("support") and g.get("name")]
         name = gems[0]["name"]
-        best = progression_validation.best_gem_level(name, level)
+        # Only as high as the character's Strength, Dexterity and Intelligence allow.
+        best = progression_validation.best_gem_level_within(name, level, stats.get("attributes") or {})
         have = int(gems[0].get("level") or 0)
         if best and have and min(best, 20) - have >= (1 if group.get("is_main") else 3):
             low_gems.append(f"{name} {have} to {min(best, 20)}")
@@ -400,6 +401,9 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
             if g.get("not_applied") and g.get("enabled", True):
                 add(f"{g['name']} does nothing on {name}.", "The support does not fit this skill, so it takes a socket for nothing. See `supports` for one that fits.")
         supports = [g for g in supports if not g.get("not_applied")]
+        if group.get("is_main"):
+            for why in optimizer._support_conflicts(client, conn, build_id, [name], [g["name"] for g in supports]).values():
+                add(why, "Replace it with another support (optimize_supports leaves it out).")
         if group.get("is_main") and level >= 40 and len(supports) < (4 if level >= 65 else 3):
             add(f"{name} has {len(supports)} supports.", "Every free support socket of the main skill is lost damage. See `supports`.")
         for g in gems:
@@ -407,7 +411,7 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
             if row and row["availability"] == "retired_or_unavailable":
                 add(f"Replace {g['name']}.", "This gem no longer exists in the current game version.")
     if low_gems:
-        add(f"Raise gem levels: {', '.join(low_gems)}.", "The character's level already allows it, and uncut gems are cheap. Check the attribute requirements.")
+        add(f"Raise gem levels: {', '.join(low_gems)}.", "The character's level and attributes already allow it, and uncut gems are cheap.")
     return out
 
 
@@ -415,7 +419,8 @@ def support_upgrades(client: PoB2Client, conn: sqlite3.Connection, build_id: str
     """The best supports to add to, or swap into, one skill. With an Impale combo the whole combo is measured."""
     profile = None if level >= 65 else _campaign_profile(level)
     found = optimizer.optimize_supports(client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED)
-    dps = float(found.get("baseline", {}).get("combined_dps") or 0)
+    # The same damage baseline as gear and passives (every skill ticked for Full DPS together), so their percentages compare.
+    dps = float(client.call("measure_changes", build_id=build_id, changes=[])["baseline"]["dps"] or 0) or float(found.get("baseline", {}).get("combined_dps") or 0)
     lineage = {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
     rows = []
     for r in found.get("top_supports") or []:
@@ -458,7 +463,13 @@ def find_upgrades(
     if unknown := set(areas) - set(AREAS):
         raise ValueError(f"Unknown area {', '.join(sorted(unknown))}. Use {', '.join(AREAS)}.")
     if goal not in GOALS:
-        raise ValueError(f"goal is one of {', '.join(GOALS)}.")
+        hint = (
+            " Mana is not ranked here: audit_build_feel and estimate_rotation_cost show whether the build runs dry, "
+            "and optimize_supports lists supports it cannot pay for in left_out_for_mana. Fix it with mana regeneration, "
+            "mana leech or mana cost reduction on gear and passives (search_passives query='mana')."
+            if "mana" in str(goal).lower() else ""
+        )
+        raise ValueError(f"goal is one of {', '.join(GOALS)}.{hint}")
     if budget is not None and not (math.isfinite(budget) and budget > 0):
         raise ValueError("budget_exalted is a price per item in exalted orbs, above 0.")
     stats = client.call("get_stats", build_id=build_id)["stats"]
@@ -512,13 +523,15 @@ def find_upgrades(
             }
             for n in tree["top_nodes"]
             if n["score"] > 0
+            # A keystone changes how the build plays: a small measured gain is no reason to take one.
+            and _weight({"damage_pct": n["pct_dps"], "toughness_pct": n["pct_ehp"]}, goal) >= (_MIN_GAIN if n.get("node_type") == "Keystone" else 1)
         ]  # fmt: skip
 
     # The same measurements ranked by toughness alone, so a build that dies is not shown only damage.
     tough = sorted(
         (r for r in [*ranked, *anoint["upgrades"][1:], *passives] if r.get("toughness_pct", 0) >= 2),
         key=lambda r: -r["toughness_pct"],
-    )[:3] if goal != "survival" else []
+    )[:3]
     ranked = sorted((r for r in ranked if weighed(r) >= 1), key=weighed, reverse=True)
     for r in supports:
         if not r.get("replaces"):

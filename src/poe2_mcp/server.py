@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+import json
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -108,12 +109,14 @@ def _compact_stats(stats: dict[str, Any], include_node_ids: bool = False, includ
     return saved_builds.compact_stats(stats, include_node_ids=include_node_ids, include_item_mods=include_item_mods)
 
 
-def _with_gem_levels(gems: list[Any], char_level: int) -> list[Any]:
-    """Give skill gems without a level the highest one the character can use. PoB2 would assume level 20 for everyone."""
+def _with_gem_levels(gems: list[Any], char_level: int, attributes: dict[str, Any] | None = None) -> list[Any]:
+    """Give skill gems without a level the highest one the character can use, attributes included. PoB2 would assume level 20 for everyone."""
     out = []
     for gem in gems:
         spec = {"name": gem} if isinstance(gem, str) else dict(gem)
-        if not spec.get("level") and (best := progression_validation.best_gem_level(str(spec.get("name") or ""), char_level)):
+        name = str(spec.get("name") or "")
+        best = (progression_validation.best_gem_level_within(name, char_level, attributes) if attributes else None) or progression_validation.best_gem_level(name, char_level)
+        if not spec.get("level") and best:
             gem = {**spec, "level": min(best, 20)}
         out.append(gem)
     return out
@@ -509,6 +512,7 @@ def modify_passives(
     {"Lessons in War": "Brinerot"} or {"Brew Concoction": "Fulminating Concoction"}. Without it the first option is used.
     `points_spent` is the net change, including the travel nodes on the way to a distant passive.
     To follow an `optimize_passives` row, pass its name here. Attribute nodes on the way give Strength until you switch them.
+    An anoint is not a tree point: put it on the amulet with `equip_item(build_id, anoint="Name")`.
     """
     with _conn() as conn:
         alloc_ids = db.resolve_passive_ids(conn, alloc_nodes or [])
@@ -558,8 +562,8 @@ def set_skill_setup(
 ) -> dict[str, Any]:
     """Add, update, or remove a socket group. Omit `group_index` to add one; the reply's `group_index` is where it ended up.
     When you change an existing group, everything you leave out (gems, label, weapon set, Full DPS) stays as it is.
-    The skill you set becomes the main one, unless it is new and deals no damage (an aura or buff) while the main skill does.
-    `level` is the gem level, not the character level. Leave it out to get the highest one this character can use.
+    A new skill becomes the main one, unless it deals no damage (an aura or buff) while the main skill does. Changing an existing group keeps the main skill as it is; pass set_as_main=true to switch.
+    `level` is the gem level, not the character level. Leave it out to get the highest one this character's level and attributes allow.
     To support a skill granted by an item or passive, pass that skill's current group_index with the skill first (`gems`: list of names or {'name', 'gem_id', 'variant_id', 'level', 'quality', 'count', 'enabled', 'stat_set_index', 'skill_part', 'stage_count'}). `stage_count` sets how many stages a held skill is released at."""
     known = _GEM_KEYS
     unknown = sorted({k for g in gems or [] if isinstance(g, dict) for k in g} - known)
@@ -593,8 +597,12 @@ def set_skill_setup(
             label = current.get("label") if label is None else label
             include_in_full_dps = current.get("include_in_full_dps") if include_in_full_dps is None else include_in_full_dps
             main_active_skill = current.get("main_active_skill") if main_active_skill is None else main_active_skill
+            if set_as_main is None:
+                set_as_main = bool(current.get("is_main"))  # changing a group does not make it the main skill
         char_level = int(was["character"].get("level") or 0)
-        gems = _with_gem_levels(gems, char_level)
+        # Before the tree is spent the attributes say nothing yet: a new level 85 build has 37 Dexterity.
+        spent = int(was["character"].get("passive_points_used") or 0) >= progression_validation.usual_passive_points(char_level) * 0.75
+        gems = _with_gem_levels(gems, char_level, (was.get("attributes") or {}) if spent else None)
         res = client.call(
             "set_skill_group",
             build_id=build_id,
@@ -662,8 +670,12 @@ def equip_item(
     unique_name: str = "",
     unequip: bool = False,
     simulation_only: bool = False,
+    anoint: str = "",
 ) -> dict[str, Any]:
     """Equip a rare/custom item (`raw_text`), equip a Patch 1.0 unique by `unique_name`, or unequip `slot_name`.
+
+    `anoint` alone anoints the worn amulet with that passive (replacing its anoint) and returns the oils it takes; it costs
+    no passive points. `find_upgrades` with areas=['anoint'] measures every anoint first.
 
     A `raw_text` item is checked first and returned as `item_validation`. Gear with impossible rolls, too many affixes
     or mods its base cannot have is not equipped; each finding says what the limit is. Pass `simulation_only=True` to
@@ -671,6 +683,19 @@ def equip_item(
     """
     client = get_pob_client()
     item_validation: dict[str, Any] | None = None
+    if anoint and not (raw_text or unique_name or unequip):
+        with _conn() as conn:
+            row = conn.execute(
+                "SELECT name, anoint_recipe_json FROM passives WHERE lower(name) = lower(?) AND anoint_recipe_json NOT IN ('', '[]')",
+                (anoint.strip(),),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"'{anoint}' cannot be anointed. Pick a notable from find_upgrades(areas=['anoint']) or search_passives (anoint_recipe).")
+        if not (client.call("get_stats", build_id=build_id)["stats"].get("equipment") or {}).get("Amulet"):
+            raise ValueError("No amulet is equipped. Equip one first, then anoint it.")
+        upgrades._apply_anoint(client, build_id, row["name"])
+        stats = client.call("get_stats", build_id=build_id)["stats"]
+        return {"build_id": build_id, "anointed": row["name"], "oils": json.loads(row["anoint_recipe_json"]), "stats": _compact_stats(stats)}
     if unequip:
         if not slot_name:
             raise ValueError("slot_name is required when unequip=True.")
@@ -762,9 +787,14 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
         f"Quote combined_dps ({main:,.0f}) for {name}: its hits plus the ailments PoB2 counts. total_dps is the hits alone."
     )
     if off.get("shows_average_damage"):
-        words = f"{name} deals its damage per use, so quote average_damage ({float(off.get('average_damage') or 0):,.0f}) per use, not a per-second number."
+        words = (
+            f"Quote combined_dps ({main:,.0f}) per second. PoB2 shows {name}'s damage per use: average_damage ({float(off.get('average_damage') or 0):,.0f}) is one use, "
+            "and combined_dps is that at the rate the skill can be used. Quote average_damage only when you talk about one use, such as a finisher."
+        )
     all_skills = main
-    if full > 0 and not off.get("shows_average_damage"):
+    if full > 0 and str((off.get("minion") or {}).get("note") or "").startswith("combined_dps is all the minions"):
+        words = f"Quote combined_dps ({main:,.0f}): every minion of the build together, already including full_dps."
+    elif full > 0 and not off.get("shows_average_damage"):
         all_skills = full if main_ticked else full + main
         names = ", ".join(dict.fromkeys(str(e.get("name")) for e in off.get("full_dps_breakdown") or [] if e.get("name")))
         words += (
@@ -1340,7 +1370,21 @@ def simulate_mechanic_hypothesis(
     provenance: str = "hypothesis_unverified",
     duration_s: float = 20.0,
 ) -> dict[str, Any]:
-    """Model PoB2-unimplemented mechanics (`delayed_reinflict_dot`, `multi_hit_overlap`, `trigger_chain_loop`, `custom_override`) with labeled PoB2 floor vs conservative/expected/optimistic bounds."""
+    """Model a mechanic PoB2 does not count, as PoB2 floor vs conservative/expected/optimistic figures.
+
+    `model` and its `params` (unknown names are refused):
+    - `multi_hit_overlap`: several hits of one use land on the same enemy. `expected_overlaps` (how many land; default 1, so
+      it equals PoB2 until you give it), `min_overlaps` (default 1), `max_overlaps` (default 4), `applies_to`
+      (`hits` default, `ailments` or `all`).
+    - `delayed_reinflict_dot`: an ailment that comes back later. `reinflict_chance` (0-1, default 0.5), `reinflict_duration_s`,
+      `non_necrotic_duration_s`, `apply_cadence_s`, `single_stack_dot_dps`, `pob_assumed_stacks`, `optimistic_snapshot_mult`.
+    - `trigger_chain_loop`: a Meta skill that fills energy and triggers. `trigger_name`, `trigger_on` (crit, hit, ...),
+      `energy_per_event`, `energy_threshold`, `icd_ms`, `trigger_mana_cost`, `trigger_hit_damage`, `hits_per_cast`,
+      `mana_on_hit`, `crit_chance`, `ailment_chance`.
+    - `custom_override`: plain multipliers when no model fits. `dps_mult`, `poison_dps_mult`, `ehp_mult`, `max_hit_mult`
+      (a number or [low, expected, high]), `added_dps`, `added_ehp`, `notes`.
+    Base every number on the skill's own text, and say where it came from in the guide's damage_gaps.
+    """
     return mechanic_sandbox.simulate_mechanic_hypothesis(
         get_pob_client(),
         build_id=build_id,

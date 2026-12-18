@@ -46,7 +46,11 @@ _SAME_DAMAGE_RE = re.compile(
     r"|\b(?:does|do)(?: not|n't) change\b",
     re.I,
 )
-_AUTOMATIC_RE = re.compile(r"\b(?:automatic\w*|passive(?:ly)?|no (?:extra |separate )?(?:button|action|press)\w*)\b", re.I)
+_AUTOMATIC_RE = re.compile(
+    r"\b(?:automatic\w*|passive(?:ly)?|no (?:extra |separate )?(?:button|action|press)\w*|stays? (?:on|up|active)|always (?:on|active)|"
+    r"persistent(?:ly)?|reserv(?:es|ed|ation)|permanent(?:ly)?)\b",
+    re.I,
+)
 _VAGUE_ACTION_RE = re.compile(
     r"^(?:keep (?:it |this )?(?:up|active)|maintain(?: it)?|upkeep|as needed|use it|always|yes)[.!]?$", re.I
 )
@@ -425,7 +429,7 @@ def _check_profiles(report: _Report, stage: Any, path: str, raw: Any, strict: bo
                 if not (_BASIS_RE.search(method) or _UNKNOWN_RE.search(method) or _HEDGE_RE.search(method)):
                     report.add("warning", "profile_method_unclear", f"{ppath}.method", f"State how the {key} damage was obtained: simulation, manual estimate or in-game test.")
             elif _UNKNOWN_RE.search(f"{_text(raw_dps)} {method} {assumptions}"):
-                report.add("warning", "profile_unverified", f"{ppath}.dps", f"The {key} figure is declared unverified. Keep it labeled as unknown.")
+                report.add("warning", "profile_unverified", f"{ppath}.dps", f"The {key} figure is declared unverified. Nothing to fix: the page tells the player it is an estimate.")
             else:
                 report.add(
                     required,
@@ -455,7 +459,8 @@ def _check_profiles(report: _Report, stage: Any, path: str, raw: Any, strict: bo
                 f"The {key} figure claims an in-game result. This check cannot confirm it, so link or describe the recorded test.",
             )
 
-        is_sum = len(rows) > 1 and full > combined * 1.05 and _close(dps, full, 0.02)
+        # Summoned minions do all fight at once, so their sum is real damage.
+        is_sum = len(rows) > 1 and full > combined * 1.05 and _close(dps, full, 0.02) and not offense.get("minion")
         if is_sum and (key != "rotation" or not _SUM_HANDLED_RE.search(f"{method} {assumptions}")):
             report.add(
                 "warning",
@@ -761,8 +766,12 @@ def _check_mechanics(
                 severity, "rotation_cue_missing", f"how_to_play ({stage.stage_id})",
                 f"The rotation for '{stage.label}' never says how to get {mech.label}. Add the step, or mark its upkeep action as automatic.",
             )
+    persistent = _names_pattern(_active_gem(s) for s in getattr(stage, "skills", None) or [] if _is_persistent(s))
     for i, entry in entries:
         if i in covered or not rotation or _blank(entry.get("mechanic")):
+            continue
+        # A Spirit buff stays on by itself: the rotation must not spend a step on it, so it need not mention it either.
+        if persistent and persistent.search(f"{_text(entry.get('mechanic'))} {_text(entry.get('source'))}"):
             continue
         if not has_cue(_names_pattern([_text(entry.get("mechanic"))]), [entry]):
             report.add(
@@ -889,7 +898,7 @@ def validate_rotations(spec: Any) -> list[dict[str, str]]:
         _check_stage_rotation(report, spec, stage, path)
         offense = _dict(_dict(getattr(stage, "live_stats", None)).get("offense"))
         rows, full, combined = _summed_rows(offense), _number(offense.get("full_dps")) or 0.0, _number(offense.get("combined_dps")) or 0.0
-        if not profiles and len(rows) > 1 and full > combined * 1.05:
+        if not profiles and len(rows) > 1 and full > combined * 1.05 and not offense.get("minion"):
             report.add(
                 "warning", "full_dps_is_a_sum", f"{path}.live_stats.offense.full_dps",
                 f"PoB2 Full DPS ({full:,.0f}) adds {len(rows)} entries ({', '.join(rows[:4])}). Present it as a modeled sum, not as rotation damage.",

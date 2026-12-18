@@ -14,6 +14,7 @@ Nothing here starts PoB2 or touches the network.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -74,6 +75,18 @@ class _Gem:
     levels: dict[int, int] = field(hash=False)
     basic: bool = False  # a weapon's default attack
     weapons: frozenset[str] = field(default=frozenset(), hash=False)  # empty = any weapon
+    attribute_shares: tuple[int, int, int] = (0, 0, 0)  # reqStr, reqDex, reqInt from Gems.lua
+
+    def attributes_at(self, gem_level: int) -> dict[str, int]:
+        """Strength, Dexterity and Intelligence this gem level needs: PoB2's calcLib.getGemStatRequirement."""
+        need = self.required_level(gem_level)
+        if self.support or not need:
+            return {"str": 0, "dex": 0, "int": 0}
+        out = {}
+        for key, share in zip(("str", "dex", "int"), self.attribute_shares):
+            req = math.floor((5 + (need - 3) * 1.7) * (share / 100) ** 0.9 + 0.5) + 4 if share else 0
+            out[key] = 0 if req < 8 else req
+        return out
 
     def required_level(self, gem_level: int) -> int | None:
         """Character level for `gem_level`; a gem cannot be cut below its own tier."""
@@ -94,6 +107,23 @@ def best_gem_level(name: str, char_level: int) -> int | None:
     """Highest gem level this character level can use, or None for supports, granted skills and gems that are still too early."""
     gem = _game_data(Path(DB_PATH), Path(POB2_SRC_DIR)).gems_by_name.get(str(name).strip().lower())
     return gem.best_level_at(char_level) if gem and not gem.support and gem.tier > 0 else None
+
+
+def best_gem_level_within(name: str, char_level: int, attributes: dict[str, float]) -> int | None:
+    """Highest gem level this character can use with the attributes it has (keys str, dex, int), never below the gem's tier."""
+    gem = _game_data(Path(DB_PATH), Path(POB2_SRC_DIR)).gems_by_name.get(str(name).strip().lower())
+    if not gem or gem.support or gem.tier <= 0:
+        return None
+    have = {k[:3].lower(): float(v or 0) for k, v in attributes.items()}
+    usable = [g for g, need in gem.levels.items() if need <= char_level and gem.tier <= g <= _MAX_CUT_GEM_LEVEL
+              and all(v <= have.get(k, 0) for k, v in gem.attributes_at(g).items())]
+    return max(usable, default=None)
+
+
+def gem_tier(name: str) -> int:
+    """The lowest gem level a gem can be cut at; 0 for supports and granted skills."""
+    gem = _game_data(Path(DB_PATH), Path(POB2_SRC_DIR)).gems_by_name.get(str(name).strip().lower())
+    return gem.tier if gem and not gem.support else 0
 
 
 def most_passive_points(level: int) -> int:
@@ -175,6 +205,7 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
         if not name or not effect_id:
             continue
         tier = re.search(r"\n\t\tTier = (\d+)", block)
+        shares = tuple(int(m.group(1)) if (m := re.search(rf"\n\t\treq{a} = (\d+)", block)) else 0 for a in ("Str", "Dex", "Int"))
         gem = _Gem(
             name=name.group(1).replace('\\"', '"'),
             effect_id=effect_id.group(1),
@@ -183,6 +214,7 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
             levels=levels.get(effect_id.group(1), {}),
             basic='variantId = "PlayerDefault' in block,
             weapons=weapons.get(effect_id.group(1), frozenset()),
+            attribute_shares=shares,  # type: ignore[arg-type]
         )
         by_effect.setdefault(gem.effect_id, gem)
         # Some names also have hidden Tier 0 variants: players mean the one they can cut.

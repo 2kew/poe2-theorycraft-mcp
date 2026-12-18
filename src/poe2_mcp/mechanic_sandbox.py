@@ -376,7 +376,10 @@ def _simulate_multi_hit_overlap(
     p: dict[str, Any],
     label: str,
 ) -> dict[str, Any]:
-    mults = sorted([max(0.1, float(p.get("min_overlaps", 1.0))), max(0.1, float(p.get("expected_overlaps", 2.5))), max(0.1, float(p.get("max_overlaps", 4.0)))])
+    # No made-up overlap: without expected_overlaps the expected figure equals PoB2's own number.
+    low = max(0.1, float(p.get("min_overlaps", 1.0)))
+    expected = max(0.1, float(p.get("expected_overlaps", low)))
+    mults = sorted([low, expected, max(0.1, float(p.get("max_overlaps", max(expected, 4.0))))])
     applies_to = str(p.get("applies_to", "hits")).lower()
     if applies_to not in {"hits", "all", "ailments"}:
         raise ValueError(f"Unsupported applies_to '{applies_to}' for multi_hit_overlap; use hits, all, or ailments.")
@@ -407,6 +410,10 @@ def _simulate_multi_hit_overlap(
             "expected_multiplier_vs_pob2": round(vals[1] / base_comb, 2) if base_comb > 0 else 1.0,
         },
         "verification_experiment": _experiment_template("multi_hit_overlap", label, f"{mults[1]}x expected overlap ({applies_to})"),
+        **({} if "expected_overlaps" in p else {
+            "note": "expected_overlaps was not given, so the expected figure is PoB2's own. Count how many hits or projectiles of one use "
+                    "land on a single enemy from the skill's text (explain_keywords, search_gems) and pass that number.",
+        }),
     }
 
 

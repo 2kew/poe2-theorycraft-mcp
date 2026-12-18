@@ -373,7 +373,7 @@ def audit_build_feel(
         + float(dfn.get("life_leech_rate", 0) or 0)
     )
     # Life spent on skills is recovery that does not heal the character.
-    life_spend_ps = float(off.get("life_cost", 0) or 0) * max(0.5, spd) + float(off.get("life_cost_per_s", 0) or 0)
+    life_spend_ps = float(off.get("life_cost", 0) or 0) * max(0.5, spd) + float(off.get("life_cost_while_channelling", off.get("life_cost_per_s", 0)) or 0)
     life_rec = float(dfn.get("net_life_regen", 0) or 0) + float(dfn.get("life_leech_rate", 0) or 0)
     rec_total -= life_spend_ps
     rec_bonus = 0.7 if rec_total >= 100 else (0.3 if rec_total > 0 else -0.5)
@@ -383,10 +383,15 @@ def audit_build_feel(
         hits = f"Survives a hit of {_hit(phys_mh)} physical or {_hit(ele_mh)} elemental damage, and is immune to chaos damage"
     else:
         hits = f"Survives a hit of {_hit(phys_mh)} physical, {_hit(ele_mh)} elemental or {_hit(chaos_mh)} chaos damage"
+    def below(line: float) -> str:
+        # Name only the kinds of hit that fall short, so a player does not chase the ones that are fine.
+        kinds = [k for k, v in (("physical", phys_mh), ("elemental", ele_mh), ("chaos", chaos_mh)) if v < line]
+        return " and ".join(kinds) if len(kinds) < 3 else "all three"
+
     if worst_mh < tgt["max_hit_floor"]:
-        gates.append({"status": "FAIL", "category": "1-Shot Safety", "message": f"{hits}. That is too low for {place}, where {tgt['max_hit_floor']:,.0f} is the minimum."})
+        gates.append({"status": "FAIL", "category": "1-Shot Safety", "message": f"{hits}. The {below(tgt['max_hit_floor'])} hit is too low for {place}, where {tgt['max_hit_floor']:,.0f} is the minimum."})
     elif worst_mh < tgt["max_hit_good"]:
-        gates.append({"status": "WARN", "category": "1-Shot Safety", "message": f"{hits}. Playable, but {tgt['max_hit_good']:,.0f} would be comfortable."})
+        gates.append({"status": "WARN", "category": "1-Shot Safety", "message": f"{hits}. Playable, but {tgt['max_hit_good']:,.0f} against {below(tgt['max_hit_good'])} would be comfortable."})
     else:
         gates.append({"status": "PASS", "category": "1-Shot Safety", "message": f"{hits}. Comfortable for {place}."})
 
@@ -414,7 +419,7 @@ def audit_build_feel(
     life_unres = float(dfn.get("life_unreserved", 0) or 0)
     mana_cost = float(off.get("mana_cost", 0) or 0)
     mana_rec = float(dfn.get("mana_regen", 0) or 0) + float(dfn.get("mana_leech_rate", 0) or 0)
-    mana_spend_ps = mana_cost * max(0.5, spd) + float(off.get("mana_cost_per_s", 0) or 0)
+    mana_spend_ps = mana_cost * max(0.5, spd) + float(off.get("mana_cost_while_channelling", off.get("mana_cost_per_s", 0)) or 0)
 
     sustain_score = 8.8
     spirit_tot = float(dfn.get("spirit", 0) or 0)
@@ -435,8 +440,17 @@ def audit_build_feel(
         sustain_score -= 4.0
         gates.append({"status": "FAIL", "category": "Pool", "message": "Unreserved Mana or Life is invalid."})
     elif mana_spend_ps > 0 and mana_rec < mana_spend_ps * 0.75:
-        sustain_score -= 2.0
-        gates.append({"status": "WARN", "category": "Mana Sustain", "message": f"Holding the main skill down spends {mana_spend_ps:.0f} mana per second and {mana_rec:.0f} comes back. Pause, or use a mana flask."})
+        # How long the main skill can be held down from a full pool. Under ~8 s the build stops mid-pack.
+        empty_s = mana_unres / max(1e-6, mana_spend_ps - mana_rec)
+        # In the early campaign packs die in a few uses and a mana flask covers the rest, as in upgrades.runs_dry.
+        starved = mana_rec < mana_spend_ps * 0.4 and empty_s < (8 if char_level >= 45 else 4)
+        # A weak sustain score keeps the grade at B or below; it is not a FAIL, which would cap the grade again.
+        sustain_score -= 4.5 if starved else 2.0
+        gates.append({
+            "status": "WARN", "category": "Mana Sustain",
+            "message": f"Holding the main skill down spends {mana_spend_ps:.0f} mana per second and {mana_rec:.0f} comes back, so the mana runs out "
+            f"after about {empty_s:.0f} seconds. " + ("Add mana regeneration or leech, a mana flask or a cheaper skill." if starved else "Pause, or use a mana flask."),
+        })
 
     if life_spend_ps > life_rec:
         sustain_score -= 2.0
