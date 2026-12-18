@@ -989,9 +989,9 @@ def get_class_overview(conn: sqlite3.Connection, class_name: str | None = None) 
 def weapon_class(name: str) -> str:
     """The game data's name for a weapon type: players write "Two Handed Sword" and "Quarterstaff", the data "Two Hand Sword" and "Staff"."""
     wanted = re.sub(r"\b(one|two)[- ]?hand(?:ed)?\b", r"\1 hand", name.strip().lower())
-    wanted = {"quarterstaff": "staff", "quarterstaves": "staff", "warstaff": "staff"}.get(wanted, wanted)
+    wanted = {"quarterstaff": "staff", "quarterstaves": "staff", "warstaff": "staff", "trap tool": "trap", "trap tools": "trap"}.get(wanted, wanted)
     known = ("Bow", "Claw", "Crossbow", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Spear", "Staff", "Talisman",
-             "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Wand", "Sceptre", "None")  # fmt: skip
+             "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Trap", "Wand", "Sceptre", "None")  # fmt: skip
     exact = next((k for k in known if wanted in (k.lower(), f"{k.lower()}s")), None)
     if exact is None:
         raise ValueError(f"Unknown weapon_type '{name}'. Use one of: {', '.join(known[:-1])}. Spells are not tied to a weapon.")

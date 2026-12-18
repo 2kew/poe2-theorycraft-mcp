@@ -46,8 +46,18 @@ _ASCENDANCY_FROM_LEVEL = 22
 _USUAL_WEAPONS = {
     "Warrior": ("One Hand Mace", "Two Hand Mace"), "Marauder": ("Two Hand Axe", "One Hand Axe", "Two Hand Mace", "One Hand Mace"), "Ranger": ("Bow",),
     "Huntress": ("Spear",), "Witch": ("Wand",), "Sorceress": ("Wand",), "Mercenary": ("Crossbow",), "Druid": ("Talisman", "Wand"),
-    "Duelist": ("One Hand Sword", "Two Hand Sword", "One Hand Axe", "Two Hand Axe"), "Monk": ("Staff",), "Shadow": ("Dagger", "Claw"), "Templar": ("Flail", "Wand"),
+    "Duelist": ("One Hand Sword", "Two Hand Sword", "One Hand Axe", "Two Hand Axe"), "Monk": ("Staff",), "Shadow": ("Dagger", "Claw", "Trap"), "Templar": ("Flail", "Wand"),
 }  # fmt: skip
+# Weapons that only one kind of skill uses, so an attack that names no weapon is never measured with them.
+_SPECIAL_WEAPONS = ("Wand", "Sceptre", "Trap")
+
+
+def _weapons_of(weapon_types: str | None, tags_json: str | None, gem_type: str | None) -> list[str]:
+    """The weapons a skill can be used with. PoB2 lists none for traps, but in the game every trap is thrown from a Trap."""
+    kinds = [w for w in str(weapon_types or "").split(", ") if w and w != "None"]
+    if not kinds and gem_type == "Attack" and '"trap"' in str(tags_json or ""):
+        return ["Trap"]
+    return kinds
 _WEAPON_LABELS = {"Staff": "Quarterstaff", "Wand": "Wand, or any caster weapon"}
 _ASCENDANCY_ORDER: dict[str, list[str]] = {}  # build_id -> ascendancy passives in the order they were taken
 _NEEDS_SETUP_RE = re.compile(r"corpse|frozen enem|heavy stunned enem|primed", re.I)
@@ -103,7 +113,7 @@ def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, An
             "cannot choose yet. Draft the stage with another minion gem (rank_main_skills); the player can add the bound monster in PoB2 afterwards."
         )
     row = conn.execute(
-        "SELECT name, weapon_types, gem_type, availability FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' ORDER BY unique_triggered, availability = 'retired_or_unavailable' LIMIT 1",
+        "SELECT name, weapon_types, gem_type, availability, tags_json FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' ORDER BY unique_triggered, availability = 'retired_or_unavailable' LIMIT 1",
         (name.strip().lower(),),
     ).fetchone()
     if row is None:
@@ -125,7 +135,7 @@ def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, An
             f"{row['name']} can first be used at level {need}, and this stage is level {level}. Use another skill for this stage "
             f"(rank_main_skills lists the strongest at level {level}) and switch to {row['name']} in a later one."
         )
-    return {"name": row["name"], "weapon_types": [w for w in str(row["weapon_types"] or "").split(", ") if w and w != "None"], "minion": row["gem_type"] == "Minion",
+    return {"name": row["name"], "weapon_types": _weapons_of(row["weapon_types"], row["tags_json"], row["gem_type"]), "minion": row["gem_type"] == "Minion",
             "attack": row["gem_type"] == "Attack"}  # fmt: skip
 
 
@@ -136,12 +146,14 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
         wanted = db.weapon_class(weapon_type)
         if kinds and wanted not in kinds:
             raise ValueError(f"{skill['name']} cannot be used with a {wanted}. It works with: {', '.join(kinds)}.")
+        if wanted == "Trap" and not kinds:
+            raise ValueError(f"A Trap only throws trap skills, and {skill['name']} is not one. Leave weapon_type out, or give a weapon it is used with.")
         kinds = [wanted]
     if not kinds and skill.get("attack"):
-        # An attack that names no weapon (a trap, for example) uses the weapon's damage: the class's usual weapon, else any.
+        # An attack that names no weapon uses the weapon's damage: the class's usual weapon, else any.
         cls = str((client.call("get_stats", build_id=build_id)["stats"].get("character") or {}).get("class_name") or "")
-        kinds = list(_USUAL_WEAPONS.get(cls.title(), ())) or [k for k in gearing.WEAPON_KINDS if k not in ("Wand", "Sceptre")]
-        kinds = [k for k in kinds if k not in ("Wand", "Sceptre")] or [k for k in gearing.WEAPON_KINDS if k not in ("Wand", "Sceptre")]
+        anything = [k for k in gearing.WEAPON_KINDS if k not in _SPECIAL_WEAPONS]
+        kinds = [k for k in _USUAL_WEAPONS.get(cls.title(), ()) if k not in _SPECIAL_WEAPONS] or anything
     if kinds:
         base = gearing.best_weapon_base(client, conn, build_id, kinds)
         if base is None:
@@ -187,33 +199,44 @@ def _link(
             supports.append(row["name"])
     # A finished stage needs a few supports even when none of them shows a gain in PoB2 (some minions at a low tier cap).
     # Supports that apply to the skill and cost no damage fill the sockets up to that minimum.
-    need = 0 if extra else guide_preflight._FINISHED.get(stage, (0,))[0]  # the check looks at the main skill only
+    # The check looks at the main skill only. From level 40 the sockets upgrades.still_to_fix asks for are filled too, so the draft does not flag itself.
+    need = 0 if extra else min(_SUPPORT_SOCKETS[stage], max(guide_preflight._FINISHED.get(stage, (0,))[0], upgrades.supports_expected(level)))
     pool = [
         r["name"] for r in found.get("top_supports") or []
         if r.get("works_with_skill") and float(r.get("delta_combined_dps") or 0.0) >= 0 and r["name"].lower() not in lineage and _support_usable(r["name"], level)
     ]  # fmt: skip
-    dead: set[str] = set()
-    while True:
-        for name in pool:
-            if len(supports) >= need:
-                break
-            if name not in supports and name not in dead:
-                supports.append(name)
-        stats = _set_skill(client, build_id, index, [skill, *supports], level)
+
+    def dead_in(stats: dict[str, Any], names: list[str]) -> set[str]:
         # A support PoB2 cannot apply to this skill (a minion support on the wrong minion type, for example) does not count,
         # the same as in the guide check.
         group = next((g for g in stats.get("skills") or [] if g.get("index") == index), None) or {}
-        now_dead = {
+        return {
             g.get("name") for g in group.get("gems") or []
             if g.get("support") and (g.get("not_applied") or g.get("err") or not g.get("enabled", True))
-        } & set(supports)  # fmt: skip
-        if not now_dead:
-            return supports
-        dead |= now_dead
+        } & set(names)  # fmt: skip
+
+    stats = _set_skill(client, build_id, index, [skill, *supports], level)
+    dead = dead_in(stats, supports)
+    if dead:
         supports = [s for s in supports if s not in dead]
-        if not any(n not in supports and n not in dead for n in pool) or len(supports) >= need:
-            _set_skill(client, build_id, index, [skill, *supports], level)
-            return supports
+        stats = _set_skill(client, build_id, index, [skill, *supports], level)
+    # Each filler is tried on the link as it stands: it stays only if it applies and the link loses no damage with it,
+    # because a support measured alone can still cost damage next to the others.
+    best = float(stats["offense"].get("combined_dps") or 0)
+    for name in pool:
+        if len(supports) >= need:
+            break
+        if name in supports or name in dead:
+            continue
+        trial = _set_skill(client, build_id, index, [skill, *supports, name], level)
+        dps = float(trial["offense"].get("combined_dps") or 0)
+        if dead_in(trial, [name]) or dps < best * 0.999:
+            dead.add(name)
+            continue
+        supports.append(name)
+        best = dps
+    _set_skill(client, build_id, index, [skill, *supports], level)
+    return supports
 
 
 def _support_usable(name: str, level: int) -> bool:
@@ -312,7 +335,8 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
         client.call("set_skill_group", build_id=build_id, group_index=None, gems=[{"name": name, "level": level_that_fits}], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
         _reselect(client, build_id, index)
         fitting.remove(name)
-        added.append({"note": note, "skill": name, "gem_level": level_that_fits, "spirit": cost, "why": "PoB2 does not count its effect, but this character can use it and the Spirit was free."})
+        added.append({"note": note, "skill": name, "gem_level": level_that_fits, "spirit": cost,
+                      "why": "The damage numbers leave out what it adds (PoB2 does not count it), but this character can use it and the Spirit was free."})
     return added, fitting
 
 
@@ -505,6 +529,16 @@ def _level_range(previous: int, level: int, stage: str) -> str:
     return f"Lv {previous + 1 if previous else 1}-{level}"
 
 
+def _count_notes(offence: dict[str, Any]) -> list[str]:
+    """What one number stands for when a skill works through totems or traps."""
+    notes = []
+    if (totems := int(float(offence.get("totems_allowed") or 0))) >= 1:
+        notes.append(f"One totem's damage; up to {totems} can stand at once" if totems > 1 else "One totem's damage")
+    if (cooldown := float(offence.get("trap_cooldown") or 0)) > 0:
+        notes.append(f"One throw every {cooldown:.1f} s, the trap's cooldown")
+    return notes
+
+
 def _guide_stage(
     stats: dict[str, Any], build_id: str, stage: str, level_range: str, gear: dict[str, Any], taken: list[dict[str, Any]], missing: list[dict[str, Any]],
     granted: list[dict[str, str]], supports: list[str], auras: list[dict[str, Any]], ascendancy_order: list[str],
@@ -521,7 +555,7 @@ def _guide_stage(
     enemy = {"None": "an ordinary monster of this level", "Boss": "a map boss", "Pinnacle": "a pinnacle boss", "Uber": "an uber pinnacle boss"}.get(boss, boss)
     profile = {
         "dps": round(float(offence.get("combined_dps") or 0)) or None, "skill": name, "variant": str(offence.get("main_skill_stat_set_label") or "normal use"),
-        "enemy": enemy, "assumptions": ["No flasks and no temporary buffs", "The skill is used without a pause"], "method": "PoB2 combined_dps",
+        "enemy": enemy, "assumptions": ["No flasks and no temporary buffs", "The skill is used without a pause", *_count_notes(offence)], "method": "PoB2 combined_dps",
     }  # fmt: skip
     unknown = {**profile, "dps": None, "method": "not modeled in PoB2"}
     out: dict[str, Any] = {
@@ -647,16 +681,17 @@ def rank_main_skills(
         ).fetchall()
         index: int | None = None
         for gem in gems:
-            kinds = [w for w in str(gem["weapon_types"] or "").split(", ") if w in bases]
+            named = _weapons_of(gem["weapon_types"], gem["tags_json"], gem["gem_type"])
+            kinds = [w for w in named if w in bases]
             if gem["gem_type"] == "Minion" and not kinds and "Sceptre" in bases:
                 kinds = ["Sceptre"]  # minions are measured with a sceptre, so a Sceptre filter keeps them
-            if gem["gem_type"] == "Attack" and not gem["weapon_types"]:
-                # An attack that names no weapon (traps, for example) still uses the weapon's damage, so every weapon kind is tried.
-                usable = [k for k in bases if k not in ("Wand", "Sceptre")]
+            if gem["gem_type"] == "Attack" and not named:
+                # An attack that names no weapon still uses the weapon's damage, so every weapon kind is tried.
+                usable = [k for k in bases if k not in _SPECIAL_WEAPONS]
                 kinds = [k for k in usual_weapons if k in usable] or usable
                 if wanted in usable and wanted not in kinds:
                     kinds.append(wanted)
-            if progression_validation.best_gem_level(gem["name"], level) is None or (gem["weapon_types"] and not kinds) or (wanted and wanted not in kinds):
+            if progression_validation.best_gem_level(gem["name"], level) is None or (named and not kinds) or (wanted and wanted not in kinds):
                 continue
             tags = json.loads(gem["tags_json"])
             if only and only not in tags and only != str(gem["gem_type"]).lower():
@@ -675,7 +710,9 @@ def rank_main_skills(
                     "measure_changes", build_id=build_id,
                     changes=[{"slot": "Weapon 1", "raw": bases[k]} for k in options],
                 )["results"]
-                best = max(range(len(options)), key=lambda i: res[i]["dps"])
+                # Within a tenth of the best, a weapon the class usually holds wins: a crossbow barely ahead should not move a Warrior's slam to another weapon.
+                peak = max(r["dps"] for r in res)
+                best = max(range(len(options)), key=lambda i: (res[i]["dps"] >= 0.9 * peak and options[i] in usual_weapons, res[i]["dps"]))
                 dps, weapon, hits = res[best]["dps"], options[best], res[best]["hits_per_use"]
                 # The comparison build has no passives yet. The class's own attributes come from its tree, so only the others count.
                 # A few dozen points of another attribute come from tree travel and gear by mid levels (a Huntress's spear needs Strength).

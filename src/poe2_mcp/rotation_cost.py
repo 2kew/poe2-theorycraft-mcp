@@ -20,6 +20,21 @@ def _select(client: Any, build_id: str, group: dict[str, Any], active: int) -> d
     )["stats"]  # fmt: skip
 
 
+def _select_named(client: Any, build_id: str, group: dict[str, Any], active: int, name: str) -> tuple[dict[str, Any], int]:
+    """Select the skill called `name` in its group. A gem can grant several skills (a trap's explosion and throw, Null Trap's Grasp of Darkness),
+    so the gem's place in the group is only where the search starts."""
+    stats = _select(client, build_id, group, active)
+    if str(stats["offense"].get("main_skill_name") or "").lower() == name.lower():
+        return stats, active
+    for index in range(1, 13):
+        if index == active:
+            continue
+        found = _select(client, build_id, group, index)
+        if str(found["offense"].get("main_skill_name") or "").lower() == name.lower():
+            return found, index
+    return _select(client, build_id, group, active), active
+
+
 def other_set_warnings(client: Any, build_id: str, stats: dict[str, Any]) -> list[str]:
     """PoB2 checks attributes for the selected skill's weapon set only, but gear and passives can differ on the other one."""
     groups = [g for g in stats.get("skills") or [] if g.get("enabled", True) and any(x.get("gem_id") for x in g.get("gems") or [])]
@@ -124,7 +139,7 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
             key = str(step["skill"]).strip().lower()
             step = {**step, "skill": proper.get(key, str(step["skill"]).strip())}
             group, active = where[key]
-            measured = _select(client, work, group, active)
+            measured, active = _select_named(client, work, group, active, step["skill"])
             off = measured["offense"]
             leech_by_skill[step["skill"]] = float((measured.get("defense") or {}).get("mana_leech_rate") or 0)
             per_s = {k: float(off.get(f"{k}_cost_while_channelling", off.get(f"{k}_cost_per_s")) or 0) for k in ("mana", "life")}
@@ -148,8 +163,14 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
                 "life_per_use": round(float(off.get("life_cost") or 0), 1),
                 "seconds": round(uses / speed, 2) if speed > 0 else 0.0,
             }
+            if float(off.get("trap_cooldown") or 0) and off.get("trap_throw_skill"):
+                # The selected skill of a trap is its explosion, which costs nothing: its throw pays, and the trap's cooldown limits the round.
+                throw = _select(client, work, group, int(off["trap_throw_skill"]))["offense"]
+                row["mana_per_use"], row["life_per_use"] = round(float(throw.get("mana_cost") or 0), 1), round(float(throw.get("life_cost") or 0), 1)
+                row["stored_uses"] = int(off.get("stored_uses") or 1)
+                _select(client, work, group, active)
             row["mana"], row["life"] = round(uses * row["mana_per_use"], 1), round(uses * row["life_per_use"], 1)
-            if cooldown := float(off.get("cooldown") or 0):
+            if cooldown := float(off.get("trap_cooldown") or off.get("cooldown") or 0):
                 row["cooldown_s"] = round(cooldown, 2)
             if off.get("charged_in_stages"):
                 row["note"] = "Charged in stages: the time here is one quick use, so add the charge time yourself."
@@ -179,7 +200,8 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
         "mana_pool": round(float(defense.get("mana_unreserved") or 0)),
         "shortest_round_s": round(limits[limit], 2),
         "limited_by": limit,
-        "note": "Regeneration only: leech, flasks, mana on hit or kill and effects PoB2 does not count can shorten the round. Cooldowns assume one charge. "
+        "note": "Regeneration only: leech, flasks, mana on hit or kill and effects PoB2 does not count can shorten the round. Each use waits for its cooldown, "
+        "so a round repeats only as fast as the cooldowns give uses back; stored_uses can be spent at once again only after all of them have recharged. "
         "Walking and dodging make it longer. Average the damage of a round over this time.",
     }
     if leechers := {k: round(v, 1) for k, v in leech_by_skill.items() if v > 0}:

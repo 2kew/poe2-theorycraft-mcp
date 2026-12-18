@@ -510,6 +510,63 @@ end
 -- The second value is true when the length of one use is not known and the skill's base use time stands in for it.
 -- A trap is two skills in PoB2: throwing it, which has the cooldown, and the hidden explosion, which has the damage.
 -- PoB2 counts the explosion at full throwing speed, as if there were no cooldown. Returns the throw's cooldown and stored uses.
+-- PoB2's form for "Skills which Throw Traps have ..." makes a whole word optional with a pattern Lua cannot express,
+-- so every such line on a Trap ("+1 Cooldown Use", cooldown recovery) is left unread. Read the rest of the line as a trap modifier.
+-- Expert Planning's "Non-Instant Skills with Cooldowns have ..." has no form at all; it is read the same way for those skills.
+do
+	local parse = modLib and modLib.parseMod
+	if parse and not modLib._tc_trap_lines then
+		modLib._tc_trap_lines = true
+		modLib.parseMod = function(line, ...)
+			local list, extra = parse(line, ...)
+			if extra and type(line) == "string" then
+				local rest = line:match("^[Ss]kills [Ww]hich [Tt]hrow [Tt]raps [Hh]ave (.+)$")
+				local planned = not rest and line:match("^[Nn]on%-[Ii]nstant [Ss]kills [Ww]ith [Cc]ooldowns [Hh]ave (.+)$")
+				local sub, left
+				if rest or planned then
+					sub, left = parse(rest or planned, ...)
+				end
+				if sub and #sub > 0 and not left then
+					for _, m in ipairs(sub) do
+						if rest then
+							m.keywordFlags = bit.bor(m.keywordFlags or 0, KeywordFlag.Trap)
+						else
+							table.insert(m, { type = "SkillType", skillType = SkillType.Cooldown })
+							table.insert(m, { type = "SkillType", skillType = SkillType.Instant, neg = true })
+						end
+					end
+					return sub, nil
+				end
+			end
+			return list, extra
+		end
+		-- The passive trees and unique items were read before this wrapper existed: read their lines of this kind again.
+		local function ours(line)
+			local low = tostring(line or ""):lower()
+			return low:find("^skills which throw traps have ") or low:find("^non%-instant skills with cooldowns have ")
+		end
+		local main = __mainObject__ and __mainObject__.main
+		for _, tree in pairs((main and main.tree) or {}) do
+			for _, node in pairs(tree.nodes or {}) do
+				for _, line in ipairs(node.sd or {}) do
+					if ours(line) then
+						pcall(tree.ProcessStats, tree, node)
+						break
+					end
+				end
+			end
+		end
+		for _, item in pairs((main and main.uniqueDB and main.uniqueDB.list) or {}) do
+			for _, ml in ipairs(item.explicitModLines or {}) do
+				if ours(ml.line) then
+					pcall(item.BuildAndParseRaw, item)
+					break
+				end
+			end
+		end
+	end
+end
+
 local function _tc_trap_throw(skill)
 	local env = build and build.calcsTab and build.calcsTab.mainEnv
 	skill = skill or (env and env.player and env.player.mainSkill)
@@ -539,6 +596,22 @@ local function _tc_trap_throw(skill)
 		end
 	end
 	return 0, nil
+end
+
+-- Where the selected trap's own throw sits in its group's skill list, so a tool can select it to read what the throw costs.
+-- A gem can grant more than one skill (Null Trap: the explosion, Grasp of Darkness, then the throw), so the next index is not always the throw.
+local function _tc_trap_throw_index()
+	local grp = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+	local list = grp and grp.displaySkillList
+	local act = list and list[grp.mainActiveSkill or 1]
+	local src = act and act.activeEffect and act.activeEffect.srcInstance
+	if not (src and act.skillTypes and act.skillTypes[SkillType.TriggeredByTrap]) then return nil end
+	for i, other in ipairs(list) do
+		if other ~= act and other.skillTypes and other.skillTypes[SkillType.ThrowsTrap] and other.activeEffect and other.activeEffect.srcInstance == src then
+			return i
+		end
+	end
+	return nil
 end
 
 -- What a trap's cooldown leaves of its damage: the share of hits, and the ailment damage per second it takes away.
@@ -1176,6 +1249,7 @@ local function _tc_collect_stats_table()
 			totems_allowed = _tc_totems_allowed(out),
 			trap_cooldown = (_tc_num(out.TcTrapCooldown) > 0) and _tc_num(out.TcTrapCooldown) or nil,
 			stored_uses = (_tc_num(out.TcTrapCooldown) > 0) and out.TcTrapUses or nil,
+			trap_throw_skill = (_tc_num(out.TcTrapCooldown) > 0) and _tc_trap_throw_index() or nil,
 			enemy = build.configTab and build.configTab.input and build.configTab.input.enemyIsBoss or nil,
 			full_dps = _tc_full_dps(dps_out),
 			full_dps_breakdown = full_dps_breakdown,

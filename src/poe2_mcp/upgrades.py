@@ -331,6 +331,11 @@ def mana_use(stats: dict[str, Any]) -> tuple[float, float, float, float]:
     return float(offence.get("mana_cost") or 0), float(offence.get("speed") or 0), income, float(defence.get("mana_unreserved") or 0)
 
 
+def supports_expected(level: int) -> int:
+    """Supports the main skill should have by this level: sockets are easy to add from about level 40."""
+    return 4 if level >= 65 else 3 if level >= 40 else 0
+
+
 def runs_dry(stats: dict[str, Any]) -> bool:
     cost, rate, income, pool = mana_use(stats)
     # In the campaign packs die in a few uses and a mana flask covers the rest.
@@ -404,8 +409,8 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
         if group.get("is_main"):
             for why in optimizer._support_conflicts(client, conn, build_id, [name], [g["name"] for g in supports]).values():
                 add(why, "Replace it with another support (optimize_supports leaves it out).")
-        if group.get("is_main") and level >= 40 and len(supports) < (4 if level >= 65 else 3):
-            add(f"{name} has {len(supports)} supports.", "Every free support socket of the main skill is lost damage. See `supports`.")
+        if group.get("is_main") and len(supports) < supports_expected(level):
+            add(f"{name} has only {len(supports)} supports; by this level it can take {supports_expected(level)}.", "Every free support socket of the main skill is lost damage. See `supports`.")
         for g in gems:
             row = conn.execute("SELECT availability FROM gems WHERE LOWER(name) = ? ORDER BY availability = 'retired_or_unavailable' LIMIT 1", (str(g.get("name") or "").lower(),)).fetchone()
             if row and row["availability"] == "retired_or_unavailable":

@@ -363,3 +363,69 @@ def test_a_trap_is_counted_once_per_cooldown_not_at_throwing_speed(builds: list[
     full = client.call("get_stats", build_id=bid)["stats"]["offense"]["full_dps_breakdown"]
     row = next(e for e in full if e.get("name") == "Fire Trap")
     assert row["dps"] <= hits_per_second * 1.05
+
+
+def test_a_totem_or_trap_profile_says_what_one_number_stands_for() -> None:
+    from poe2_mcp import drafting, upgrades
+
+    assert drafting._count_notes({"totems_allowed": 3}) == ["One totem's damage; up to 3 can stand at once"]
+    assert drafting._count_notes({"totems_allowed": 1}) == ["One totem's damage"]
+    assert drafting._count_notes({"trap_cooldown": 6}) == ["One throw every 6.0 s, the trap's cooldown"]
+    assert drafting._count_notes({"combined_dps": 100}) == []
+    assert [upgrades.supports_expected(n) for n in (20, 45, 70)] == [0, 3, 4]
+
+
+def test_traps_are_thrown_from_a_trap_and_all_of_them_are_ranked() -> None:
+    from poe2_mcp import db, drafting
+
+    assert db.weapon_class("Traps") == "Trap"
+    assert drafting._weapons_of("", '["attack", "trap", "fire"]', "Attack") == ["Trap"]
+    assert drafting._weapons_of("", '["attack", "warcry"]', "Attack") == []
+    ranked = server.rank_main_skills("Shadow", 45, kind="trap")["skills"]
+    names = [r["skill"] for r in ranked]
+    # Several traps, not just the last one measured: the list length must not follow a measured number.
+    assert {"Fire Trap", "Null Trap", "Electrocution Trap"} <= set(names)
+    assert {r["weapon"] for r in ranked} == {"Trap"}
+
+
+def test_a_trap_tool_adds_its_cooldown_use_and_a_round_pays_for_the_throw(builds: list[str]) -> None:
+    bid = _new(builds, "Shadow", level=60)
+    server.equip_item(bid, "Weapon 1", raw_text="Rarity: RARE\nTest\nClockwork Trap\nSkills which Throw Traps have +1 Cooldown Use\nSkills which Throw Traps have 50% increased Cooldown Recovery Rate")
+    server.set_skill_setup(bid, [{"name": "Fire Trap", "level": 12}], group_index=None, set_as_main=True)
+    off = server.get_build_stats(bid)["stats"]["offense"]
+    # PoB2 leaves "Skills which Throw Traps have ..." unread; the shim reads it as a trap modifier.
+    assert off["stored_uses"] == 3
+    assert off["trap_cooldown"] == pytest.approx(4.0, abs=0.1)
+    step = server.estimate_rotation_cost(bid, steps=[{"skill": "Fire Trap", "uses": 3}])["steps"][0]
+    # The explosion costs nothing; the throw does.
+    assert step["mana_per_use"] > 0 and step["stored_uses"] == 3 and step["cooldown_s"] == pytest.approx(off["trap_cooldown"], abs=0.01)
+
+
+def test_expert_planning_adds_a_cooldown_use_to_a_trap(builds: list[str]) -> None:
+    bid = _new(builds, "Shadow", level=60)
+    server.equip_item(bid, "Weapon 1", raw_text="Rarity: RARE\nTest\nClockwork Trap\nAdds 10 to 20 Physical Damage")
+    server.set_skill_setup(bid, [{"name": "Fire Trap", "level": 12}], group_index=None, set_as_main=True)
+    before = server.get_build_stats(bid)["stats"]["offense"]["stored_uses"]
+    get_pob_client().call("set_custom_mods", build_id=bid, mods=["Non-Instant Skills with Cooldowns have +1 Cooldown Use"], group_title="t", mode="replace", enabled=True)
+    assert server.get_build_stats(bid)["stats"]["offense"]["stored_uses"] == before + 1
+
+
+def test_a_passive_that_gives_traps_a_cooldown_use_counts(builds: list[str]) -> None:
+    # The tree is read before the shim starts, so its "Skills which Throw Traps have ..." lines are read again then.
+    bid = _new(builds, "Shadow", level=90)
+    server.equip_item(bid, "Weapon 1", raw_text="Rarity: RARE\nTest\nClockwork Trap\nAdds 10 to 20 Physical Damage")
+    server.set_skill_setup(bid, [{"name": "Fire Trap", "level": 12}], group_index=None, set_as_main=True)
+    before = server.get_build_stats(bid)["stats"]["offense"]["stored_uses"]
+    server.modify_passives(bid, alloc_nodes=["Engineering Enigma"])
+    assert server.get_build_stats(bid)["stats"]["offense"]["stored_uses"] == before + 1
+
+
+def test_a_round_charges_each_trap_for_its_own_throw(builds: list[str]) -> None:
+    # Null Trap grants its explosion, Grasp of Darkness and then the throw, so the throw is not simply the next skill.
+    bid = _new(builds, "Shadow", level=60)
+    server.equip_item(bid, "Weapon 1", raw_text="Rarity: RARE\nTest\nClockwork Trap\nAdds 10 to 20 Physical Damage")
+    server.set_skill_setup(bid, [{"name": "Fire Trap", "level": 12}, {"name": "Null Trap", "level": 12}], group_index=None, set_as_main=True)
+    steps = server.estimate_rotation_cost(bid, steps=[{"skill": "Fire Trap", "uses": 1}, {"skill": "Null Trap", "uses": 1}])["steps"]
+    fire, null = steps
+    assert fire["mana_per_use"] > 0 and null["mana_per_use"] > 0
+    assert fire["cooldown_s"] != null["cooldown_s"] or fire["mana_per_use"] != null["mana_per_use"]

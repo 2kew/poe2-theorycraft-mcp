@@ -819,7 +819,8 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
         uses = int(off.get("stored_uses") or 1)
         words += (
             f" {name} has a {trap_cd:g} s cooldown, so combined_dps counts one throw every {trap_cd:g} s, not the throwing speed."
-            + (f" It holds {uses} uses: the first {uses} can be thrown at once for a burst of about {uses} x average_damage." if uses > 1 else "")
+            + (f" It stores {uses} uses, so a fight can open with {uses} throws at once: about {uses} x average_damage if all of them trigger on the same enemy. "
+               "After that it is one throw per cooldown." if uses > 1 else "")
         )
     totems = float(off.get("totems_allowed") or 0)
     if totems > 1:
