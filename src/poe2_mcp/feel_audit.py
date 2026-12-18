@@ -453,8 +453,12 @@ def audit_build_feel(
         })
 
     if life_spend_ps > life_rec:
-        sustain_score -= 2.0
-        gates.append({"status": "WARN", "category": "Life Sustain", "message": f"Skills cost {life_spend_ps:,.0f} Life/s, but regen and leech return {life_rec:,.0f}/s. Say what refills the rest."})
+        # A slow drain that would take a minute of non-stop use to empty the pool is topped up by a life flask between packs.
+        life_empty_s = life_unres / max(1e-6, life_spend_ps - life_rec)
+        slow_drain = life_empty_s >= 60
+        sustain_score -= 0.5 if slow_drain else 2.0
+        gates.append({"status": "WARN", "category": "Life Sustain", "message": f"Skills cost {life_spend_ps:,.0f} Life/s, but regen and leech return {life_rec:,.0f}/s"
+                      + (f", so non-stop use would empty the life in about {life_empty_s:.0f} seconds. A life flask covers it." if slow_drain else ". Say what refills the rest.")})
     elif life_spend_ps > 0:
         gates.append({"status": "PASS", "category": "Life Sustain", "message": f"Regen and leech ({life_rec:,.0f}/s) cover the {life_spend_ps:,.0f} Life/s that skills cost, leaving {life_rec - life_spend_ps:,.0f}/s to heal. Leech stops when nothing is hit."})
 

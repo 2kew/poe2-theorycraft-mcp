@@ -1062,3 +1062,19 @@ def test_imported_character_starts_on_its_strongest_skill(monkeypatch: pytest.Mo
     offense = server.get_build_stats(bid)["stats"]["offense"]
     assert [r["combined_dps"] for r in rows] == sorted((r["combined_dps"] for r in rows), reverse=True)
     assert offense["main_skill_name"] == rows[0]["skill"] == "Comet"
+
+
+def test_a_slow_life_drain_costs_less_than_a_fast_one() -> None:
+    def sustain(life_cost: float) -> float:
+        stats = {
+            "character": {"level": 70},
+            "offense": {"combined_dps": 20000, "speed": 3.5, "life_cost": life_cost, "mana_cost": 0},
+            "defense": {"life": 1800, "life_unreserved": 1800, "mana_unreserved": 600},
+        }
+        res = feel_audit.audit_build_feel(stats, stage_type="early_maps")
+        gate = next(g for g in res["gates"] if g["category"] == "Life Sustain")
+        assert gate["status"] == "WARN"
+        return res["scores"]["sustain"]["score"]
+
+    # 3 Life a cast at 3.5 casts a second empties 1,800 Life in about 170 s; 60 a cast in about 9 s.
+    assert sustain(3) - sustain(60) >= 1.4
