@@ -339,6 +339,18 @@ def _import_problems(raw: Any) -> tuple[dict[str, Any], list[str]]:
                 f"these numbers: {'; '.join(entry['mods']) or 'no mod lines were sent'}."
             )
 
+    passives = raw.get("dropped_passives")
+    if isinstance(passives, dict) and int(passives.get("missing") or 0) > 0:
+        sent, missing, gone = (int(passives.get(k) or 0) for k in ("sent", "missing", "not_in_tree"))
+        notes["passives_not_loaded"] = {"in_game": sent, "not_loaded": missing, "not_in_current_tree": gone}
+        warnings.append(
+            f"The character has {sent} passives allocated in the game, but {missing} of them are not in this build"
+            + (f" ({gone} no longer exist in the current passive tree, so the tree has changed since the character last played)"
+               if gone else "")
+            + ". Every number here, and any count of unspent points, is without them. Tell the player, and ask them to "
+            "check the tree in game before acting on passive, attribute or Spirit advice."
+        )
+
     hands = [h for h in raw.get("empty_main_hands") or [] if isinstance(h, dict) and h.get("set") in (1, 2)]
     if hands:
         notes["weapon_sets_without_main_hand"] = [
@@ -1227,6 +1239,9 @@ def _run_impl(
         "timestamp": ts,
         "source": SOURCE_TAG,
     }
+    league = next((c["league"] for c in _sanitize_characters(payload.get("characters")) if c["name"] == clean_name), None)
+    if league:
+        response["league"] = league
     if import_warnings:
         response["import_warnings"] = import_warnings
         response["import_notes"] = notes

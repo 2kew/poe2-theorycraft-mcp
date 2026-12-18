@@ -26,6 +26,7 @@ from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, POB2_DI
 from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
 from poe2_mcp.guide_preflight import (
     BLOCKING_CODES,
+    WORTH_FIXING,
     DAMAGE_PROFILE_KEYS,
     GAP_FIELDS,
     UPKEEP_FIELDS,
@@ -6222,7 +6223,8 @@ def _preflight_hydrated(spec: BuildGuideSpec, hydration: list[dict[str, Any]]) -
         finding("warning", "feel_audit_failed", f"stages[{i}].feel_audit", f"{st.label}: {gate.get('message')}")
         for i, st in enumerate(spec.stages)
         for gate in (st.feel_audit or {}).get("gates") or []
-        if gate.get("status") == "FAIL"
+        # A failed check is not a mistake, but it is the first thing a player would want fixed, as are these warnings.
+        if gate.get("status") == "FAIL" or (gate.get("status") == "WARN" and gate.get("category") in WORTH_FIXING)
     ]
     merged = hydration + run_preflight(spec) + rotation + feel
     return sorted(merged, key=lambda f: f["severity"] != "error")
@@ -6334,7 +6336,10 @@ def _check_and_render(
     """Hydrate, check and render in memory. Returns ({stage_id: xml}, findings, outputs or None); writes no guide files."""
     xml_by_stage, hydration = _hydrate_guide(spec, client, refresh_live)
     findings = _preflight_hydrated(spec, hydration)
-    if not render_despite_errors and any(f["severity"] == "error" for f in findings):
+    if not render_despite_errors and (errors := {f["code"] for f in findings if f["severity"] == "error"}):
+        # A stage that is only too weak gets the gear and anoint fixes too: they are how it gets better.
+        if errors == {"not_playable"} and refresh_live and client is not None:
+            findings.extend(_check_weak_points(spec, client))
         return xml_by_stage, findings, None
     if trade_searches and client is not None:
         findings.extend(_add_trade_searches(spec, client, remeasure=refresh_live))

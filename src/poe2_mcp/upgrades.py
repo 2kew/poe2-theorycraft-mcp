@@ -32,6 +32,8 @@ _WEAK_ANOINT = 8.0
 _KEEP_RE = re.compile(r"movement speed|to spirit$", re.I)
 _GEM_FIELDS = ("name", "gem_id", "variant_id", "level", "quality", "count", "enabled", "stat_set_index", "skill_part", "stage_count")
 AREAS = ("gear", "anoint", "supports", "passives")
+# What the refresh learned about a live character, by build id: its trade league and how many of its passives did not load.
+BUILD_ORIGIN: dict[str, dict[str, Any]] = {}
 _SUPPORTS_TESTED = 90  # the most fitting ones first; all of them would take half a minute per skill
 _ANOINT_LEVEL = 65  # the oils come from endgame content
 
@@ -249,6 +251,9 @@ def gear_upgrades(
 # --------------------------------------------------------------------------- anoint
 
 
+_RARE_ONLY_RE = re.compile(r"\b(?:Rare or Unique|Unique or Rare|Rare|Unique) (?:Enemies|Monsters|Enemy)\b", re.I)
+
+
 def anoint_upgrades(client: PoB2Client, conn: sqlite3.Connection, build_id: str, goal: str = "balanced", top: int = 5) -> dict[str, Any]:
     """Measure every passive an amulet can be anointed with."""
     stats = client.call("get_stats", build_id=build_id)["stats"]
@@ -267,12 +272,28 @@ def anoint_upgrades(client: PoB2Client, conn: sqlite3.Connection, build_id: str,
     base = res["baseline"]
     ranked = sorted(zip(options, res["results"]), key=lambda pair: -score(pair[1], base, goal))
     now = next((m for m in amulet.get("mods") or [] if str(m).startswith("Allocates ")), None)
+    now = str(now)[10:] if now else None
+    old = now and conn.execute("SELECT stats_json FROM passives WHERE name = ? LIMIT 1", (now,)).fetchone()
     rows = []
     for r, row in ranked[:top]:
         gain = _gain(row, base, goal)
         if gain["score_pct"] >= 1:
-            rows.append({"anoint": r["name"], "oils": json.loads(r["anoint_recipe_json"]), "gives": json.loads(r["stats_json"]), **gain, "_node": r["id"]})
-    return {"now": str(now)[10:] if now else None, "tested": len(options), "upgrades": rows}
+            gives = json.loads(r["stats_json"])
+            entry = {"anoint": r["name"], "oils": json.loads(r["anoint_recipe_json"]), "gives": gives, **gain, "_node": r["id"]}
+            if old:
+                entry["loses"] = json.loads(old["stats_json"])
+            if any(_RARE_ONLY_RE.search(str(s)) for s in gives):
+                entry["only_against"] = (
+                    "Some of this works only against Rare or Unique enemies. The gain is measured against the enemy set "
+                    "in the configuration, so it is smaller while clearing packs of normal and magic monsters."
+                )
+            rows.append(entry)
+    return {
+        "now": now,
+        "tested": len(options),
+        "upgrades": rows,
+        **({"note": f"Each anoint replaces {now}: `loses` is what it gives now. A gain counts only what PoB2 measures, so check that nothing in `loses` matters more (Herald or minion damage that shows as 0, for example)."} if old else {}),
+    }
 
 
 # --------------------------------------------------------------------------- everything together
@@ -336,10 +357,25 @@ def supports_expected(level: int) -> int:
     return 4 if level >= 65 else 3 if level >= 40 else 0
 
 
+def mana_spend(stats: dict[str, Any]) -> float:
+    """Mana per second the main skill spends used back to back. A channelled skill pays as it is held, on top of (or
+    instead of) a cost per use."""
+    cost, rate, _, _ = mana_use(stats)
+    offence = stats["offense"]
+    return cost * rate + float(offence.get("mana_cost_while_channelling") or offence.get("mana_cost_per_s") or 0)
+
+
 def runs_dry(stats: dict[str, Any]) -> bool:
-    cost, rate, income, pool = mana_use(stats)
+    _, _, income, pool = mana_use(stats)
+    spend = mana_spend(stats)
     # In the campaign packs die in a few uses and a mana flask covers the rest.
-    return int(stats["character"].get("level") or 1) >= 45 and income < 0.6 * cost * rate and pool / (cost * rate - income) < 15
+    return int(stats["character"].get("level") or 1) >= 45 and spend > 0 and income < 0.6 * spend and pool / (spend - income) < 15
+
+
+def _seconds(t: float) -> str:
+    """A time in whole seconds, never "1 seconds" or "0 seconds"."""
+    n = round(t)
+    return "under a second" if n < 1 else ("1 second" if n == 1 else f"{n} seconds")
 
 
 def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage_type: str | None = None) -> list[dict[str, str]]:
@@ -358,14 +394,32 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
     for line in damage_coverage.for_build(client, build_id).get("counted_but_has_no_effect") or []:
         add(line, "PoB2's damage number counts it anyway, so the real damage is lower until this is fixed.")
     if (spirit := defence.get("spirit_unreserved")) is not None and spirit < 0:
-        add(f"The auras need {-spirit:.0f} more Spirit than the character has.", "The game switches off what cannot be paid. On an imported character, first check that the quest Spirit rewards are ticked.")
+        users = sorted(
+            ((g["gems"][0].get("name") or g.get("label") or "?", float(g["spirit_reserved"]))
+             for g in stats.get("skills") or [] if g.get("enabled", True) and g.get("spirit_reserved") and g.get("gems")),
+            key=lambda u: -u[1],
+        )  # fmt: skip
+        listed = ", ".join(f"{n} {v:.0f}" for n, v in users)
+        quests = defence.get("spirit_from_quests")
+        add(
+            f"The skills that use Spirit need {-spirit:.0f} more than the character has" + (f" ({listed})." if listed else "."),
+            "The game switches off what cannot be paid. Drop one of them, or find more Spirit on gear."
+            + (" The quest Spirit rewards are already counted here." if quests else
+               " On an imported character, first check that the quest Spirit rewards are counted."),
+        )
     offence = stats["offense"]
     cost, rate, income, pool = mana_use(stats)
-    spend = cost * rate
+    spend = mana_spend(stats)
     if runs_dry(stats):
         add(
-            f"{offence.get('main_skill_name') or 'The main skill'} runs out of mana when used back to back: one use costs {cost:.0f}, and {income:.0f} mana per second comes back.",
-            f"A full pool of {pool:.0f} lasts {pool / (spend - income):.0f} seconds. After that it can be used {income / cost:.1f} times per second instead of {rate:.1f}, so real damage in a long fight "
+            f"{offence.get('main_skill_name') or 'The main skill'} runs out of mana when used back to back: "
+            + (f"holding it costs {spend:.0f} per second" if not cost
+               else f"one use costs {cost:.0f} and holding it drains more, {spend:.0f} per second in all" if spend > cost * rate + 1e-6
+               else f"one use costs {cost:.0f}")
+            + f", and {income:.0f} mana per second comes back.",
+            f"A full pool of {pool:.0f} lasts {_seconds(pool / (spend - income))}. "
+            + (f"After that it can be used {income / cost:.1f} times per second instead of {rate:.1f}, " if cost and spend <= cost * rate + 1e-6 else "After that it can only be kept up part of the time, ")
+            + f"so real damage in a long fight "
             f"is about {100 * income / spend:.0f}% of the number shown, before flasks. Look for a lower gem level, a support without a cost increase, mana leech, or more mana regeneration.",
         )
     target = RESIST_CAP if level >= 60 else 60 if level >= 45 else 0
@@ -387,10 +441,15 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
             continue
         add(f"Use what is empty: {free}.", "An empty slot is the cheapest upgrade there is.")
     left = optimizer.MAX_ASCENDANCY_POINTS - int(char.get("ascendancy_points_used") or 0)
-    if level >= 75 and left > 0:
+    if level >= 75 and left > 0 and not BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded"):
         add(f"{left} ascendancy points are not used.", "Ascendancy passives are stronger than normal ones. The Trials give the points.")
     spare = progression_validation.usual_passive_points(level) - int(char.get("passive_points_used") or 0)
-    if level >= 30 and spare >= 5:
+    if lost := int(BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") or 0):
+        add(
+            f"{lost} passives the character has in the game did not load, so this tree is incomplete.",
+            "Ask the player to check the tree in game. Passive, attribute and Spirit advice here is not reliable until then.",
+        )
+    elif level >= 30 and spare >= 5:
         add(f"About {spare} passive points are not used.", "This assumes every campaign quest is done. Some quests give passive points.")
     low_gems: list[str] = []
     for group in _damage_groups(stats):
@@ -404,7 +463,13 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
             low_gems.append(f"{name} {have} to {min(best, 20)}")
         for g in supports:
             if g.get("not_applied") and g.get("enabled", True):
-                add(f"{g['name']} does nothing on {name}.", "The support does not fit this skill, so it takes a socket for nothing. See `supports` for one that fits.")
+                if mate := optimizer.family_blocked(conn, g["name"], gems):
+                    add(
+                        f"{g['name']} does nothing on {name}: it is the same kind of support as {mate}, and only one of a kind works on a skill.",
+                        "Keep whichever of the two measures higher and put another support in the other socket. See `supports`.",
+                    )
+                else:
+                    add(f"{g['name']} does nothing on {name}.", "The support does not fit this skill, so it takes a socket for nothing. See `supports` for one that fits.")
         supports = [g for g in supports if not g.get("not_applied")]
         if group.get("is_main"):
             for why in optimizer._support_conflicts(client, conn, build_id, [name], [g["name"] for g in supports]).values():
@@ -414,16 +479,23 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
         for g in gems:
             row = conn.execute("SELECT availability FROM gems WHERE LOWER(name) = ? ORDER BY availability = 'retired_or_unavailable' LIMIT 1", (str(g.get("name") or "").lower(),)).fetchone()
             if row and row["availability"] == "retired_or_unavailable":
-                add(f"Replace {g['name']}.", "This gem no longer exists in the current game version.")
+                add(f"Plan to replace {g['name']}.", "It is no longer in the current game: a character from an older league can keep it, but it cannot be found again and may not work as it did. Guides should not use it.")
     if low_gems:
         add(f"Raise gem levels: {', '.join(low_gems)}.", "The character's level and attributes already allow it, and uncut gems are cheap.")
     return out
 
 
-def support_upgrades(client: PoB2Client, conn: sqlite3.Connection, build_id: str, group: dict[str, Any], level: int, combo: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The best supports to add to, or swap into, one skill. With an Impale combo the whole combo is measured."""
+def support_upgrades(
+    client: PoB2Client, conn: sqlite3.Connection, build_id: str, group: dict[str, Any], level: int, combo: dict[str, Any] | None,
+    max_mana_cost: float | None = None,
+) -> list[dict[str, Any]]:
+    """The best supports to add to, or swap into, one skill. With an Impale combo the whole combo is measured.
+    `max_mana_cost`: leave out supports that make a use cost more, for a skill that already runs out of mana."""
     profile = None if level >= 65 else _campaign_profile(level)
-    found = optimizer.optimize_supports(client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED)
+    found = optimizer.optimize_supports(
+        client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED,
+        max_mana_cost=max_mana_cost,
+    )
     # The same damage baseline as gear and passives (every skill ticked for Full DPS together), so their percentages compare.
     dps = float(client.call("measure_changes", build_id=build_id, changes=[])["baseline"]["dps"] or 0) or float(found.get("baseline", {}).get("combined_dps") or 0)
     lineage = {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
@@ -464,6 +536,7 @@ def find_upgrades(
     top: int = 8,
     league: str | None = None,
     areas: tuple[str, ...] | list[str] = AREAS,
+    can_trade: bool = True,
 ) -> dict[str, Any]:
     if unknown := set(areas) - set(AREAS):
         raise ValueError(f"Unknown area {', '.join(sorted(unknown))}. Use {', '.join(AREAS)}.")
@@ -496,7 +569,12 @@ def find_upgrades(
 
     ranked: list[dict[str, Any]] = []
     for r in gear["upgrades"]:
-        ranked.append({"change": f"Buy a better item for {r['slot']}", "cost": "trade", **r})
+        if can_trade:
+            ranked.append({"change": f"Buy a better item for {r['slot']}", "cost": "trade", **r})
+        else:
+            # A solo self-found character cannot buy: the stats are what to look for in drops and crafts.
+            r.pop("trade_url", None)
+            ranked.append({"change": f"Find or craft a better item for {r['slot']}", "cost": "drops and crafting", **r})
     if anoint["upgrades"]:
         r = anoint["upgrades"][0]
         change = f"Anoint the amulet with {r['anoint']}" + (f" instead of {anoint['now']}" if anoint["now"] else "")
@@ -508,23 +586,26 @@ def find_upgrades(
         indexes = [combo["args"]["extract_group"], combo["args"]["impale_group"]] if combo else [main["index"]] if main else []
         if combo or stats["offense"].get("combined_dps", 0) > 0:
             for group in (g for i in indexes for g in _damage_groups(stats) if g["index"] == i):
-                found = support_upgrades(client, conn, build_id, group, level, combo)
+                dry = group.get("is_main") and runs_dry(stats)
+                found = support_upgrades(client, conn, build_id, group, level, combo, max_mana_cost=mana_use(stats)[0] if dry else None)
                 if found:
                     s = found[0]
                     change = f"{s['skill']}: " + (f"swap {s['replaces']} for {s['support']}" if s["replaces"] else f"add {s['support']}")
                     ranked.append({"change": change, "cost": s.get("cost", "a support gem"), **{k: s[k] for k in ("damage_pct", "damage_includes", "warning") if k in s}})
                     supports += found[1:4]
     passives: list[dict[str, Any]] = []
+    passive_note: str | None = None
     points_left = max(0, progression_validation.usual_passive_points(level) - int(stats["character"].get("passive_points_used") or 0))
     if "passives" in areas:
         objective = {"balanced": "balanced", "damage": "dps", "survival": "ehp"}[goal]
         tree = optimizer.optimize_passives(client, conn, build_id, max_distance=5, objective=objective, top_n=5, max_candidates=30)
+        passive_note = tree.get("attribute_warning")
         passives = [
             {
                 "passive": n["name"], "points": n["points_cost"], "damage_pct": round(n["pct_dps"], 1), "toughness_pct": n["pct_ehp"], "gives": n["stats"],
                 **({"warning": n["warning"]} if n.get("warning") else {}),
                 **({"needs_respec": f"Needs {n['points_cost']} points and about {points_left} are free: take them from weaker passives (a respec costs gold)."}
-                   if n["points_cost"] > points_left else {}),
+                   if n["points_cost"] > points_left and not BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") else {}),
             }
             for n in tree["top_nodes"]
             if n["score"] > 0
@@ -538,6 +619,21 @@ def find_upgrades(
         key=lambda r: -r["toughness_pct"],
     )[:3]
     ranked = sorted((r for r in ranked if weighed(r) >= 1), key=weighed, reverse=True)
+    fixes = fix_first(client, conn, build_id)
+    if runs_dry(stats):
+        for r in ranked:
+            # Anoints list what they give in `gives`, gear what to look for in `look_for`.
+            if re.search(r"(?:Attack|Cast|Skill) Speed", json.dumps([r.get("gives"), r.get("look_for")], default=str), re.I):
+                r["warning"] = r.get("warning", "") + (" " if r.get("warning") else "") + (
+                    "Faster use also spends mana faster, and the main skill already runs out of mana."
+                )
+    if any(f["fix"].startswith("Too easy to kill") for f in fixes):
+        for r in ranked:
+            if r.get("toughness_pct", 0) < 0:
+                r["warning"] = r.get("warning", "") + (" " if r.get("warning") else "") + (
+                    f"Lowers toughness by {-r['toughness_pct']:.1f}%, and this character already dies to one big hit. "
+                    "Buy one that also keeps the Life or Energy Shield of the item it replaces."
+                )
     for r in supports:
         if not r.get("replaces"):
             r["uses_free_socket"] = True
@@ -548,7 +644,7 @@ def find_upgrades(
     return {
         "build_id": build_id,
         "goal": goal,
-        "fix_first": fix_first(client, conn, build_id),
+        "fix_first": fixes,
         "upgrades": ranked[:top],
         "best_for_survival": [
             {k: v for k, v in r.items() if not k.startswith("_") and k != "score_pct"}
@@ -557,7 +653,8 @@ def find_upgrades(
             for r in tough
         ],
         "next_passives": passives,
-        "passive_points_left": points_left,
+        **({"next_passives_note": passive_note} if passive_note and passives else {}),
+        "passive_points_left": None if BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") else points_left,
         "other_supports": supports,
         "other_anoints": anoint["upgrades"][1:4],
         "gear_already_fine": gear["already_fine"],

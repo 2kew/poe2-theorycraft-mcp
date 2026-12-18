@@ -47,9 +47,11 @@ _NOT_DAMAGE_RE = re.compile(
     r"|\bapplied to you\b|\bblind\b|\bused when\b|\bwhen used|\brecover|\brecoup|\bleech|regenerat|\bblock|\bdeflect|\bavoid|\bimmun|\b(?:ailment|stun) threshold|\bon you\b|\byour .*resistance"
     r"|\bguard\b|charges? (?:gained|used)|\breservation|\bcosts?\b|\brequires?\b|movement speed|\bendurance charge|flask"
     r"|slow magnitude|\bhinder|\bmaim|immobilisation|limit \d+ marked|corresponding debuff|resets this skill's cooldown"
-    r"|^socketed curse skills apply in an aura|^grants item|^supported skills cannot|\bunusable\b|^conditional requirements",
+    r"|^socketed curse skills apply in an aura|^grants item|^supported skills cannot|\bunusable\b|^conditional requirements"
+    r"|\b(?:reduced|less) (?:armour break|\w+ build-?up|\w+ magnitude) taken\b",
     re.IGNORECASE,
 )
+_DUAL_WIELD_RE = re.compile(r"\bwhile dual wielding\b", re.IGNORECASE)
 # Plain damage wins over the exclusions above, so "deals 30% more Damage and costs more Mana" stays in.
 _DEALS_RE = re.compile(
     r"\bdeals?\b|(?:more|increased) (?:\w+ )?damage\b(?! taken)|increases? (?:\w+ )?damage taken"
@@ -103,8 +105,12 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
     enemy_level = int((audit.get("build_context") or {}).get("enemy_level") or min(level, MAX_ENEMY_LEVEL))
     no_effect: list[str] = []
 
+    single_weapon = (audit.get("build_context") or {}).get("dual_wielding") is False
+
     def add(line: Any, source: str, core: bool, key: bool = False) -> None:
         text = " ".join(str(line or "").split())
+        if single_weapon and _DUAL_WIELD_RE.search(text):
+            return  # a two-handed or one-weapon build never meets this condition
         for mechanic in mechanics_of(text):
             row = merged.setdefault((mechanic, text, source), {"line": text, "source": source, "times": 0, "core": False, "key": False})
             row["times"] += 1

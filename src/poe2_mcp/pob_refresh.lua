@@ -331,6 +331,29 @@ local function installRefreshAddon()
 		return #dropped > 0 and dropped or nil
 	end
 
+	-- Nodes the character has that the current tree does not (or that PoB2 could not allocate) are left out silently.
+	local function findDroppedPassives(build, charData)
+		local passives, spec = charData.passives, build.spec
+		if type(passives) ~= "table" or type(spec) ~= "table" or type(spec.allocNodes) ~= "table" then
+			return nil
+		end
+		local sent, missing, gone = 0, 0, 0
+		local function check(id)
+			id = tonumber(id)
+			if not id then return end
+			sent = sent + 1
+			if not spec.allocNodes[id] then
+				missing = missing + 1
+				if not (spec.nodes and spec.nodes[id]) then gone = gone + 1 end
+			end
+		end
+		for _, id in ipairs(type(passives.hashes) == "table" and passives.hashes or {}) do check(id) end
+		for _, ids in pairs(type(passives.specialisations) == "table" and passives.specialisations or {}) do
+			for _, id in ipairs(type(ids) == "table" and ids or {}) do check(id) end
+		end
+		return missing > 0 and { sent = sent, missing = missing, not_in_tree = gone } or nil
+	end
+
 	-- A weapon worn in both sets is sent once, so the other set arrives with an off hand and no main hand. Its attacks
 	-- would show close to no damage and PoB2 would assign them to the wrong set. Send the weapon for both sets.
 	local function shareMainHand(charData)
@@ -385,6 +408,8 @@ local function installRefreshAddon()
 		notes.quest_rewards = okQuests and quests or nil
 		local okDropped, dropped = pcall(findDroppedItems, build, charData)
 		notes.dropped_items = okDropped and dropped or nil
+		local okPassives, passives = pcall(findDroppedPassives, build, charData)
+		notes.dropped_passives = okPassives and passives or nil
 		local okSave, xmlText = pcall(build.SaveDB, build, "code")
 		if not okSave or type(xmlText) ~= "string" or #xmlText == 0 then
 			fail("save_build_failed", build)

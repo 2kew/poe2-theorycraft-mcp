@@ -174,7 +174,36 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
             return None
     slots = ["Weapon 1"] if kinds else ["Weapon 1", "Weapon 2"]
     gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=slots, weapon_base=base, replace=True, stage=stage)
+    # Measured with the main hand already in place, so the second weapon is judged by what it adds.
+    if kinds and _class_of(conn, base) in _DUAL_WIELDED:
+        _second_weapon(client, conn, build_id, base, level, price, stage)
     return base
+
+
+# One-handed weapons a melee attack can be used with in both hands.
+_DUAL_WIELDED = frozenset({"One Hand Sword", "One Hand Axe", "One Hand Mace", "Claw", "Dagger", "Flail"})
+
+
+def _second_weapon(client: PoB2Client, conn: sqlite3.Connection, build_id: str, base: str, level: int, price: str, stage: str) -> bool:
+    """Hold a second copy of a one-handed weapon in the off hand, if that adds damage. Several attacks hit more often
+    while dual wielding, and an empty off hand is the biggest loss a one-handed build can have."""
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    if held := (stats.get("equipment") or {}).get("Weapon 2"):
+        if held.get("type") not in _DUAL_WIELDED:
+            return False  # a shield, focus or quiver was chosen on purpose
+        # A continuation keeps the last stage's off-hand weapon: it is judged again with this stage's main hand.
+        client.call("unequip_slot", build_id=build_id, slot_name="Weapon 2")
+        stats = client.call("get_stats", build_id=build_id)["stats"]
+    # Worn and measured for real, with mods of the same price as the main hand: the hands take turns, so a plain copy
+    # would only drag the main hand's damage down. A change to an empty slot cannot be measured without wearing it.
+    before = float(stats["offense"].get("combined_dps") or 0)
+    client.call("equip_item", build_id=build_id, slot_name="Weapon 2", raw_text=gearing._plain(conn, "Weapon 2", base, level))
+    gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=["Weapon 2"], replace=True, stage=stage)
+    after = float(client.call("get_stats", build_id=build_id)["stats"]["offense"].get("combined_dps") or 0)
+    if before <= 0 or after < 1.05 * before:
+        client.call("unequip_slot", build_id=build_id, slot_name="Weapon 2")
+        return False
+    return True
 
 
 def _link(
@@ -244,9 +273,10 @@ def _support_usable(name: str, level: int) -> bool:
     return need is None or need <= level
 
 
-def _sustained(dps: float, cost: float, rate: float, income: float) -> float:
-    """Damage over a long fight. A mana flask covers about a third of the spending, so the skill is never graded below that."""
-    return dps * min(1.0, max(1 / 3, income / (cost * rate) + 1 / 3)) if cost * rate > 0 else dps
+def _sustained(dps: float, spend: float, income: float) -> float:
+    """Damage over a long fight, from the mana spent per second. A mana flask covers about a third of the spending, so
+    the skill is never graded below that."""
+    return dps * min(1.0, max(1 / 3, income / spend + 1 / 3)) if spend > 0 else dps
 
 
 def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, index: int, skill: str, supports: list[str], level: int) -> str | None:
@@ -255,7 +285,7 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
     if not supports or not upgrades.runs_dry(stats):
         return None
     cost, rate, income, _ = upgrades.mana_use(stats)
-    now = _sustained(float(stats["offense"].get("combined_dps") or 0), cost, rate, income)
+    now = _sustained(float(stats["offense"].get("combined_dps") or 0), upgrades.mana_spend(stats), income)
     tier = optimizer.resolve_support_tier_cap(None, profiles.campaign_state(level)[0] if level < 65 else None)
     removals = client.call("eval_supports", build_id=build_id, group_index=index, candidates=[], measure_removals=True)["removals"]
     weakest = max(removals, key=lambda r: float(r.get("delta_combined_dps") or 0))
@@ -268,8 +298,12 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
     rows = [r for r in rows if float(r.get("delta_life_cost") or 0) < 1]  # paying with Life instead is not a solution for a player who dies
     if not rows:
         return None
-    best = max(rows, key=lambda r: _sustained(float(r["combined_dps"]), float(r.get("mana_cost") or 0), rate, income))
-    if _sustained(float(best["combined_dps"]), float(best.get("mana_cost") or 0), rate, income) < 1.1 * now:
+    def spend(r: dict[str, Any]) -> float:
+        # Per use times uses per second, plus what holding a channelled skill drains.
+        return float(r.get("mana_cost") or 0) * rate + float(r.get("mana_cost_per_s") or 0)
+
+    best = max(rows, key=lambda r: _sustained(float(r["combined_dps"]), spend(r), income))
+    if _sustained(float(best["combined_dps"]), spend(best), income) < 1.1 * now:
         return None
     supports[supports.index(next(s for s in supports if s.lower() == weakest["name"].lower()))] = best["name"]
     _set_skill(client, build_id, index, [skill, *supports], level)
@@ -599,7 +633,20 @@ def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main
             continue  # stays on by itself: the rotation must not spend a step on it
         row = conn.execute("SELECT description, tags_json FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (name,)).fetchone()
         text = str(row["description"]) if row else ""
-        persistent = "persistent" in (json.loads(row["tags_json"] or "[]") if row else [])
+        tags = json.loads(row["tags_json"] or "[]") if row else []
+        persistent = "persistent" in tags
+        if role != "Main" and "minion" not in tags and gearing._needs(conn, name):
+            # A skill a passive or item grants that fires by itself ("Your Strikes...", "Your placed Banners..."): no button.
+            needs = sorted(gearing._needs(conn, name))
+            kinds = " and ".join(n + "s" for n in needs)
+            main = guide_stage["skills"][0]["gems"][0] if guide_stage["skills"] else ""
+            has = set().union(*(gearing._focus_words(conn, s["gems"][0]) for s in guide_stage["skills"] if s.get("gems"))) | gearing._focus_words(conn, main)
+            mapping.append({
+                "skill": name, "stages": where, "optional": True,
+                "detail": (f"Does nothing in this build: it only works off {kinds}, and the build uses none." if needs and not set(needs) & has
+                           else f"Nothing to press: it works by itself off your {kinds}." if needs else "Nothing to press: it works by itself."),
+            })  # fmt: skip
+            continue
         if persistent and role != "Main":
             # A minion that stays, such as one a passive grants for no Spirit: nothing to press in a fight.
             mapping.append({"skill": name, "detail": "Summon it once; it stays up on its own.", "stages": where, "optional": True})
@@ -762,8 +809,13 @@ def rank_main_skills(
             "`attributes_missing`: the character lacks these attributes (or `spirit`) for the gem and weapon at this level, so it comes after the others: "
             "a minion that needs more Spirit than the character has switches off. `minions`: the number is the minions' damage before any minion passive or support, "
             "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `needs_resource`: the skill can only be used once another skill has built this up (Glory, Frenzy Charges), but PoB2 counts it used back to back, so it is a finisher for another main skill, never the main skill itself: these come after the others. `totem` in tags: a totem or ballista does the attacking once placed, and the number is what the totems deal. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
+            "No passives are taken, so every class that can use the weapon gets nearly the same list: run draft_stage once per class or ascendancy to compare those. "
             "Pick one that is in the upper half and fun, then run draft_stage with it."
         ),
+        **({"ascendancy_note": (
+            f"{ascendancy} is set, but none of its passives are taken here, so this list is the same for every ascendancy of the "
+            "class. To choose between ascendancies for a skill, run draft_stage once with each and compare the grades and damage."
+        )} if ascendancy else {}),
     }
 
 
@@ -878,8 +930,9 @@ def draft_stage(
             raise ValueError(f"{from_build_id} is level {previous}. Draft the stages from the lowest level to the highest.")
         build_id = client.call("clone_build", source_build_id=from_build_id, new_build_id=new_id)["build_id"]
         kept_gear = [s for s, i in (was.get("equipment") or {}).items() if str(i.get("rarity")).upper() == "UNIQUE"]
+        # Every group a player socketed goes, whatever gem comes first in it. What items and passives grant stays as it is.
         for group in sorted(was.get("skills") or [], key=lambda g: -g["index"]):
-            if (group.get("gems") or [{}])[0].get("gem_id"):
+            if not group.get("granted") and any(g.get("gem_id") for g in group.get("gems") or []):
                 client.call("remove_skill_group", build_id=build_id, group_index=group["index"])
         client.call("set_class", build_id=build_id, class_name=None, ascendancy=ascendancy, level=level)
         client.call("set_config", build_id=build_id, config=config)

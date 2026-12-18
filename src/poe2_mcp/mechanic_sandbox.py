@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,14 @@ VALID_PROVENANCE = {
 }
 CONFIRMED_STATUSES = {"confirmed", "verified_baseline"}
 BUSTED_STATUSES = {"busted", "disproven"}
+
+
+# Lines that change loot, experience or the map, not a fight: they never need testing for damage or defence.
+_NO_COMBAT_RE = re.compile(
+    r"\b(?:Gold|Rarity of Items|Item Rarity|Quantity of Items|Item Quantity|Experience gain|Light Radius|Waystones?|"
+    r"Tablets?|Stack Size|Currency|Merchants?|Vendor)\b",
+    re.I,
+)
 
 
 def _detect_archetype(text: str) -> str:
@@ -168,6 +177,8 @@ def audit_unparsed_mods(
             out["impact"] = _gem_impact(out, main_group)
             entities = [str(out.get("gem_name") or ""), str(out.get("group_label") or "")]
 
+        if _NO_COMBAT_RE.search(line):
+            out["impact"], out["archetype"] = "none", "no_combat_effect"
         cover = next((e for e in matched_entries if _entry_covers_text_or_entity(e, entities, line)), None)
         out["covered_by_ledger_id"] = cover["id"] if cover else None
         out["covered_by_status"] = cover["status"] if cover else None
@@ -179,7 +190,7 @@ def audit_unparsed_mods(
     gems = [_enrich_issue(g, "gem") for g in raw_gems]
     all_issues = passives + items + gems
 
-    impact_counts = {"high": 0, "medium": 0, "low": 0}
+    impact_counts = {"high": 0, "medium": 0, "low": 0, "none": 0}
     for iss in all_issues:
         impact_counts[iss["impact"]] = impact_counts.get(iss["impact"], 0) + 1
 
@@ -213,9 +224,10 @@ def audit_unparsed_mods(
             or "Unknown"
         )
         line = str(iss.get("line") or "")
-        if (src, line) in seen_exp_keys:
+        # One test per source and kind of mechanic: the same check covers its other lines.
+        if (src, iss["archetype"]) in seen_exp_keys:
             continue
-        seen_exp_keys.add((src, line))
+        seen_exp_keys.add((src, iss["archetype"]))
         suggested_experiments.append(_experiment_template(iss["archetype"], src, line))
 
     return {

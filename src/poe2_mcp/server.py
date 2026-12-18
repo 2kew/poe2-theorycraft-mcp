@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import functools
 import json
+import re
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from poe2_mcp import build_planner, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, upgrades, web_guide, workflows
+from poe2_mcp import build_planner, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import get_pob_client
@@ -243,7 +244,20 @@ def search_uniques(
 ) -> list[dict[str, Any]]:
     """Search PoE2 1.0 unique items by name, base type, slot, or modifier text."""
     with _conn() as conn:
-        return db.search_uniques(conn, query=query, slot=slot, limit=min(limit, 50))
+        found = db.search_uniques(conn, query=query, slot=slot, limit=min(limit, 50))
+        # "Sword" as the slot means the item class, and so does a whole query that found nothing. A query that found
+        # items (one whose text mentions swords) keeps them. Some weapon classes have no uniques in PoB2's data at all.
+        for asked, decides in ((slot, True), (query, not slot)):
+            word = re.sub(r"^(?:one|two)[- ]hand(?:ed)? ", "", str(asked or "").strip().lower()).removesuffix("s")
+            if not decides or word not in ("sword", "axe", "mace", "dagger", "claw", "flail", "spear", "bow", "crossbow", "wand", "staff", "sceptre"):
+                continue
+            if not conn.execute("SELECT 1 FROM uniques WHERE LOWER(item_class) LIKE ? LIMIT 1", (f"%{word}%",)).fetchone():
+                if asked is slot or not found:
+                    raise ValueError(
+                        f"PoB2's data has no {word} uniques for this patch, so none can be recommended or measured. "
+                        "Use a rare weapon: equip_realistic_gear picks one, and find_upgrades links a trade search for it."
+                    )
+        return found
 
 
 @mcp.tool()
@@ -454,6 +468,16 @@ def refresh_pob_character(name: str) -> dict[str, Any]:
     """
     res = saved_builds.run_pob_refresh_action("refresh", name=name)
     if res.get("ok") and res.get("build_id"):
+        origin = upgrades.BUILD_ORIGIN.setdefault(str(res["build_id"]), {})
+        # The league is kept as the game names it and matched to a trade league when links are made, so a refresh
+        # while the trade site is down does not pin a league that has since ended.
+        origin["league"] = res.get("league")
+        if not trade_search.can_trade(res.get("league")):
+            origin["can_trade"] = False
+        elif trade := trade_search.trade_league_for(res.get("league")):
+            res["trade_league"] = trade
+        if missing := (res.get("import_notes") or {}).get("passives_not_loaded"):
+            origin["passives_not_loaded"] = int(missing.get("not_loaded") or 0)
         try:
             res["skill_dps"] = _pick_main_skill(res["build_id"])
         except (RuntimeError, TimeoutError, KeyError):
@@ -469,6 +493,8 @@ def clone_build(
 ) -> dict[str, Any]:
     """Clone an existing build session into a separate variant (e.g., leveling vs endgame swap)."""
     res = get_pob_client().call("clone_build", source_build_id=source_build_id, new_build_id=new_build_id)
+    if source_build_id in upgrades.BUILD_ORIGIN:
+        upgrades.BUILD_ORIGIN[str(res["build_id"])] = dict(upgrades.BUILD_ORIGIN[source_build_id])
     return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
 
 
@@ -887,7 +913,19 @@ def find_upgrades(
     reachable passives. `goal`: 'damage', 'survival' or 'balanced'. `budget_exalted` is the highest price per item.
     It takes one or two minutes. `areas` limits it to some of 'gear', 'anoint', 'supports', 'passives' if your app stops long calls."""
     with _conn() as conn:
-        return upgrades.find_upgrades(get_pob_client(), conn, build_id, goal=goal, budget=budget_exalted, areas=areas or upgrades.AREAS)
+        origin = upgrades.BUILD_ORIGIN.get(build_id, {})
+        found = upgrades.find_upgrades(
+            get_pob_client(), conn, build_id, goal=goal, budget=budget_exalted, areas=areas or upgrades.AREAS,
+            league=trade_search.trade_league_for(origin.get("league")) if origin.get("league") else None,
+            can_trade=origin.get("can_trade") is not False,
+        )
+    if origin.get("can_trade") is False:
+        # A solo self-found character cannot buy: the items are what to look for in drops and crafts.
+        for key in ("upgrades", "best_for_survival"):
+            for row in found.get(key) or []:
+                row.pop("trade_url", None)
+        found["trade_note"] = "This character is in a solo self-found league and cannot trade, so there are no trade links. Look for these stats on drops and crafts."
+    return found
 
 
 @mcp.tool()

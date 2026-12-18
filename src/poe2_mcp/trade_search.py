@@ -25,6 +25,7 @@ import math
 import os
 import re
 import statistics
+import time
 from collections.abc import Iterable
 from functools import lru_cache
 from urllib.parse import quote
@@ -68,18 +69,58 @@ _LOCAL_DEFENCE = {  # trade filter: (item field, its "+# to" stat)
 _STAT_ID_RE = re.compile(r'\["id"\] = "([a-z]+\.[^"]+)",\s*\["text"\] = "((?:[^"\\]|\\.)*)"')
 
 
-@lru_cache(maxsize=1)
-def current_league() -> str:
-    """The running softcore trade league, so that links keep working after a new league starts. Asked once per run;
-    POE2_TRADE_LEAGUE overrides it."""
-    if chosen := os.environ.get("POE2_TRADE_LEAGUE", "").strip():
-        return chosen
+_LEAGUES: dict[str, Any] = {}
+_RETRY_AFTER_S = 60.0
+
+
+def _fetch_leagues() -> tuple[str, ...]:
+    """The leagues the trade site searches, or nothing when the site cannot be read."""
     try:
         with urlopen(Request(_LEAGUES_URL, headers={"User-Agent": "poe2-theorycraft-mcp"}), timeout=5) as res:
-            names = [str(row["id"]) for row in json.load(res)["result"] if row.get("realm") == "poe2"]
+            return tuple(str(row["id"]) for row in json.load(res)["result"] if row.get("realm") == "poe2")
     except Exception:
-        return TRADE_LEAGUE
+        return ()
+
+
+def _trade_leagues() -> tuple[str, ...]:
+    """`_fetch_leagues`, asked once per run. A failed request is asked again a minute later, not on every link."""
+    if "names" not in _LEAGUES and time.monotonic() - _LEAGUES.get("failed_at", -_RETRY_AFTER_S) >= _RETRY_AFTER_S:
+        if names := _fetch_leagues():
+            _LEAGUES["names"] = names
+        else:
+            _LEAGUES["failed_at"] = time.monotonic()
+    return _LEAGUES.get("names", ())
+
+
+def current_league() -> str:
+    """The running softcore trade league, so that links keep working after a new league starts. POE2_TRADE_LEAGUE
+    overrides it; while the site cannot be read, the league this version shipped with."""
+    if chosen := os.environ.get("POE2_TRADE_LEAGUE", "").strip():
+        return chosen
+    names = _trade_leagues()
     return next((n for n in names if n not in ("Standard", "Hardcore") and not re.match(r"(HC|SSF|Hardcore|Solo)\b", n)), TRADE_LEAGUE)
+
+
+current_league.cache_clear = _LEAGUES.clear  # type: ignore[attr-defined]
+
+
+def can_trade(league: str | None) -> bool:
+    """False for a solo self-found league, whose characters cannot trade."""
+    return not re.search(r"\bSSF\b|\bSolo\b", str(league or ""), re.I)
+
+
+def trade_league_for(league: str | None) -> str | None:
+    """The trade league a character in `league` buys from. A league that has ended moved its characters to Standard
+    (or Hardcore). None for a solo league, which cannot trade, or when the league is unknown."""
+    league = str(league or "").strip()
+    if not league or not can_trade(league):
+        return None
+    leagues = _trade_leagues()
+    if same := next((n for n in (*leagues, current_league()) if n.lower() == league.lower()), None):
+        return same
+    if not leagues:
+        return league  # the site's list could not be read, so it is not known whether the league has ended
+    return "Hardcore" if re.search(r"\b(HC|Hardcore)\b", league, re.I) else "Standard"
 
 
 def trade_url(search: dict[str, Any], league: str | None = None) -> str:

@@ -108,6 +108,30 @@ def _exact_link_sizes(conn: sqlite3.Connection) -> dict[str, int]:
     return out
 
 
+def _families(conn: sqlite3.Connection, name: str) -> set[str]:
+    row = conn.execute(
+        "SELECT gem_families_json FROM gems WHERE LOWER(name) = ? LIMIT 1", (str(name or "").lower(),)
+    ).fetchone()
+    return {f.lower() for f in json.loads(row["gem_families_json"])} if row else set()
+
+
+def family_blocked(conn: sqlite3.Connection, name: str, gems: list[dict[str, Any]]) -> str | None:
+    """A socketed support of the same family as `name` that does nothing while `name` is in the link, or the one that
+    stops `name` itself when `name` is the dead one. Only one support of a family works on a skill."""
+    mine = _families(conn, name)
+    me = next((g for g in gems if str(g.get("name") or "").lower() == str(name).lower()), None)
+    if not mine or not me or me.get("enabled") is False:
+        return None
+    for g in gems:
+        other = str(g.get("name") or "")
+        if not g.get("support") or g.get("enabled") is False or not other or other.lower() == str(name).lower() or not (mine & _families(conn, other)):
+            continue
+        # Exactly one of the two works: that is the one PoB2 kept, and the other is the one it dropped.
+        if bool(g.get("not_applied")) != bool(me.get("not_applied")):
+            return other
+    return None
+
+
 def _rank_compatible_supports(
     conn: sqlite3.Connection,
     active_gem_names: list[str],
@@ -302,6 +326,19 @@ def optimize_supports(
                 f"All {MAX_SUPPORTS_PER_SKILL} support sockets are full, so each candidate was measured in place of "
                 f"'{replaced['name']}', the support whose removal costs the least {objective}."
             )
+        for r in current_supports:
+            gain = _objective_delta(r)
+            if gain <= 1e-6:
+                continue
+            mate = family_blocked(conn, r["name"], target_grp.get("gems", []))
+            warnings.append(
+                f"Removing '{r['name']}' on its own raises {objective} by {gain:,.0f}"
+                + (f", because it is the same kind of support as '{mate}', and only one of a kind works on a skill: "
+                   f"'{mate}' does nothing while both are socketed" if mate else "")
+                + "."
+                + (" Every gain in top_supports includes this; `gain_beyond_removal` is what the candidate adds by itself."
+                   if replaced is r else "")
+            )
 
     tier_excluded: list[str] = []
     candidates, total_eligible = _rank_compatible_supports(
@@ -355,6 +392,8 @@ def optimize_supports(
             r["works_only_at_support_count"] = exact_sizes[r["name"].lower()]
         if replaced:
             r["replaces"] = replaced["name"]
+            if (freed := _objective_delta(replaced)) > 1e-6:
+                r["gain_beyond_removal"] = round(_objective_delta(r) - freed, 2)
         if (life := float(r.get("delta_life_cost") or 0)) >= 1:
             r["warning"] = f"Makes each use cost {life:,.0f} Life. Check that the build can pay it."
 
@@ -390,7 +429,9 @@ def optimize_supports(
     def _mana_ok(r: dict[str, Any]) -> bool:
         if max_mana_cost is None:
             return True
-        return float(r.get("mana_cost", 0.0) or 0.0) <= float(max_mana_cost) + 1e-9
+        # A channelled skill pays per second while held, and a support can raise that without changing the cost of a use.
+        held = float(baseline.get("mana_cost_per_s") or 0.0)
+        return float(r.get("mana_cost", 0.0) or 0.0) <= float(max_mana_cost) + 1e-9 and float(r.get("mana_cost_per_s") or 0.0) <= held + 1e-6
 
     for r in rows:
         r["within_mana_budget"] = _mana_ok(r)

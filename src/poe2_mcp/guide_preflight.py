@@ -267,7 +267,7 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
             f"Replace every '{PLACEHOLDER} ...>' marker. Publishing with one left in is refused.",
             "dps is a positive number, or null with a method such as 'not modeled in PoB2'. Never 0. For a one-use burst, leave dps null and put the damage of the whole combo in `total_damage` (a number or [low, high]).",
             "damage_gaps needs one entry per mechanic in get_build_stats damage_not_counted, using that exact name. counted_in names the damage_profiles figure that contains your estimate, with `adds` = how much of that figure comes from the mechanic, or none. PoB2's own number never contains it. The page prints counted_in and adds next to your text, so `handled` does not need to say whether it is counted. Look the rule up with explain_keywords; a keyword's name does not tell you what it does (Neurotoxin is not a Poison: it paralyses and adds Chaos damage taken).",
-            "ordinary = no temporary buffs. buffed = listed conditions on. rotation = averaged over the real button sequence, setup time included. Endgame stages need all three. Run estimate_rotation_cost with every button of the sequence first: it gives the shortest round the mana and cooldowns allow.",
+            "ordinary = no temporary buffs. buffed = listed conditions on. rotation = averaged over the real button sequence, setup time included. Map stages (early_maps, endgame, pinnacle) need all three; campaign stages need only ordinary. Run estimate_rotation_cost with every button of the sequence first: it gives the shortest round the mana and cooldowns allow.",
             "Rotation steps may carry \"stages\": [stage_id] to limit a step to those stages, and \"optional\": true for buttons that are not core.",
             "gem_levels and gear_bases describe what the player uses at the START of a leveling step.",
             "simulation_only=true allows gear that cannot normally be obtained. The guide is then marked as hypothetical.",
@@ -982,6 +982,10 @@ def kept_on_purpose(st: Any, key: str) -> bool:
     return len(str(reason).strip()) >= 12
 
 
+# Warnings of the feel audit that a player would still want fixed before following the guide.
+WORTH_FIXING = frozenset({"Mana Sustain", "Life Sustain", "Chaos Res"})
+
+
 def check_finished(spec: BuildGuideSpec) -> list[Finding]:
     """Refuse a guide that is only a sketch. Readers follow it as written and cannot tell that the hard part is missing."""
     out: list[Finding] = []
@@ -1024,8 +1028,8 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
             add("unfinished_ascendancy", "passives", f"{char.get('ascendancy_points_used') or 0} ascendancy points are spent. Players have about {ascendancy} by then.",
                 f"Choose the ascendancy with set_class_and_level, then run spend_passive_points on {build}.")
         if (st.feel_audit or {}).get("grade") == "D":
-            fails = " ".join(str(g.get("message")) for g in st.feel_audit.get("gates") or [] if g.get("status") == "FAIL")
-            add("not_playable", "feel_audit", f"this stage is graded D, so a player would struggle with it. {fails}".strip(),
+            # Each failed check is reported once, with the other improvements (feel_audit_failed).
+            add("not_playable", "feel_audit", "this stage is graded D, so a player would struggle with it. The checks it fails are listed with the improvements.",
                 f"Fix these on {build}: equip_realistic_gear fills empty slots and resistances, and find_upgrades shows what helps most. If the idea cannot reach it, choose another main skill (rank_main_skills, then draft_stage).")
     real = [st for st in spec.stages if not st.simulation_only]
     # Copies of the same stage are still one version of the build.
@@ -1115,7 +1119,8 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
     sibling.extend(run_validator("progression", spec)[0])
     sibling.extend(run_validator("rotation", spec)[0])
     for f in sibling:
-        if f["severity"] == "error" and "example" not in f and "repair" not in f:
+        # The template's own item and gem names (a wand, Comet) would only mislead: those messages name the fix themselves.
+        if f["severity"] == "error" and "example" not in f and "repair" not in f and not re.search(r"gear_bases|target_base|gem_levels", f["path"]):
             example = _example_for_path(f["path"])
             if example not in (None, "", [], {}):
                 f["example"] = example
@@ -1123,7 +1128,7 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
 
 
 # Not mistakes, but what an experienced player would change first.
-IMPROVEMENT_CODES = frozenset({"weak_item", "weak_anoint", "unused_slot", "unused_spirit", "no_budget_stage", "damage_profiles_missing"})
+IMPROVEMENT_CODES = frozenset({"weak_item", "weak_anoint", "unused_slot", "unused_spirit", "no_budget_stage", "damage_profiles_missing", "feel_audit_failed"})
 
 
 def build_report(findings: list[Finding]) -> dict[str, Any]:

@@ -98,6 +98,10 @@ _LEVEL_DEPENDENT_STAGES: dict[str, tuple[int, str, str]] = {
 _ACT_RE = re.compile(r"(?:campaign_)?act_?([1-9])(?:_(?:early|end|trial_?\d))?")
 
 
+# Below this share of the time a skill can be kept up, a long fight gets too little of its damage for the grade to stand.
+_LEAST_MANA_SHARE = 0.35
+
+
 def resolve_stage_type(stage_type: str, character_level: float | None = None) -> str:
     """Return the canonical scoring stage for a stage name or common alias; raise ValueError for anything else."""
     norm = re.sub(r"[\s\-]+", "_", stage_type.strip().lower()) if isinstance(stage_type, str) else ""
@@ -219,7 +223,7 @@ _SCORE_NAMES = {
 }  # fmt: skip
 _GATE_NAMES = {
     "DPS": "damage", "1-Shot Safety": "surviving big hits", "Resists": "elemental resistances", "Spirit": "Spirit",
-    "Pool": "life or mana left after reservations", "Combat Loop": "mana for the rotation", "Attributes": "attribute requirements",
+    "Pool": "life or mana left after reservations", "Combat Loop": "mana for the rotation", "Attributes": "attribute requirements", "Mana Sustain": "mana to keep using the main skill",
 }  # fmt: skip
 
 
@@ -445,11 +449,16 @@ def audit_build_feel(
         # In the early campaign packs die in a few uses and a mana flask covers the rest, as in upgrades.runs_dry.
         starved = mana_rec < mana_spend_ps * 0.4 and empty_s < (8 if char_level >= 45 else 4)
         # A weak sustain score keeps the grade at B or below; it is not a FAIL, which would cap the grade again.
+        # Unless a long fight leaves well under half the damage: then the damage number itself is not what the player gets.
+        share = mana_rec / mana_spend_ps
+        crippled = starved and share < _LEAST_MANA_SHARE
         sustain_score -= 4.5 if starved else 2.0
         gates.append({
-            "status": "WARN", "category": "Mana Sustain",
+            "status": "FAIL" if crippled else "WARN", "category": "Mana Sustain",
             "message": f"Holding the main skill down spends {mana_spend_ps:.0f} mana per second and {mana_rec:.0f} comes back, so the mana runs out "
-            f"after about {empty_s:.0f} seconds. " + ("Add mana regeneration or leech, a mana flask or a cheaper skill." if starved else "Pause, or use a mana flask."),
+            f"after about {empty_s:.0f} seconds. "
+            + (f"In a long fight it can only be used {share:.0%} of the time, so the damage is about {share:.0%} of the number shown. " if crippled else "")
+            + ("Add mana regeneration or leech, a mana flask or a cheaper skill." if starved else "Pause, or use a mana flask."),
         })
 
     if life_spend_ps > life_rec:
@@ -509,7 +518,10 @@ def audit_build_feel(
     }  # fmt: skip
     weak = [_SCORE_NAMES[k] for k, v in sorted(by_name.items(), key=lambda kv: kv[1]) if v < 5.0]
     # One good average must not hide a weak spot, so a build with one is not graded above B.
-    grade = _grade_from_score(min(overall, 7.3) if weak else overall, fail_cnt)
+    graded = min(overall, 7.3) if weak else overall
+    if any(g["status"] == "FAIL" and g["category"] == "Mana Sustain" for g in gates):
+        graded = min(graded, 6.1)  # the damage it is graded on is not what a long fight gets: C at best
+    grade = _grade_from_score(graded, fail_cnt)
 
     if fail_cnt:
         broken = list(dict.fromkeys(_GATE_NAMES.get(g["category"], g["category"]) for g in gates if g["status"] == "FAIL"))

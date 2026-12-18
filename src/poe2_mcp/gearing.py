@@ -342,7 +342,13 @@ def equip_realistic_gear(
     }
     if skipped:
         out["skipped"] = skipped
-    if int(stats["character"].get("passive_points_used") or 0) < 0.5 * (level - 1):
+    if lost := int(upgrades.BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") or 0):
+        # A live character whose tree did not load in full: its points are spent in the game, not free here.
+        out["do_this_first"] = (
+            f"{lost} passives the character has in the game did not load, so this tree is incomplete and the points are not free. "
+            "Check the tree in the game before trusting attribute-based choices, and do not spend points here."
+        )
+    elif int(stats["character"].get("passive_points_used") or 0) < 0.5 * (level - 1):
         out["do_this_first"] = (
             "Most passive points are unspent. They give the attributes that armour needs, so weak bases were chosen. "
             "Spend the points (spend_passive_points), then run this again with replace=true."
@@ -360,7 +366,15 @@ def equip_realistic_gear(
 _LEAST_GAIN = 0.05  # percent per point; less is noise
 
 
-_FOCUS_TAGS = ("minion", "spell", "attack", "projectile", "melee", "fire", "cold", "lightning", "chaos", "physical", "totem", "trap", "bow", "crossbow", "spear", "mace", "staff", "quarterstaff")
+_FOCUS_TAGS = ("minion", "spell", "attack", "projectile", "melee", "fire", "cold", "lightning", "chaos", "physical", "totem", "trap", "bow", "crossbow", "spear", "mace", "staff", "quarterstaff", "slam", "strike", "warcry", "banner")
+# A granted skill that only works off another kind of skill ("Your Slams Trigger...", "Your placed Banners...").
+# Only where a sentence starts with it: "...Consumed by your Strikes" is a skill the player presses.
+_NEEDS_RE = re.compile(r"(?:^|[.!] )Your (?:placed )?(slam|strike|banner|warcry|totem|curse|minion|spell|trap)s?\b", re.I)
+
+
+def _needs(conn: sqlite3.Connection, skill: str) -> set[str]:
+    row = conn.execute("SELECT description FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill,)).fetchone()
+    return {m.lower() for m in _NEEDS_RE.findall(str(row["description"] if row else ""))}
 
 
 def _focus_words(conn: sqlite3.Connection, skill: str | None) -> set[str]:
@@ -376,14 +390,27 @@ def _focus_words(conn: sqlite3.Connection, skill: str | None) -> set[str]:
     return {t for t in _FOCUS_TAGS if t in tags}
 
 
+def _useless(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) -> bool:
+    """The passive grants a skill that only works off a kind of skill this build does not use."""
+    for line in (str(s) for s in option.get("stats") or []):
+        granted = re.match(r"Grants Skill: (.+)", line.strip(), re.I)
+        if granted and (needs := _needs(conn, granted.group(1).strip())) and not needs & focus:
+            return True
+    return False
+
+
 def _fit(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) -> int:
     """How much a passive speaks to the main skill: a skill it grants counts by that skill's own kind, defence lines not at all."""
     fit = 0
     for line in (str(s) for s in option.get("stats") or []):
         granted = re.match(r"Grants Skill: (.+)", line.strip(), re.I)
         if granted:
-            # A granted skill of another kind is one more button that does nothing for this build.
-            fit += 2 if _focus_words(conn, granted.group(1).strip()) & focus & {"minion", "spell", "attack", "totem", "trap"} else -2
+            skill = granted.group(1).strip()
+            if (needs := _needs(conn, skill)) and not needs & focus:
+                fit -= 3  # it needs a kind of skill the build does not use, so it never does anything
+            else:
+                # A granted skill of another kind is one more button that does nothing for this build.
+                fit += 2 if _focus_words(conn, skill) & focus & {"minion", "spell", "attack", "totem", "trap"} else -2
         elif "taken" not in line.lower():
             fit += sum(line.lower().count(word) for word in focus)
     return fit
@@ -414,6 +441,11 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     """Take the best reachable passive per point again and again until the level's points are used."""
     if goal not in upgrades.GOALS:
         raise ValueError(f"goal is one of {', '.join(upgrades.GOALS)}.")
+    if lost := int(upgrades.BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") or 0):
+        raise ValueError(
+            f"{lost} passives this character has in the game did not load, so its points look free here but are spent in the game. "
+            "Spending them would plan a tree the character cannot have. Check the tree in the game first."
+        )
     first = client.call("get_stats", build_id=build_id)["stats"]
     char = first["character"]
     focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name"))
@@ -451,7 +483,8 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         # Ascendancy points are separate. PoB2 measures some of these passives as 0, but any of them beats an unused point.
         # Among equal gains, the passive that speaks about the main skill's kind wins, and one that only adds a button loses.
         # A gain under the cutoff never wins a tie with one above it, or the loop would stop with a good passive left.
-        best = max(options, key=lambda r: (bool(r["ascendancy"]), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus), r["gain"]))
+        # A passive whose granted skill never fires here loses even when PoB2 counts some gain for it.
+        best = max(options, key=lambda r: (bool(r["ascendancy"]), not _useless(conn, r, focus), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus), r["gain"]))
         if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
             stopped = "no_measured_gain"
             break

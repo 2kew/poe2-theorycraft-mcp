@@ -1031,6 +1031,8 @@ local function _tc_collect_stats_table()
 			gems = g_list,
 			-- PoB2 adds groups like Thorns by itself; their gem has no name and nothing is socketed
 			added_by_pob2 = (#g_list == 1 and g_list[1].name == "" and grp.source ~= nil) or nil,
+			-- An item or passive grants the skill: PoB2 owns the group and remakes it when it is removed.
+			granted = grp.source ~= nil or nil,
 		})
 	end
 
@@ -2357,6 +2359,7 @@ function tc_audit_unparsed_mods()
 			equipped_items = equipped_items,
 			socketed_gems = socketed_gems,
 			enemy_level = build.calcsTab.mainEnv and build.calcsTab.mainEnv.enemyLevel,
+			dual_wielding = (build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.modDB.conditions.DualWielding) and true or false,
 		},
 		stats = _tc_collect_stats_table(),
 	})
@@ -2687,6 +2690,7 @@ function tc_eval_support_candidates(payload_json)
 			local ign = _tc_num(out.IgniteDPS)
 			local pois = _tc_num(out.PoisonDPS)
 			local mana = _tc_num(out.ManaCost)
+			local mana_ps = _tc_cost_per_s(out, "Mana")
 			local sp_unres = _tc_num(out.SpiritUnreserved, _tc_num(out.Spirit))
 
 			local applied = false
@@ -2716,7 +2720,8 @@ function tc_eval_support_candidates(payload_json)
 				delta_ignite_dps = ign - base_ignite,
 				delta_poison_dps = pois - base_poison,
 				mana_cost = mana,
-				delta_mana_cost = mana - base_mana,
+				mana_cost_per_s = mana_ps,
+				delta_mana_cost = mana + mana_ps - base_mana,
 				delta_life_cost = _tc_num(out.LifeCost) + _tc_cost_per_s(out, "Life") - base_life_cost,
 				delta_spirit_reserved = base_spirit_unres - sp_unres,
 			})
@@ -2736,6 +2741,8 @@ function tc_eval_support_candidates(payload_json)
 			total_dps = base_total,
 			full_dps = base_full,
 			mana_cost = base_mana,
+			mana_cost_per_use = _tc_num(base_out.ManaCost),
+			mana_cost_per_s = _tc_cost_per_s(base_out, "Mana"),
 		},
 		removals = removals,
 		results = results,

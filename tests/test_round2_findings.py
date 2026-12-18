@@ -104,7 +104,7 @@ def test_running_dry_in_seconds_fails_the_sustain_check(builds: list[str]) -> No
     stats["offense"].update(mana_cost=60.0, speed=2.0)
     stats["defense"].update(mana_regen=5.0, mana_leech_rate=0.0, mana_unreserved=150.0)
     gate = next(g for g in feel_audit.audit_build_feel(stats, "campaign_late")["gates"] if g["category"] == "Mana Sustain")
-    assert gate["status"] == "WARN" and "runs out" in gate["message"]
+    assert gate["status"] == "FAIL" and "runs out" in gate["message"] and "of the number shown" in gate["message"]
     assert feel_audit.audit_build_feel(stats, "campaign_late")["scores"]["sustain"]["score"] < 5
 
 

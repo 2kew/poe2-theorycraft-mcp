@@ -1017,9 +1017,11 @@ def search_gems(
         where.append("LOWER(g.gem_type) LIKE ?")
         params.append(f"%{gem_type.strip().lower()}%")
     if weapon_type:
-        # Whole names only: "Bow" is not "Crossbow".
-        where.append("INSTR(', ' || LOWER(g.weapon_types) || ',', ', ' || ? || ',') > 0")
-        params.append(weapon_class(weapon_type).lower())
+        # Whole names only: "Bow" is not "Crossbow". "Sword" alone means either hand.
+        plain = weapon_type.strip().lower().removesuffix("s")
+        kinds = [f"one hand {plain}", f"two hand {plain}"] if plain in ("sword", "axe", "mace") else [weapon_class(weapon_type).lower()]
+        where.append("(" + " OR ".join(["INSTR(', ' || LOWER(g.weapon_types) || ',', ', ' || ? || ',') > 0"] * len(kinds)) + ")")
+        params.extend(kinds)
 
     expr = _build_fts_expr(query)
     if expr:
