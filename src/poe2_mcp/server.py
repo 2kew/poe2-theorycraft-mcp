@@ -814,7 +814,21 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
             f"Quote average_damage ({float(off.get('average_damage') or 0):,.0f}) as its damage per use, and make the skill that builds {need} the main one."
         )
         return {"main_skill": None, "damage_per_use": round(float(off.get("average_damage") or 0), 1), "all_skills_together": None, "note": words}
-    return {"main_skill": round(main, 1), "all_skills_together": round(all_skills, 1), "note": words}
+    trap_cd = float(off.get("trap_cooldown") or 0)
+    if trap_cd > 0:
+        uses = int(off.get("stored_uses") or 1)
+        words += (
+            f" {name} has a {trap_cd:g} s cooldown, so combined_dps counts one throw every {trap_cd:g} s, not the throwing speed."
+            + (f" It holds {uses} uses: the first {uses} can be thrown at once for a burst of about {uses} x average_damage." if uses > 1 else "")
+        )
+    totems = float(off.get("totems_allowed") or 0)
+    if totems > 1:
+        hits = float(off.get("total_dps") or 0)
+        words += (
+            f" combined_dps is one totem's hits ({hits:,.0f}) plus ailments as PoB2 counts them. Up to {totems:.0f} can be placed at once, "
+            f"so with all of them on the same enemies it is about {main + hits * (totems - 1):,.0f}. Say which one you quote."
+        )
+    return {"main_skill": round(main, 1), "all_skills_together": round(all_skills, 1), "note": words, **({"totems_allowed": int(totems)} if totems > 1 else {})}
 
 
 @mcp.tool()
@@ -882,13 +896,15 @@ def rank_main_skills(
     ascendancy: str | None = None,
     weapon_type: str | None = None,
     top: int = 12,
+    kind: str | None = None,
 ) -> dict[str, Any]:
     """Which skills are strong at this level? Measures every skill gem the character can already use, each with a fitting weapon.
 
     Use it before choosing a main skill, above all for leveling: many skills that are good later do almost no damage early on.
-    `weapon_type` limits it, e.g. 'Bow' or 'Quarterstaff'. It takes about half a minute."""
+    `weapon_type` limits it, e.g. 'Bow' or 'Quarterstaff'. `kind` limits it to one kind of skill: trap, totem, minion, spell,
+    attack, projectile, melee, slam, strike, channelling, warcry or grenade. It takes about half a minute."""
     with _conn() as conn:
-        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top)
+        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind)
 
 
 @mcp.tool()

@@ -58,6 +58,7 @@ _RESOURCES = {"glory": "Glory", "frenzy_charges": "Frenzy Charges", "power_charg
 def _needs_resource(stats_text: str) -> str | None:
     found = re.search(r"active_skill_requires_X_(\w+)", stats_text or "")
     return _RESOURCES.get(found.group(1), found.group(1).replace("_", " ")) if found else None
+_KINDS = {"trap", "totem", "minion", "spell", "attack", "projectile", "melee", "slam", "strike", "channelling", "warcry", "grenade"}
 _STYLE_TAGS = {"area", "chaining", "projectile", "melee", "slam", "strike", "channelling", "payoff", "combo", "totem", "trap", "duration", "fire", "cold", "lightning", "chaos", "physical", "cooldown"}
 
 
@@ -124,7 +125,8 @@ def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, An
             f"{row['name']} can first be used at level {need}, and this stage is level {level}. Use another skill for this stage "
             f"(rank_main_skills lists the strongest at level {level}) and switch to {row['name']} in a later one."
         )
-    return {"name": row["name"], "weapon_types": [w for w in str(row["weapon_types"] or "").split(", ") if w and w != "None"], "minion": row["gem_type"] == "Minion"}
+    return {"name": row["name"], "weapon_types": [w for w in str(row["weapon_types"] or "").split(", ") if w and w != "None"], "minion": row["gem_type"] == "Minion",
+            "attack": row["gem_type"] == "Attack"}  # fmt: skip
 
 
 def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], weapon_type: str | None, level: int, price: str, stage: str) -> str | None:
@@ -135,6 +137,11 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
         if kinds and wanted not in kinds:
             raise ValueError(f"{skill['name']} cannot be used with a {wanted}. It works with: {', '.join(kinds)}.")
         kinds = [wanted]
+    if not kinds and skill.get("attack"):
+        # An attack that names no weapon (a trap, for example) uses the weapon's damage: the class's usual weapon, else any.
+        cls = str((client.call("get_stats", build_id=build_id)["stats"].get("character") or {}).get("class_name") or "")
+        kinds = list(_USUAL_WEAPONS.get(cls.title(), ())) or [k for k in gearing.WEAPON_KINDS if k not in ("Wand", "Sceptre")]
+        kinds = [k for k in kinds if k not in ("Wand", "Sceptre")] or [k for k in gearing.WEAPON_KINDS if k not in ("Wand", "Sceptre")]
     if kinds:
         base = gearing.best_weapon_base(client, conn, build_id, kinds)
         if base is None:
@@ -386,22 +393,30 @@ def _add_curse(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
     if not names:
         return None
     base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
-    best: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+    found: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
     try:
         index: int | None = None
         for name in names:
             gem_level, row, index = _fit_gem(client, work, index, name, level)
-            gem = {"name": name, "level": gem_level}
             gain = upgrades._pct(row["dps"], base["dps"])
-            if gem_level is not None and gain >= _CURSE_GAIN and (best is None or gain > best[0]):
-                best = (gain, gem, row)
+            if gem_level is not None and gain >= _CURSE_GAIN:
+                found.append((gain, {"name": name, "level": gem_level}, row))
     finally:
         client.call("delete_session", build_id=work)
+    best = None
+    # A low gem level of some curses cannot affect enemies above a level, and PoB2 counts it anyway, so check before keeping one.
+    for candidate in sorted(found, key=lambda f: -f[0]):
+        client.call("set_skill_group", build_id=build_id, group_index=None, gems=[candidate[1]], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
+        _reselect(client, build_id, main_index)
+        useless = damage_coverage.for_build(client, build_id).get("counted_but_has_no_effect") or []
+        if not any(str(line).startswith(candidate[1]["name"] + " ") for line in useless):
+            best = candidate
+            break
+        client.call("remove_skill_group", build_id=build_id, group_index=_index_of(client, build_id, candidate[1]["name"]))
+        _reselect(client, build_id, main_index)
     if best is None:
         return None
-    client.call("set_skill_group", build_id=build_id, group_index=None, gems=[best[1]], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
-    _reselect(client, build_id, main_index)
     return {"supports": [], "role": "Curse", "skill": best[1]["name"], "gem_level": best[1]["level"], "spirit": 0, "damage_pct": round(best[0], 1), "toughness_pct": 0.0,
             "note": "Cast it on rare monsters and bosses before attacking; packs die without it. Put it in the bossing rotation."}
 
@@ -595,9 +610,15 @@ def _class_of(conn: sqlite3.Connection, base: str) -> str:
 
 
 def rank_main_skills(
-    client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, ascendancy: str | None = None, weapon_type: str | None = None, top: int = 12
+    client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, ascendancy: str | None = None, weapon_type: str | None = None, top: int = 12,
+    kind: str | None = None,
 ) -> dict[str, Any]:
     """Every skill a character of this level can use, measured alone with a plain weapon of its level."""
+    if weapon_type and weapon_type.strip().lower().rstrip("s") in _KINDS and not kind:
+        kind, weapon_type = weapon_type, None  # traps and totems are a kind of skill, not a weapon
+    only = kind.strip().lower().rstrip("s") if kind else None
+    if only and only not in _KINDS:
+        raise ValueError(f"kind is one of: {', '.join(sorted(_KINDS))}.")
     wanted = db.weapon_class(weapon_type) if weapon_type else None
     build_id = client.call("create_build", class_name=class_name, ascendancy=ascendancy, level=level, name="Skill comparison", build_id=None, config=profiles.campaign_state(level)[1])["build_id"]
     rows: list[dict[str, Any]] = []
@@ -621,18 +642,29 @@ def rank_main_skills(
             bases["Sceptre"] = _typical_weapon(conn, sceptre["name"], level)
         usual = set(gearing._CLASS_ATTRIBUTES.get(class_name.strip().title(), ("str", "dex", "int")))
         gems = conn.execute(
-            "SELECT name, weapon_types, gem_type, tags_json, description, stats_text FROM gems WHERE (gem_type IN ('Attack', 'Spell') AND spirit_cost = 0 OR gem_type = 'Minion') "
-            "AND availability = 'craftable' AND unique_triggered = 0 ORDER BY name"  # draft_stage takes only gems a player can cut
+            "SELECT name, weapon_types, gem_type, tags_json, description, stats_text FROM gems WHERE (gem_type IN ('Attack', 'Spell') AND spirit_cost = 0 OR gem_type IN ('Minion', 'Warcry') "
+            "OR gem_type = 'Totem' AND tags_json NOT LIKE '%\"meta\"%') AND availability = 'craftable' AND unique_triggered = 0 ORDER BY name"  # draft_stage takes only gems a player can cut
         ).fetchall()
         index: int | None = None
         for gem in gems:
             kinds = [w for w in str(gem["weapon_types"] or "").split(", ") if w in bases]
             if gem["gem_type"] == "Minion" and not kinds and "Sceptre" in bases:
                 kinds = ["Sceptre"]  # minions are measured with a sceptre, so a Sceptre filter keeps them
+            if gem["gem_type"] == "Attack" and not gem["weapon_types"]:
+                # An attack that names no weapon (traps, for example) still uses the weapon's damage, so every weapon kind is tried.
+                usable = [k for k in bases if k not in ("Wand", "Sceptre")]
+                kinds = [k for k in usual_weapons if k in usable] or usable
+                if wanted in usable and wanted not in kinds:
+                    kinds.append(wanted)
             if progression_validation.best_gem_level(gem["name"], level) is None or (gem["weapon_types"] and not kinds) or (wanted and wanted not in kinds):
                 continue
             tags = json.loads(gem["tags_json"])
-            if not wanted and not {a for a, word in _ATTRIBUTE_TAGS.items() if word in tags} <= usual:
+            if only and only not in tags and only != str(gem["gem_type"]).lower():
+                continue
+            # A warcry is pressed now and then to empower the main skill; it is not one itself. A minion with a warcry command is still a minion.
+            if (gem["gem_type"] == "Warcry" or "warcry" in tags and gem["gem_type"] != "Minion") and only != "warcry":
+                continue
+            if not wanted and not only and not {a for a, word in _ATTRIBUTE_TAGS.items() if word in tags} <= usual:
                 continue  # its attribute requirement would cost this class far too much
             stats = _set_skill(client, build_id, index, [gem["name"]], level)
             index = index or stats.get("group_index") or 1
@@ -670,7 +702,7 @@ def rank_main_skills(
         client.call("delete_session", build_id=build_id)
     rows.sort(key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), -r["damage"]))  # what the character cannot use yet comes last
     others: list[dict[str, Any]] = []
-    if not wanted and usual_weapons:
+    if not wanted and not only and usual_weapons:
         # Minions and skills that need no weapon suit every class.
         others = [r for r in rows if r["weapon"] not in usual_weapons and r["weapon"] != "any" and not r.get("minions")]
         rows = [r for r in rows if r["weapon"] in usual_weapons or r["weapon"] == "any" or r.get("minions")]
@@ -682,13 +714,17 @@ def rank_main_skills(
         **({"with_weapons_unusual_for_the_class": others[:6]} if others else {}),
         **({"ascendancies_to_choose_from": _ascendancies(conn, class_name)} if level >= _ASCENDANCY_FROM_LEVEL and not ascendancy else {}),
         "not_measurable": unmeasured,
-        "not_ranked": [f"{k}: made by using {v} on a monster, so its strength depends on the monster chosen in PoB2." for k, v in _BOUND_MINIONS.items()],
+        "not_ranked": [
+            *(f"{k}: made by using {v} on a monster, so its strength depends on the monster chosen in PoB2." for k, v in _BOUND_MINIONS.items()),
+            *(f"{r['name']}: a totem that uses a skill socketed with it. Put both gems in one group with set_skill_setup to measure them together."
+              for r in conn.execute("SELECT DISTINCT name FROM gems WHERE gem_type = 'Totem' AND availability = 'craftable' AND tags_json LIKE '%\"meta\"%' ORDER BY name")),
+        ],  # fmt: skip
         "how_to_read": (
             "Damage of the skill alone against one target, with an ordinary rare weapon of this level and no supports, so only the order means something. Skills that hit an area "
             "(`area`, `chaining`, `projectile`) clear packs better than the number says. `needs_setup`: a corpse, a frozen enemy or a built-up Combo has to be there first, so it is weaker in practice and not a first choice for a new player. "
             "`attributes_missing`: the character lacks these attributes (or `spirit`) for the gem and weapon at this level, so it comes after the others: "
             "a minion that needs more Spirit than the character has switches off. `minions`: the number is the minions' damage before any minion passive or support, "
-            "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `needs_resource`: the skill can only be used once another skill has built this up (Glory, Frenzy Charges), but PoB2 counts it used back to back, so it is a finisher for another main skill, never the main skill itself: these come after the others. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
+            "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `needs_resource`: the skill can only be used once another skill has built this up (Glory, Frenzy Charges), but PoB2 counts it used back to back, so it is a finisher for another main skill, never the main skill itself: these come after the others. `totem` in tags: a totem or ballista does the attacking once placed, and the number is what the totems deal. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
             "Pick one that is in the upper half and fun, then run draft_stage with it."
         ),
     }

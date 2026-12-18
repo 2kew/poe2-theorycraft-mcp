@@ -40,7 +40,7 @@ A guide shows what to press while mapping and on bosses, the passive tree step b
 
 Reading your character uses Path of Building's own sign-in on the official website. Never paste a password, cookie or token into a chat.
 
-**How far to trust it.** Damage numbers are Path of Building calculations plus labelled estimates for things it does not model. They are good for comparing two choices and are not a promise of what you will see in the game. A weaker AI model can still make mistakes, so use the strongest one you have for a full guide.
+**How far to trust it.** Damage numbers are Path of Building calculations plus labelled estimates for things it does not model. They are good for comparing two choices and are not a promise of what you will see in the game. Traps are counted once per cooldown, and their poison, ignite and bleed are scaled to match, which is close but not exact. Totems show one totem's damage, with a note that estimates the total when you can place more than one. A weaker AI model can still make mistakes, so use the strongest one you have for a full guide.
 
 ## What it can do
 

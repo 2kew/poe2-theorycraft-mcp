@@ -318,3 +318,48 @@ def test_a_draft_says_how_to_play_its_timed_buffs_and_skips_skills_that_stay() -
     assert "corpse" in zombie["mapping"][0]["detail"] and zombie["bossing"]
     cry, cry_upkeep = drafting._rotation(db.connect_db(), {"stage_id": "s", "skills": [skill("Infernal Cry", "Main")]}, False)
     assert [u["mechanic"] for u in cry_upkeep] == ["Infernal Cry"]
+
+
+def test_a_totem_is_measured_by_the_skill_it_uses_not_the_one_that_places_it(builds: list[str]) -> None:
+    client = get_pob_client()
+    bid = _new(builds, "Warrior", level=40)
+    # Chosen before any weapon is equipped, when nothing deals damage yet.
+    server.set_skill_setup(bid, [{"name": "Shockwave Totem", "level": 10}], group_index=None, set_as_main=True)
+    main = next(g for g in client.call("get_stats", build_id=bid)["stats"]["skills"] if g.get("is_main"))
+    assert main["main_active_skill"] == 2
+    server.equip_item(bid, "Weapon 1", raw_text="Rarity: RARE\nTest\nMarauding Mace\nAdds 20 to 30 Physical Damage")
+    stats = client.call("get_stats", build_id=bid)["stats"]
+    assert stats["offense"]["main_skill_name"] == "Shockwave Slam" and stats["offense"]["combined_dps"] > 0
+    assert stats["offense"]["totems_allowed"] == 1
+    # 1 is every caller's default, so it means "no choice"; a later index chosen by the caller stays.
+    client.call("set_skill_group", build_id=bid, group_index=main["index"], gems=[{"name": "Fire Trap", "level": 10}], label="",
+                set_as_main=True, include_in_full_dps=False, main_active_skill=2)
+    assert client.call("get_stats", build_id=bid)["stats"]["skills"][main["index"] - 1]["main_active_skill"] == 2
+    client.call("set_skill_group", build_id=bid, group_index=main["index"], gems=[{"name": "Shockwave Totem", "level": 10}], label="",
+                set_as_main=True, include_in_full_dps=False, main_active_skill=1)
+    # PoB2 shows one totem; the quote says how many can be out, counting the gem's own one.
+    assert "totems_allowed" not in server.get_build_stats(bid)["dps_to_quote"]
+    server.equip_item(bid, "Amulet", raw_text="Rarity: RARE\nTest\nCrimson Amulet\n+1 to maximum number of Summoned Totems", simulation_only=True)
+    quote = server.get_build_stats(bid)["dps_to_quote"]
+    assert quote["totems_allowed"] == 2 and "one totem" in quote["note"]
+
+
+def test_a_trap_is_counted_once_per_cooldown_not_at_throwing_speed(builds: list[str]) -> None:
+    client = get_pob_client()
+    bid = _new(builds, "Mercenary", level=40)
+    server.equip_item(bid, "Weapon 1", raw_text="Rarity: RARE\nTest\nTaut Crossbow\nAdds 10 to 20 Physical Damage")
+    server.set_skill_setup(bid, [{"name": "Fire Trap", "level": 12}], group_index=None, set_as_main=True)
+    res = server.get_build_stats(bid)
+    off = res["stats"]["offense"]
+    assert off["trap_cooldown"] == 6 and off["stored_uses"] == 2
+    hits_per_second = off["average_damage"] / off["trap_cooldown"]
+    assert hits_per_second * 0.95 <= off["total_dps"] <= hits_per_second * 1.05
+    assert hits_per_second <= off["combined_dps"] <= hits_per_second + off["total_dot_dps"] + 1
+    assert "6 s cooldown" in res["dps_to_quote"]["note"]
+    # Ticked for Full DPS while another skill is selected, it adds the same capped hits.
+    trap = next(g for g in res["stats"]["skills"] if g.get("is_main"))
+    client.call("set_skill_group", build_id=bid, group_index=trap["index"], only_full_dps=True)
+    server.set_skill_setup(bid, [{"name": "Explosive Grenade", "level": 12}], group_index=None, set_as_main=True)
+    full = client.call("get_stats", build_id=bid)["stats"]["offense"]["full_dps_breakdown"]
+    row = next(e for e in full if e.get("name") == "Fire Trap")
+    assert row["dps"] <= hits_per_second * 1.05

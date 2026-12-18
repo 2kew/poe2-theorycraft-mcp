@@ -378,6 +378,59 @@ local function _tc_minion_count()
 end
 
 -- Skills such as Worldcutter: hold the button to add stages, release to hit. PoB2 counts quick uses at its attack speed.
+-- How many totems the main skill can have out. PoB2 leaves the totem gem's own base out of ActiveTotemLimit
+-- when the damage comes from the skill the totem uses (it adds it only for Spell Totem), so it is added here.
+local function _tc_totems_allowed(out)
+	local grp = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+	local list = grp and grp.displaySkillList
+	local act = list and list[grp.mainActiveSkill or 1]
+	local placer = list and list[1]
+	local function effect_of(a)
+		return a and a.activeEffect and a.activeEffect.grantedEffect
+	end
+	local main_effect, placer_effect = effect_of(act), effect_of(placer)
+	-- The skill's own types at run time: a support such as Spell Totem adds UsedByTotem there, not to the gem's data.
+	local main_types = (act and act.skillTypes) or (main_effect and main_effect.skillTypes) or {}
+	if not main_types[SkillType.UsedByTotem] then
+		return nil
+	end
+	local reported = _tc_num(out.ActiveTotemLimit)
+	for _, eff in ipairs((act and act.effectList) or {}) do
+		if eff.grantedEffect and eff.grantedEffect.id == "SupportMetaTotemSpellTotemPlayer" then
+			return reported > 0 and reported or nil
+		end
+	end
+	if not (placer ~= act and placer_effect and placer_effect.skillTypes and placer_effect.skillTypes[SkillType.SummonsTotem]) then
+		return reported > 0 and reported or nil
+	end
+	-- The placer's own limit at its level and quality, the way PoB2 reads it for Spell Totem.
+	-- On most totems the extra totem is an alternate quality, which counts only with Gemling quality.
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local alt = env and env.useAltGemQualityStats or false
+	local base = 0
+	local ok, stats = pcall(calcLib.buildSkillInstanceStats, placer.activeEffect, placer_effect, (placer_effect.statSets or {})[1], alt)
+	if ok and type(stats) == "table" then
+		base = _tc_num(stats.base_number_of_totems_allowed)
+	end
+	if base <= 0 then
+		for _, set in ipairs(placer_effect.statSets or {}) do
+			for _, st in ipairs(set.constantStats or {}) do
+				if st[1] == "base_number_of_totems_allowed" then base = math.max(base, _tc_num(st[2])) end
+			end
+		end
+	end
+	local list_ = act.skillModList
+	if not list_ then
+		return (reported + base) > 0 and (reported + base) or nil
+	end
+	local cfg = act.skillCfg
+	local override = list_:Override(cfg, "ActiveTotemLimit", "ActiveBallistaLimit")
+	if override then return override end
+	-- Added before the "more" and "doubled" limit modifiers, as the game does.
+	local total = (list_:Sum("BASE", cfg, "ActiveTotemLimit", "ActiveBallistaLimit") + base) * calcLib.mod(list_, cfg, "ActiveTotemLimit")
+	return total > 0 and math.floor(total + 1e-9) or nil
+end
+
 local function _tc_charged_in_stages()
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local skill = env and env.player and env.player.mainSkill
@@ -455,8 +508,65 @@ end
 -- Rain of Arrows, Firestorm and Ball Lightning keep hitting after the button press, and PoB2 counts those hits as if they
 -- never stopped. With a cooldown (Hourglass) they do stop. This is the part of the time in which the skill really hits.
 -- The second value is true when the length of one use is not known and the skill's base use time stands in for it.
+-- A trap is two skills in PoB2: throwing it, which has the cooldown, and the hidden explosion, which has the damage.
+-- PoB2 counts the explosion at full throwing speed, as if there were no cooldown. Returns the throw's cooldown and stored uses.
+local function _tc_trap_throw(skill)
+	local env = build and build.calcsTab and build.calcsTab.mainEnv
+	skill = skill or (env and env.player and env.player.mainSkill)
+	if not (skill and skill.skillTypes and skill.skillTypes[SkillType.TriggeredByTrap]) then return 0, nil end
+	local actor = skill.actor or (env and env.player)
+	local src = skill.activeEffect and skill.activeEffect.srcInstance
+	for _, other in ipairs((actor and actor.activeSkillList) or {}) do
+		if other ~= skill and other.socketGroup == skill.socketGroup and other.skillTypes and other.skillTypes[SkillType.ThrowsTrap]
+			and (not src or (other.activeEffect and other.activeEffect.srcInstance == src))
+			and other.skillData and _tc_num(other.skillData.cooldown) > 0 then
+			-- PoB2 leaves the trap keyword off the throw, so "cooldown recovery for traps" would not count without it.
+			local cfg = copyTable(other.skillCfg or {}, true)
+			cfg.keywordFlags = (OR64 or bit.bor)(cfg.keywordFlags or 0, KeywordFlag.Trap)
+			local cooldown, extra = _tc_num(other.skillData.cooldown), 0
+			if other.skillModList then
+				extra = other.skillModList:Sum("BASE", cfg, "AdditionalCooldownUses")
+				if type(calcSkillCooldown) == "function" then
+					-- PoB2's own rule: flat changes, overrides and server-tick rounding as well as recovery speed.
+					local ok, value = pcall(calcSkillCooldown, other.skillModList, cfg, other.skillData)
+					if ok and tonumber(value) then cooldown = tonumber(value) end
+				else
+					cooldown = cooldown / math.max(calcLib.mod(other.skillModList, cfg, "CooldownRecovery"), 0.01)
+				end
+			end
+			local uses = _tc_num(other.skillData.storedUses, 1) + _tc_num(extra)
+			return cooldown, uses
+		end
+	end
+	return 0, nil
+end
+
+-- What a trap's cooldown leaves of its damage: the share of hits, and the ailment damage per second it takes away.
+-- Poison stacks per hit, so it falls with the hits. Ignite and bleed do not stack: they stay up for their duration out of each cooldown.
+-- A calculation stamps its own trap timing on its output (see the perform wrapper), so gear comparisons use theirs.
+local function _tc_trap_share(out, skill)
+	local cd = out.TcTrapCooldown
+	if cd == nil then cd = _tc_trap_throw(skill) end
+	local uses = _tc_num(out.Speed)
+	if _tc_num(cd) <= 0 or uses * cd <= 1 then return 1, 0 end
+	local share = 1 / (uses * cd)
+	local lost = _tc_num(out.TotalPoisonDPS or out.PoisonDPS) * (1 - share)
+	for _, ailment in ipairs({ "Ignite", "Bleed" }) do
+		local dps = _tc_num(out["Total" .. ailment .. "DPS"] or out[ailment .. "DPS"])
+		local seconds = _tc_num(out[ailment .. "Duration"])
+		local up = seconds > 0 and math.min(1, seconds / cd) or share
+		lost = lost + dps * (1 - up)
+	end
+	return share, lost
+end
+
 local function _tc_time_hitting(out, skill)
 	local uses = _tc_num(out.Speed)
+	-- Other skills with a cooldown are held to one use per cooldown; a trap's explosion is held to the same here.
+	local trap = _tc_trap_share(out, skill)
+	if trap < 1 then
+		return trap, false
+	end
 	if _tc_num(out.Cooldown) <= 0 or uses <= 0 or _tc_num(out.HitSpeed) <= uses * 1.01 then return 1, false end
 	local env = build and build.calcsTab and build.calcsTab.mainEnv
 	skill = skill or (env and env.player and env.player.mainSkill)
@@ -503,14 +613,36 @@ local function _tc_install_full_dps_fix()
 	local perform = calcs.perform
 	calcs._tc_perform_wrap = function(env, ...)
 		local a, b, c = perform(env, ...)
+		local skill = env and env.player and env.player.mainSkill
+		if skill and env.player.output then
+			-- Every calculation, including a comparison with other gear, keeps its own trap timing.
+			local cd, uses = _tc_trap_throw(skill)
+			env.player.output.TcTrapCooldown = cd
+			env.player.output.TcTrapUses = uses
+		end
 		local out = calcs._tc_full_pass > 0 and env and env.player and env.player.output
 		if out then
-			local share = _tc_time_hitting(out, env.player.mainSkill)
+			-- Full DPS adds up these fields per skill, so they are corrected in place, in their own units.
+			local share = _tc_time_hitting(out, skill)
 			if share < 1 then
-				local lost = (_tc_num(out.TotalDPS) + _tc_num(out.ImpaleDPS)) * (1 - share)
+				local average = skill and skill.skillData and skill.skillData.showAverage
+				local impale_per_second = _tc_num(out.ImpaleDPS) * (average and _tc_num(out.HitSpeed or out.Speed) or 1)
+				local lost = (_tc_num(out.TotalDPS) + impale_per_second) * (1 - share)
 				out.TotalDPS = _tc_num(out.TotalDPS) * share
-				out.ImpaleDPS = out.ImpaleDPS and _tc_num(out.ImpaleDPS) * share or nil
-				out.CombinedDPS = math.max(0, _tc_num(out.CombinedDPS) - lost)
+				-- Full DPS adds ImpaleDPS as damage per second, so a skill shown per use gives it per second here.
+				out.ImpaleDPS = out.ImpaleDPS and impale_per_second * share or nil
+				if not average then
+					out.CombinedDPS = math.max(0, _tc_num(out.CombinedDPS) - lost)
+				end
+			end
+			local trap, _ = _tc_trap_share(out, skill)
+			if trap < 1 then
+				out.PoisonDPS = out.PoisonDPS and _tc_num(out.PoisonDPS) * trap or nil
+				for _, ailment in ipairs({ "Ignite", "Bleed" }) do
+					local seconds = _tc_num(out[ailment .. "Duration"])
+					local up = seconds > 0 and math.min(1, seconds / _tc_num(out.TcTrapCooldown)) or trap
+					out[ailment .. "DPS"] = out[ailment .. "DPS"] and _tc_num(out[ailment .. "DPS"]) * up or nil
+				end
 			end
 		end
 		return a, b, c
@@ -524,7 +656,8 @@ local function _tc_full_dps(out)
 end
 
 local function _tc_combined_dps(out)
-	local combined = math.max(0, _tc_num(out.CombinedDPS) - _tc_hits_lost(out))
+	local _, ailments_lost = _tc_trap_share(out)
+	local combined = math.max(0, _tc_num(out.CombinedDPS) - _tc_hits_lost(out) - ailments_lost)
 	if combined <= 0 and out.Minion then -- the skill's damage is its minions'
 		return _tc_num(out.Minion.CombinedDPS) * _tc_minion_count()
 	end
@@ -533,12 +666,15 @@ local function _tc_combined_dps(out)
 	end
 	local impale = _tc_num(out.ImpaleDPS)
 	local per_use = _tc_num(out.AverageDamage) + impale
-	local per_second = _tc_num(out.TotalDPS) + impale * _tc_num(out.HitSpeed or out.Speed) + _tc_num(out.TotalDotDPS)
+	-- Here CombinedDPS is damage per use, so the share of time the skill can really be used applies to the per-second hits.
+	local share = _tc_time_hitting(out)
+	local raw = _tc_num(out.CombinedDPS)
+	local per_second = (_tc_num(out.TotalDPS) + impale * _tc_num(out.HitSpeed or out.Speed)) * share + math.max(0, _tc_num(out.TotalDotDPS) - ailments_lost)
 	if per_second <= 0 then
 		return combined
 	end
 	-- CombinedDPS / per_use is the culling and reservation multiplier PoB2 applied.
-	return per_second * ((per_use > 0 and combined > 0) and combined / per_use or 1)
+	return per_second * ((per_use > 0 and raw > 0) and raw / per_use or 1)
 end
 
 -- PoB2 only fills <res>LeechGainPerHit for those skills, but it still works out the per-second parts.
@@ -1036,6 +1172,10 @@ local function _tc_collect_stats_table()
 			usage_limits = #usage_limits > 0 and usage_limits or nil,
 			shows_average_damage = _tc_shows_average(),
 			charged_in_stages = _tc_charged_in_stages(),
+			-- PoB2 shows one totem's damage. With more allowed, the player places them all.
+			totems_allowed = _tc_totems_allowed(out),
+			trap_cooldown = (_tc_num(out.TcTrapCooldown) > 0) and _tc_num(out.TcTrapCooldown) or nil,
+			stored_uses = (_tc_num(out.TcTrapCooldown) > 0) and out.TcTrapUses or nil,
 			enemy = build.configTab and build.configTab.input and build.configTab.input.enemyIsBoss or nil,
 			full_dps = _tc_full_dps(dps_out),
 			full_dps_breakdown = full_dps_breakdown,
@@ -1672,8 +1812,28 @@ function tc_set_skill_group(payload_json)
 			idx = i -- PoB2 can add or drop granted groups while recalculating.
 		end
 	end
+	-- Some gems hold two skills, and the damage is in the second: a totem's first skill only places the totem
+	-- (Shockwave Totem's slam, for example). Then the default (1) becomes the skill the totem uses. Other gems keep their first
+	-- skill: a buff's second skill (Wind Dancer's knockback) deals some damage but is not what the gem is for.
+	local picked_active = nil
+	local list = grp.displaySkillList
+	local function types_of(act)
+		return (act and (act.skillTypes or (act.activeEffect and act.activeEffect.grantedEffect and act.activeEffect.grantedEffect.skillTypes))) or {}
+	end
+	if (tonumber(args.main_active_skill) or 1) == 1 and list and #list > 1 and types_of(list[1])[SkillType.SummonsTotem] then
+		-- Placing the totem does no damage; the skill the totem uses does. Known without a weapon, so it holds before one is equipped.
+		for i = 2, #list do
+			if types_of(list[i])[SkillType.UsedByTotem] then
+				grp.mainActiveSkill = i
+				picked_active = i
+				_tc_flush()
+				break
+			end
+		end
+	end
 	local stats = _tc_collect_stats_table()
 	stats.group_index = idx
+	stats.main_active_skill_picked = picked_active
 	stats.used_granted_group = used_granted_group and true or nil
 	return _tc_ok(stats)
 end
