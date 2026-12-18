@@ -814,7 +814,7 @@ def test_public_run_entrypoint_wiring(tmp_path: Path, monkeypatch: pytest.Monkey
     assert res["ok"] is True
     assert res["build_id"] == "pub_bid_1"
     assert res["character"] == "PublicHero"
-    assert client_calls == [("import_build", {"code_or_xml": sample_xml, "name": "PublicHero"})]
+    assert client_calls == [("import_build", {"code_or_xml": sample_xml, "name": "PublicHero", "keep_unlinked": True})]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only launcher test")

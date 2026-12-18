@@ -317,4 +317,7 @@ def test_evaluate_build_scenarios_and_full_dps_breakdown(pob_client: PoB2Client)
     assert sc["boss_sustained"]["sustained_dps"] < sc["mapping"]["combined_dps"]
     assert sc["ambush_burst"]["stat_set_label"] == "Ambushing"
     assert len(sc["mapping"]["full_dps_breakdown"]) >= 2
-    assert any(p["skill_id"] == "BladeOfNightPlayer" for p in scen["inferred_base_flags"])
+    # PoB2 now writes Blade of Night's attack flags itself; the fallback only fills stat sets left without any.
+    assert isinstance(scen["inferred_base_flags"], list)
+    assert all(p["flags"] and "attack" in p["flags"] for p in scen["inferred_base_flags"])
+    assert sc["mapping"]["combined_dps"] > 0

@@ -36,7 +36,7 @@ def test_a_character_in_an_ended_league_trades_in_standard(monkeypatch: pytest.M
 def test_passives_that_did_not_load_are_reported() -> None:
     notes, warnings = pob_refresh._import_problems({"dropped_passives": {"sent": 152, "missing": 81, "not_in_tree": 1}})
     assert notes["passives_not_loaded"] == {"in_game": 152, "not_loaded": 81, "not_in_current_tree": 1}
-    assert len(warnings) == 1 and "81 of them" in warnings[0] and "no longer exist" in warnings[0]
+    assert len(warnings) == 1 and "81 of them" in warnings[0] and "not in PoB2's passive tree" in warnings[0]
 
 
 def test_a_support_blocked_by_its_own_kind_is_named(conn: sqlite3.Connection) -> None:
@@ -231,3 +231,174 @@ def test_points_are_not_spent_on_a_tree_that_did_not_load(monkeypatch: pytest.Mo
     monkeypatch.setitem(upgrades.BUILD_ORIGIN, "live-2", {"passives_not_loaded": 80})
     with pytest.raises(ValueError, match="80 passives"):
         gearing.spend_passive_points(None, conn, "live-2")  # type: ignore[arg-type]
+
+
+# --- "fix it": the open items after the second review --------------------------------
+
+
+@pytest.fixture(scope="module")
+def runtime() -> Any:
+    from poe2_mcp.pob_worker import PoB2Runtime
+
+    rt = PoB2Runtime()
+    rt.handle("create_build", {"class_name": "Druid", "level": 90, "build_id": "keep"})
+    rt.lua.execute("tc_load_xml(build:SaveDB('code'), 'keep')")  # loading a build installs the rule
+    return rt
+
+
+_FAR = r'''
+local far
+for id, node in pairs(build.spec.nodes) do
+  if node.type == "Notable" and not node.ascendancyName and (node.pathDist or 0) >= 8 and (node.pathDist or 0) < 1000 then far = id break end
+end
+'''
+
+
+_MARKED = r'''
+-- What pob_refresh.lua writes after a live import: the build, with the passives it could not link listed.
+local function marked(ids)
+  local xml = build:SaveDB("code")
+  local decl = xml:match("^<%?xml.-%?>\r?\n?") or ""
+  return decl .. "<!-- tc-keep-unlinked 1:" .. table.concat(ids, ",") .. " -->\n" .. xml:sub(#decl + 1)
+end
+local asc
+for id, node in pairs(build.spec.nodes) do
+  if node.ascendancyName and node.type == "Notable" then asc = id break end
+end
+'''
+
+
+def test_passives_the_game_has_stay_when_pob2_cannot_link_them(runtime: Any) -> None:
+    kept = runtime.lua.execute(_FAR + _MARKED + r'''
+local spec = build.spec
+TC_KEEP_NODES = { [far] = true, [asc] = true }
+spec:ImportFromNodeList(nil, spec.curClassId, 0, 0, { far, asc }, {}, {}, {}, nil)
+TC_KEEP_NODES = nil
+tc_load_xml(marked({ far, asc }), "keep")
+build.spec:BuildAllDependsAndPaths()  -- as after any later change to the tree
+return tostring(far) .. " " .. tostring(build.spec.allocNodes[far] ~= nil) .. " " .. tostring(build.spec.allocNodes[asc] ~= nil)
+''')
+    far, alive, ascendancy = str(kept).split()
+    # The live character's passive stays; an ascendancy passive of another class never does.
+    assert (alive, ascendancy) == ("true", "false")
+    # The worker saves and reloads sessions, and clones through the saved build: the passive goes along.
+    runtime.handle("clone_build", {"source_build_id": "keep", "new_build_id": "keep-copy"})
+    assert runtime.lua.execute(f"return tostring(build.spec.allocNodes[{far}] ~= nil)") == "true"
+    runtime.handle("get_stats", {"build_id": "keep"})
+    # The player (or a tool) can still take it away on purpose.
+    runtime.handle("modify_passives", {"build_id": "keep", "alloc_ids": [], "dealloc_ids": [int(far)], "attr_switches": {}, "weapon_set": 0, "passive_choices": {}})
+    assert runtime.lua.execute(f"return tostring(build.spec.allocNodes[{far}] == nil)") == "true"
+    # A pasted build, with no list from a live import, gets PoB2's own rule: an unlinked passive is dropped.
+    dropped = runtime.lua.execute(_FAR + r'''
+TC_KEEP_NODES = { [far] = true }
+build.spec:ImportFromNodeList(nil, build.spec.curClassId, 0, 0, { far }, {}, {}, {}, nil)
+TC_KEEP_NODES = nil
+tc_load_xml(build:SaveDB("code"), "keep")
+return tostring(build.spec.allocNodes[far] == nil)
+''')
+    assert dropped == "true"
+
+
+def test_only_a_live_refresh_may_keep_unlinked_passives(runtime: Any) -> None:
+    xml_and_far = runtime.lua.execute(_FAR + _MARKED + r'''
+TC_KEEP_NODES = { [far] = true }
+build.spec:ImportFromNodeList(nil, build.spec.curClassId, 0, 0, { far }, {}, {}, {}, nil)
+TC_KEEP_NODES = nil
+return tostring(far) .. "|" .. marked({ far })
+''')
+    far, xml = str(xml_and_far).split("|", 1)
+    alive = f"return tostring(build.spec.allocNodes[{far}] ~= nil)"
+    # A build pasted in with the comment in it gets PoB2's usual rule: the comment is removed first.
+    runtime.handle("import_build", {"code_or_xml": xml, "build_id": "pasted"})
+    assert runtime.lua.execute(alive) == "false"
+    runtime.handle("import_build", {"code_or_xml": xml, "build_id": "live", "keep_unlinked": True})
+    assert runtime.lua.execute(alive) == "true"
+
+
+def test_a_replaced_item_leaves_the_build(runtime: Any, conn: sqlite3.Connection) -> None:
+    count = "local n = 0 for _ in pairs(build.itemsTab.items) do n = n + 1 end return tostring(n)"
+    raw = gearing._plain(conn, "Ring 1", "Iron Ring", 20)
+    runtime.handle("equip_item", {"build_id": "keep", "slot_name": "Ring 1", "raw_text": raw})
+    before = int(runtime.lua.execute(count))
+    runtime.handle("equip_item", {"build_id": "keep", "slot_name": "Ring 1", "raw_text": raw})
+    assert int(runtime.lua.execute(count)) == before
+    runtime.handle("unequip_slot", {"build_id": "keep", "slot_name": "Ring 1"})
+    assert int(runtime.lua.execute(count)) == before - 1
+
+
+class _AttrClient:
+    """Two Attribute passives; the gems need 10 more Intelligence than the character has."""
+
+    def __init__(self) -> None:
+        self.choice = {"1": "str", "2": "dex"}
+
+    def stats(self) -> dict[str, Any]:
+        n = {a: 5 * list(self.choice.values()).count(a) for a in ("str", "dex", "int")}
+        return {"attributes": {"str": 20 + n["str"], "dex": 20 + n["dex"], "int": 10 + n["int"], "req_str": 25, "req_dex": 0, "req_int": 20},
+                "character": {"allocated_node_ids": [1, 2], "class_name": "Duelist"}}  # fmt: skip
+
+    def call(self, cmd: str, **kw: Any) -> dict[str, Any]:
+        if cmd == "modify_passives":
+            self.choice.update(kw["attr_switches"])
+        return {"stats": self.stats()}
+
+
+def test_attributes_still_short_after_the_gear_are_fixed_from_the_passives(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Conn:
+        def execute(self, *_a: Any) -> list[dict[str, int]]:
+            return [{"id": 1}, {"id": 2}]
+
+    client = _AttrClient()
+    assert gearing.settle_attributes(client, Conn(), "b") == 1  # type: ignore[arg-type]
+    # Strength is still needed (25), so the Strength passive stays and the Dexterity one moves to Intelligence.
+    assert client.choice == {"1": "str", "2": "int"}
+
+
+def test_ezomyte_standard_says_what_it_needs(conn: sqlite3.Connection) -> None:
+    from poe2_mcp import drafting
+
+    def detail(*skills: dict[str, Any]) -> str:
+        stage = {"stage_id": "s", "skills": [{"gems": ["Sunder"], "role": "Main"}, *skills]}
+        how, _ = drafting._rotation(conn, stage, False)
+        return next(m["detail"] for m in how["mapping"] if m["skill"] == "Ezomyte Standard")
+
+    banner = {"gems": ["War Banner"], "role": "Buff", "spirit_cost": 30}
+    assert detail({"gems": ["Ezomyte Standard"]}).startswith("Does nothing in this build")
+    assert detail(banner, {"gems": ["Ezomyte Standard"]}).startswith("Does nothing yet: socket a curse")
+    assert "place War Banner" in detail(banner, {"gems": ["Ezomyte Standard", "Enfeeble"]})
+
+
+def test_attribute_settling_never_breaks_a_requirement_already_met() -> None:
+    class Conn:
+        def execute(self, *_a: Any) -> list[dict[str, int]]:
+            return [{"id": 1}]
+
+    class Client(_AttrClient):
+        def stats(self) -> dict[str, Any]:
+            out = super().stats()
+            out["attributes"]["req_str"] = 22  # 25 Strength has, 22 needed; Intelligence is 10 short
+            return out
+
+    client = Client()
+    client.choice = {"1": "str"}
+    # Moving the passive to Intelligence makes the total shortfall smaller (10 to 7), but breaks the Strength requirement.
+    assert gearing.settle_attributes(client, Conn(), "b") == 0  # type: ignore[arg-type]
+    assert client.choice == {"1": "str"}
+
+
+def test_build_kinds_reads_every_enabled_skill_including_curses(conn: sqlite3.Connection) -> None:
+    stats = {"skills": [
+        {"gems": [{"name": "Sunder"}, {"name": "Brutality", "support": True}]},
+        {"gems": [{"name": "Enfeeble"}]},
+        {"enabled": False, "gems": [{"name": "War Banner"}]},
+    ]}  # fmt: skip
+    kinds = gearing.build_kinds(conn, stats)
+    assert "curse" in kinds and "slam" in kinds and "banner" not in kinds
+
+
+def test_a_banner_gets_a_placement_step(conn: sqlite3.Connection) -> None:
+    from poe2_mcp import drafting
+
+    stage = {"stage_id": "s", "skills": [{"gems": ["Sunder"], "role": "Main"}, {"gems": ["War Banner"], "role": "Buff", "spirit_cost": 30}]}
+    how, _ = drafting._rotation(conn, stage, False)
+    assert any(m["skill"] == "War Banner" and "place the banner" in m["detail"] for m in how["mapping"])

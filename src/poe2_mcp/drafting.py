@@ -528,7 +528,9 @@ def _granted_skills(conn: sqlite3.Connection, stats: dict[str, Any], known: list
         if not name or name in known or group.get("is_main") or str(group.get("slot") or "").startswith("Weapon"):
             continue
         row = conn.execute("SELECT description FROM gems WHERE name = ? LIMIT 1", (name,)).fetchone()
-        out.append({"skill": name, "what_it_does": _clip(str(row["description"]), 240) if row else "See the passive or item that grants it."})
+        # Gems socketed into it go along: Ezomyte Standard works only with a curse socketed in it.
+        linked = [str(g.get("name")) for g in (group.get("gems") or [])[1:] if g.get("name") and g.get("enabled") is not False]
+        out.append({"skill": name, "what_it_does": _clip(str(row["description"]), 240) if row else "See the passive or item that grants it.", "linked": linked})
     return out
 
 
@@ -584,7 +586,7 @@ def _guide_stage(
     if any(s.startswith("Concentrated Area") for s in supports):
         skills[0]["notes"] = "Concentrated Area is for bosses: it makes the area smaller. If packs survive at the edges while mapping, take it out."
     skills += [{"label": a["skill"], "gems": [a["skill"]], "role": a.get("role", "Buff"), "weapon_set": "Both", "spirit_cost": a["spirit"], "notes": a["note"]} for a in auras]
-    skills += [{"label": g["skill"], "gems": [g["skill"]], "role": "Buff", "weapon_set": "Both", "notes": f"<replace: when to press it, or that it works on its own. {g['what_it_does']}>"} for g in granted]
+    skills += [{"label": g["skill"], "gems": [g["skill"], *g.get("linked", [])], "role": "Buff", "weapon_set": "Both", "notes": f"<replace: when to press it, or that it works on its own. {g['what_it_does']}>"} for g in granted]
     boss = str(offence.get("enemy") or "None")
     enemy = {"None": "an ordinary monster of this level", "Boss": "a map boss", "Pinnacle": "a pinnacle boss", "Uber": "an uber pinnacle boss"}.get(boss, boss)
     profile = {
@@ -617,6 +619,12 @@ def _guide_stage(
     return out
 
 
+def _tags(conn: sqlite3.Connection, skill: str) -> set[str]:
+    """The gem's tags, lower case ("curse", "banner", "spell"...)."""
+    row = conn.execute("SELECT tags_json FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill,)).fetchone()
+    return {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} if row else set()
+
+
 _TIMED_RE = re.compile(r"\b(?:bone|pain|soul) offering\b|\bblood sacr(?:ifice|ament)\b|\bsigil of power\b|\bwarcry\b|\b\w+ cry\b", re.I)
 _CORPSE_RE = re.compile(r"corpse", re.I)
 
@@ -629,6 +637,11 @@ def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main
     upkeep: list[dict[str, str]] = []
     for s in guide_stage["skills"]:
         name, role = s["gems"][0], str(s.get("role") or "")
+        if "banner" in _tags(conn, name):
+            # It reserves Spirit and builds Glory by itself, but placing the banner is a button press.
+            mapping.append({"skill": name, "detail": "Attack to fill Glory, then place the banner where the big fight is.", "stages": where, "optional": True})
+            bossing.append({"skill": name, "detail": "Place it at the boss as soon as Glory is full.", "stages": where, "optional": True})
+            continue
         if float(s.get("spirit_cost") or 0) > 0:
             continue  # stays on by itself: the rotation must not spend a step on it
         row = conn.execute("SELECT description, tags_json FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (name,)).fetchone()
@@ -640,12 +653,22 @@ def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main
             needs = sorted(gearing._needs(conn, name))
             kinds = " and ".join(n + "s" for n in needs)
             main = guide_stage["skills"][0]["gems"][0] if guide_stage["skills"] else ""
-            has = set().union(*(gearing._focus_words(conn, s["gems"][0]) for s in guide_stage["skills"] if s.get("gems"))) | gearing._focus_words(conn, main)
-            mapping.append({
-                "skill": name, "stages": where, "optional": True,
-                "detail": (f"Does nothing in this build: it only works off {kinds}, and the build uses none." if needs and not set(needs) & has
-                           else f"Nothing to press: it works by itself off your {kinds}." if needs else "Nothing to press: it works by itself."),
-            })  # fmt: skip
+            has = set().union(*(_tags(conn, g) for x in guide_stage["skills"] for g in x.get("gems") or [])) | gearing._focus_words(conn, main)
+            socketed = re.search(r"\bsocketed (curse|spell|mace|fire|cold|lightning) skills?\b", text, re.I)
+            carried = [g for g in s["gems"][1:] if socketed and socketed.group(1).lower() in _tags(conn, g)]
+            banners = [x["gems"][0] for x in guide_stage["skills"] if x.get("gems") and _tags(conn, x["gems"][0]) & {"banner"}]
+            if needs and not set(needs) & has:
+                detail = f"Does nothing in this build: it only works off {kinds}, and the build uses none."
+            elif socketed and not carried:
+                # Ezomyte Standard: the banner carries a curse that has to be socketed into this skill.
+                curses = [x["gems"][0] for x in guide_stage["skills"] if x.get("gems") and "curse" in _tags(conn, x["gems"][0])]
+                detail = (f"Does nothing yet: socket a {socketed.group(1).lower()} gem into it"
+                          + (f" (for example {curses[0]})" if curses else "") + f", and it works off your {kinds}.")
+            elif "banner" in needs and banners:
+                detail = f"Nothing to press: it works off your placed banners. Attack to fill Glory, then place {' or '.join(banners)}."
+            else:
+                detail = f"Nothing to press: it works by itself off your {kinds}." if needs else "Nothing to press: it works by itself."
+            mapping.append({"skill": name, "stages": where, "optional": True, "detail": detail})
             continue
         if persistent and role != "Main":
             # A minion that stays, such as one a passive grants for no Spirit: nothing to press in a fight.
@@ -961,6 +984,7 @@ def draft_stage(
         index = _index_of(client, build_id, skill["name"])
     if swapped := _save_mana(client, conn, build_id, index, skill["name"], supports, level):
         notes.append(swapped)
+    gearing.settle_attributes(client, conn, build_id)
     anoint: dict[str, Any] | None = None
     if level >= 65 and price != "cheap":
         options = upgrades.anoint_upgrades(client, conn, build_id, "balanced", top=1)["upgrades"]

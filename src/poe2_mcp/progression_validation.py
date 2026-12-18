@@ -319,8 +319,12 @@ def _load_game_data(db_path: Path, src: Path, _mtimes: tuple[int, ...]) -> _Game
                     extra[int(nid)] = max(granted)
                 if re.search(r"\b(?:grants?|triggers?|casts?)\b", stats or "", re.I):
                     grants[int(nid)] = stats.lower()
-            for nid, name, options in conn.execute("SELECT id, name, options_json FROM passives WHERE is_notable = 1 AND options_json IS NOT NULL"):
+            for nid, name, options, stats in conn.execute(
+                "SELECT id, name, options_json, stats_text FROM passives WHERE is_notable = 1 AND options_json IS NOT NULL"
+            ):
                 versions = {k.lower(): (v.get("name") or name, "; ".join(v.get("stats") or [])) for k, v in (json.loads(options) or {}).items() if isinstance(v, dict)}
+                # Classes without their own version see the node's own name and stats. Newer trees leave that default out of the options.
+                versions[""] = (name, "; ".join(line.strip() for line in (stats or "").splitlines() if line.strip()))
                 class_nodes[int(nid)] = (name, versions)
         except sqlite3.Error:
             pass  # An index from an older schema: the affected checks report missing data instead.
@@ -693,11 +697,12 @@ class _Validator:
     def check_passive_names(self, spec: BuildGuideSpec, allocated: set[int]) -> None:
         """Some passives have another name and other stats for each class, so the default name cannot be found in game."""
         keys = [k.strip().lower() for k in (spec.ascendancy, spec.base_class) if k]
+        if not keys:
+            return
         own: dict[int, tuple[str, str]] = {}
         for nid, (_, versions) in self.data.class_nodes.items():
-            key = next((k for k in keys if k in versions), None)
-            if key:
-                own[nid] = versions[key]
+            key = next((k for k in keys if k in versions), "")
+            own[nid] = versions[key]
         available = {name for nid, name in self.data.passive_names.items() if nid not in own} | {name for name, _ in own.values()}
         available |= {g.name for g in self.data.gems_by_name.values()}
         wrong: dict[str, int] = {}

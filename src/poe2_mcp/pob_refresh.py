@@ -343,12 +343,20 @@ def _import_problems(raw: Any) -> tuple[dict[str, Any], list[str]]:
     if isinstance(passives, dict) and int(passives.get("missing") or 0) > 0:
         sent, missing, gone = (int(passives.get(k) or 0) for k in ("sent", "missing", "not_in_tree"))
         notes["passives_not_loaded"] = {"in_game": sent, "not_loaded": missing, "not_in_current_tree": gone}
+        if ids := [int(i) for i in passives.get("ids") or [] if str(i).isdigit()]:
+            notes["passives_not_loaded"]["node_ids"] = ids
+        one = missing == 1
         warnings.append(
-            f"The character has {sent} passives allocated in the game, but {missing} of them are not in this build"
-            + (f" ({gone} no longer exist in the current passive tree, so the tree has changed since the character last played)"
-               if gone else "")
-            + ". Every number here, and any count of unspent points, is without them. Tell the player, and ask them to "
+            f"The character has {sent} passives allocated in the game, but {missing} of them {'is' if one else 'are'} not in this build"
+            + (f" ({gone} {'is' if gone == 1 else 'are'} not in PoB2's passive tree, which can lag behind the game's)" if gone else "")
+            + f". Every number here, and any count of unspent points, is without {'it' if one else 'them'}. Tell the player, and ask them to "
             "check the tree in game before acting on passive, attribute or Spirit advice."
+        )
+    if (unconnected := int(raw.get("unconnected_passives") or 0)) > 0:
+        notes["passives_kept_unconnected"] = unconnected
+        warnings.append(
+            f"PoB2's tree cannot link {unconnected} of the character's passives to its start, because the game's tree differs from it. "
+            "They are kept and counted here, as the game has them. The Path of Building app would drop them if this build is opened there."
         )
 
     hands = [h for h in raw.get("empty_main_hands") or [] if isinstance(h, dict) and h.get("set") in (1, 2)]
@@ -1211,7 +1219,7 @@ def _run_impl(
 
     get_client = client_getter or get_pob_client
     try:
-        imported = get_client().call("import_build", code_or_xml=xml_text, name=clean_name)
+        imported = get_client().call("import_build", code_or_xml=xml_text, name=clean_name, keep_unlinked=True)
     except Exception:
         return _error_response(
             "refresh",

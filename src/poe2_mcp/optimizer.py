@@ -736,12 +736,15 @@ def optimize_passives(
         pts = max(1, int(r.get("points_cost") or 1))
         if r.get("ascendancy") and pts > asc_left:
             continue
-        pct_dps = (float(r.get("delta_combined_dps", 0.0)) / base_dps) * 100.0
+        # Damage the main skill can keep up with its mana, as the draft ranks passives; the raw delta stays in the row.
+        kept = r.get("delta_kept_up_dps")
+        kept_base = max(1.0, float(base.get("kept_up_dps") or 0) or base_dps)
+        pct_dps = (float(kept) / kept_base if kept is not None else float(r.get("delta_combined_dps", 0.0)) / base_dps) * 100.0
         pct_ehp = (float(r.get("delta_ehp", 0.0)) / base_ehp) * 100.0
         pct_mhit = (float(r.get("delta_phys_max_hit", 0.0)) / base_mhit) * 100.0
 
         if obj in ("dps", "combined_dps"):
-            score = float(r.get("dps_per_point", 0.0))
+            score = float(r.get("kept_up_per_point", r.get("dps_per_point", 0.0)))
         elif obj == "full_dps":
             score = float(r.get("delta_full_dps", 0.0)) / pts
         elif obj == "ehp":
@@ -767,7 +770,7 @@ def optimize_passives(
     # A passive that wipes out most of the defences is never the first thing to take, whatever the objective.
     enriched.sort(key=lambda x: (x["pct_ehp"] <= -50, -x["score"]))
     unmet = [w for w in stats.get("warnings") or [] if "Unmet " in w]
-    deltas = ("delta_combined_dps", "delta_full_dps", "delta_ehp", "delta_phys_max_hit", "delta_spirit")
+    deltas = ("delta_combined_dps", "delta_kept_up_dps", "delta_full_dps", "delta_ehp", "delta_phys_max_hit", "delta_spirit")
     unmeasured = [r for r in enriched if r["stats"] and not any(abs(float(r.get(k) or 0)) > 0.5 for k in deltas)]
     return {
         "build_id": build_id,
@@ -879,10 +882,13 @@ def rank_uniques_for_slot(
         unmet = [w for w in r.get("warnings") or [] if (m := unmet_re.search(w)) and f"({slot_name})" in w and int(m.group(2)) > already.get(m.group(1), 0)]
         if unmet:
             r = {**r, "cannot_wear_yet": unmet}
-        pct_dps = float(r.get("pct_combined_dps", 0.0))
+        # Damage the main skill can keep up with its mana, as gear and passives are ranked; the raw delta stays in the row.
+        kept = r.get("delta_kept_up_dps")
+        kept_base = float(base.get("kept_up_dps") or 0) or base_dps
+        pct_dps = 100.0 * float(kept) / kept_base if kept is not None else float(r.get("pct_combined_dps", 0.0))
         pct_ehp = (float(r.get("delta_ehp", 0.0)) / base_ehp) * 100.0
         if obj in ("dps", "combined_dps"):
-            score = float(r.get("delta_combined_dps", 0.0))
+            score = float(kept if kept is not None else r.get("delta_combined_dps", 0.0))
         elif obj == "ehp":
             score = float(r.get("delta_ehp", 0.0))
         else:

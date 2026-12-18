@@ -337,7 +337,7 @@ local function installRefreshAddon()
 		if type(passives) ~= "table" or type(spec) ~= "table" or type(spec.allocNodes) ~= "table" then
 			return nil
 		end
-		local sent, missing, gone = 0, 0, 0
+		local sent, missing, gone, ids = 0, 0, 0, {}
 		local function check(id)
 			id = tonumber(id)
 			if not id then return end
@@ -345,13 +345,14 @@ local function installRefreshAddon()
 			if not spec.allocNodes[id] then
 				missing = missing + 1
 				if not (spec.nodes and spec.nodes[id]) then gone = gone + 1 end
+				ids[#ids + 1] = id
 			end
 		end
 		for _, id in ipairs(type(passives.hashes) == "table" and passives.hashes or {}) do check(id) end
 		for _, ids in pairs(type(passives.specialisations) == "table" and passives.specialisations or {}) do
 			for _, id in ipairs(type(ids) == "table" and ids or {}) do check(id) end
 		end
-		return missing > 0 and { sent = sent, missing = missing, not_in_tree = gone } or nil
+		return missing > 0 and { sent = sent, missing = missing, not_in_tree = gone, ids = ids } or nil
 	end
 
 	-- A weapon worn in both sets is sent once, so the other set arrives with an off hand and no main hand. Its attacks
@@ -380,12 +381,49 @@ local function installRefreshAddon()
 		return #empty > 0 and empty or nil
 	end
 
+	-- The game's tree can hold a node PoB2's lacks, and PoB2 then drops every passive beyond it as unconnected: for one
+	-- character 80 of 152. While the tree is rebuilt, the passives the game sent are kept. lua_shims.py has the same code.
+	local function keepGamePassives()
+		local class = common.classes.PassiveSpec
+		if not class or class.tcKeepInstalled then return end
+		class.tcKeepInstalled = true
+		local buildPaths, dealloc = class.BuildAllDependsAndPaths, class.DeallocSingleNode
+		function class:DeallocSingleNode(node)
+			local keep = self.tcBuilding and node and not node.variantRequirement and not node.ascendancyName
+				and ((self.tcKeep or {})[node.id] or (TC_KEEP_NODES or {})[node.id])
+			if keep then return end
+			return dealloc(self, node)
+		end
+		function class:BuildAllDependsAndPaths(...)
+			self.tcBuilding = true
+			local ok, err = pcall(buildPaths, self, ...)
+			self.tcBuilding = nil
+			if not ok then error(err, 0) end
+		end
+	end
+
+	local function sentPassives(charData)
+		local ids, passives = {}, charData.passives
+		if type(passives) ~= "table" then return ids end
+		for _, id in ipairs(type(passives.hashes) == "table" and passives.hashes or {}) do
+			if tonumber(id) then ids[tonumber(id)] = true end
+		end
+		for _, list in pairs(type(passives.specialisations) == "table" and passives.specialisations or {}) do
+			for _, id in ipairs(type(list) == "table" and list or {}) do
+				if tonumber(id) then ids[tonumber(id)] = true end
+			end
+		end
+		return ids
+	end
+
 	local function handleCharacterData(build, importTab)
 		local charData = state.characterData
 		if type(charData) ~= "table" then
 			fail("character_download_failed", build)
 			return
 		end
+		pcall(keepGamePassives)
+		TC_KEEP_NODES = sentPassives(charData)
 		local okTree = pcall(importTab.ImportPassiveTreeAndJewels, importTab, charData)
 		if not okTree then
 			fail("character_import_failed", build)
@@ -410,10 +448,31 @@ local function installRefreshAddon()
 		notes.dropped_items = okDropped and dropped or nil
 		local okPassives, passives = pcall(findDroppedPassives, build, charData)
 		notes.dropped_passives = okPassives and passives or nil
+		-- From here on only the passives PoB2 cannot connect stay protected, as in the worker after it loads the build.
+		local unconnected = {}
+		local spec = build.spec
+		if type(spec) == "table" and type(spec.allocNodes) == "table" then
+			spec.tcKeep = {}
+			for id, node in pairs(spec.allocNodes) do
+				if TC_KEEP_NODES and TC_KEEP_NODES[id] and not node.connectedToStart and not node.ascendancyName and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
+					unconnected[#unconnected + 1] = id
+					spec.tcKeep[id] = true
+				end
+			end
+		end
+		TC_KEEP_NODES = nil
+		table.sort(unconnected)
+		notes.unconnected_passives = #unconnected > 0 and #unconnected or nil
 		local okSave, xmlText = pcall(build.SaveDB, build, "code")
 		if not okSave or type(xmlText) ~= "string" or #xmlText == 0 then
 			fail("save_build_failed", build)
 			return
+		end
+		if #unconnected > 0 then
+			-- The worker keeps exactly these passives unlinked when it loads the build (tc_load_xml in lua_shims.py).
+			local decl = xmlText:match("^<%?xml.-%?>\r?\n?") or ""
+			local index = (build.treeTab and build.treeTab.activeSpec) or 1
+			xmlText = decl .. "<!-- tc-keep-unlinked " .. index .. ":" .. table.concat(unconnected, ",") .. " -->\n" .. xmlText:sub(#decl + 1)
 		end
 		if not writeFile(BUILD_FILE, xmlText) then
 			fail("save_build_failed", build)

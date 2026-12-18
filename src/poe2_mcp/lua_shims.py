@@ -756,6 +756,21 @@ local function _tc_leech_rate(out, res)
 	return rate or (_tc_num(out[res .. "LeechRateTotal"]) + _tc_num(out[res .. "OnHitRate"]))
 end
 
+-- The share of a long fight the main skill can be kept up with the mana that comes back. A mana flask covers about a
+-- third of the spending, so it is never below that (drafting._sustained and feel_audit use the same rule). In the
+-- campaign packs die in a few uses, so it counts from level 45, as upgrades.runs_dry does.
+local function _tc_mana_share(out)
+	if _tc_num(build.characterLevel, 1) < 45 then return 1 end
+	-- A minion or totem pays when it is summoned or placed, not for each of its hits: PoB2's speed is theirs, not yours.
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local flags = env and env.player and env.player.mainSkill and env.player.mainSkill.skillFlags or {}
+	if flags.minion or flags.totem then return 1 end
+	local spend = _tc_num(out.ManaCost) * _tc_num(out.Speed) + _tc_cost_per_s(out, "Mana")
+	if spend <= 0 then return 1 end
+	local income = _tc_num(out.ManaRegenRecovery) + _tc_leech_rate(out, "Mana")
+	return math.min(1, math.max(1 / 3, income / spend + 1 / 3))
+end
+
 -- PoB2 measures the main skill with its own weapon set, but auras and Spirit with the selected one. When they differ,
 -- Spirit shows as unreserved, so always select the set the main skill uses.
 local function _tc_select_main_weapon_set()
@@ -1240,6 +1255,8 @@ local function _tc_collect_stats_table()
 			available_stat_sets = main_available_stat_sets,
 			total_dps = _tc_num(dps_out.TotalDPS) * _tc_time_hitting(dps_out),
 			combined_dps = all_minions or _tc_combined_dps(dps_out),
+			-- The main skill's damage over a long fight, with what its mana pays for (the gear and passive rankings use it).
+			kept_up_dps = (all_minions or _tc_combined_dps(dps_out)) * _tc_mana_share(build.calcsTab.mainOutput or {}),
 			time_hitting = _tc_time_hitting(dps_out),
 			time_hitting_estimated = select(2, _tc_time_hitting(dps_out)) or nil,
 			first_hit_only = first_hit_only,
@@ -1389,10 +1406,70 @@ function tc_new_build(payload_json)
 	return _tc_ok(_tc_collect_stats_table())
 end
 
+-- A live character can hold passives that PoB2's tree cannot connect to the class start: the game's tree has a node
+-- PoB2's does not (or links them differently). PoB2 drops every such passive, and with it most of the character.
+-- While a tree is rebuilt, a passive in `spec.tcKeep` (or, during a load, in TC_KEEP_NODES) is not dropped for that.
+-- Variant nodes keep PoB2's own rule. The same code runs in pob_refresh.lua, which imports the character.
+local function _tc_keep_game_passives()
+	local class = common.classes.PassiveSpec
+	if not class or class.tcKeepInstalled then return end
+	class.tcKeepInstalled = true
+	local build_paths, dealloc = class.BuildAllDependsAndPaths, class.DeallocSingleNode
+	function class:DeallocSingleNode(node)
+		local keep = self.tcBuilding and node and not node.variantRequirement and not node.ascendancyName
+			and ((self.tcKeep or {})[node.id] or (TC_KEEP_NODES or {})[node.id])
+		if keep then return end
+		return dealloc(self, node)
+	end
+	function class:BuildAllDependsAndPaths(...)
+		self.tcBuilding = true
+		local ok, err = pcall(build_paths, self, ...)
+		self.tcBuilding = nil
+		if not ok then error(err, 0) end
+	end
+end
+
 function tc_load_xml(xml_text, name)
 	_tc_forget_failed_load()
 	local app = __mainObject__
-	loadBuildFromXML(xml_text, name or "Imported Build")
+	_tc_keep_game_passives()
+	-- Only the passives a live import verified are kept unlinked: the import (pob_refresh.lua) and tc_save_xml list them,
+	-- tree by tree ("1:id,id;2:id"), in a comment, so they survive the worker's own reloads and clones. The worker strips
+	-- the comment from builds pasted in by a player, which get PoB2's usual rule.
+	TC_KEEP_NODES = {}
+	local by_spec = {}
+	local listed = tostring(xml_text or ""):match("<!%-%- tc%-keep%-unlinked ([%d,:;]+) %-%->")
+	for index, ids in (listed or ""):gmatch("(%d+):([%d,]+)") do
+		by_spec[tonumber(index)] = {}
+		for id in ids:gmatch("%d+") do
+			TC_KEEP_NODES[tonumber(id)] = true
+			by_spec[tonumber(index)][tonumber(id)] = true
+		end
+	end
+	local ok_load, load_err = pcall(loadBuildFromXML, xml_text, name or "Imported Build")
+	local protected = TC_KEEP_NODES
+	TC_KEEP_NODES = nil
+	if not ok_load then error(load_err, 0) end
+	for index, spec in ipairs((build and build.treeTab and build.treeTab.specList) or {}) do
+		spec.tcKeep = nil
+		local allowed, stray = by_spec[index] or {}, {}
+		for id, node in pairs(spec.allocNodes or {}) do
+			if not node.connectedToStart and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
+				if allowed[id] and not node.ascendancyName then
+					spec.tcKeep = spec.tcKeep or {}
+					spec.tcKeep[id] = true
+				elseif protected[id] then
+					-- Listed for another tree only: kept during the load, dropped now. Passives PoB2 itself keeps
+					-- unlinked (an Intuitive Leap-like jewel) were never listed, so they are left alone.
+					stray[#stray + 1] = node
+				end
+			end
+		end
+		if #stray > 0 then
+			for _, node in ipairs(stray) do spec:DeallocSingleNode(node) end
+			spec:BuildAllDependsAndPaths()
+		end
+	end
 	if app.promptMsg then
 		local msg = tostring(app.promptMsg):gsub("%^%d", ""):gsub("%^x%x%x%x%x%x%x", "")
 		app.promptMsg = nil
@@ -1402,10 +1479,30 @@ function tc_load_xml(xml_text, name)
 	return _tc_ok(_tc_collect_stats_table())
 end
 
+-- The comment tc_load_xml reads: the live character's passives PoB2's tree cannot link, still allocated.
+local function _tc_keep_comment()
+	local parts = {}
+	for index, spec in ipairs((build and build.treeTab and build.treeTab.specList) or {}) do
+		local ids = {}
+		for id in pairs(spec.tcKeep or {}) do
+			if spec.allocNodes and spec.allocNodes[id] then ids[#ids + 1] = id end
+		end
+		table.sort(ids)
+		if #ids > 0 then parts[#parts + 1] = index .. ":" .. table.concat(ids, ",") end
+	end
+	return #parts > 0 and ("<!-- tc-keep-unlinked " .. table.concat(parts, ";") .. " -->\n") or ""
+end
+
 function tc_save_xml()
 	local xml_text = build:SaveDB("code")
 	if not xml_text then
 		return _tc_err("Failed to serialize build XML")
+	end
+	local keep = _tc_keep_comment()
+	if keep ~= "" then
+		-- After the XML declaration, which has to come first.
+		local decl = xml_text:match("^<%?xml.-%?>\r?\n?") or ""
+		xml_text = decl .. keep .. xml_text:sub(#decl + 1)
 	end
 	return _tc_ok({ xml = xml_text })
 end
@@ -1473,6 +1570,7 @@ function tc_modify_passives(payload_json)
 	for _, id in ipairs(dealloc_ids) do
 		local nid = tonumber(id)
 		local node = nid and spec.nodes[nid]
+		if spec.tcKeep and nid then spec.tcKeep[nid] = nil end  -- taken away on purpose: no longer kept unlinked
 		if node and node.alloc then
 			spec:DeallocNode(node)
 		end
@@ -1575,10 +1673,10 @@ function tc_modify_passives(payload_json)
 	return _tc_ok(stats)
 end
 
-local function _tc_is_dual_wielding()
+local function _tc_is_dual_wielding(suffix)
 	if not (build and build.itemsTab and build.itemsTab.slots) then return false end
-	local s1 = build.itemsTab.slots["Weapon 1"]
-	local s2 = build.itemsTab.slots["Weapon 2"]
+	local s1 = build.itemsTab.slots["Weapon 1" .. (suffix or "")]
+	local s2 = build.itemsTab.slots["Weapon 2" .. (suffix or "")]
 	if not (s1 and s1.selItemId and s1.selItemId ~= 0 and s2 and s2.selItemId and s2.selItemId ~= 0) then
 		return false
 	end
@@ -1961,6 +2059,25 @@ local function _tc_jewel_socket_hint()
 	return "Use slot_name for an allocated socket: " .. table.concat(names, ", ")
 end
 
+-- Remove an item that no slot, item set or passive tree wears any more, so an exported build lists only what it uses.
+-- Equipping and trying items would otherwise leave every replaced copy in the build's item list.
+local function _tc_drop_if_unused(item)
+	if not item or not item.id then return end
+	local tab = build.itemsTab
+	for slot_name, slot in pairs(tab.slots or {}) do
+		if slot.selItemId == item.id then return end
+		for _, item_set in pairs(tab.itemSets or {}) do
+			if item_set[slot_name] and item_set[slot_name].selItemId == item.id then return end
+		end
+	end
+	for _, spec in ipairs((build.treeTab and build.treeTab.specList) or { build.spec }) do
+		for _, id in pairs(spec.jewels or {}) do
+			if id == item.id then return end
+		end
+	end
+	tab:DeleteItem(item, true)
+end
+
 function tc_equip_item(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local raw_text = args.raw_text
@@ -1999,8 +2116,13 @@ function tc_equip_item(payload_json)
 			build.itemsTab:DeleteItem(item, true)
 			return _tc_err("Jewel socket node not found: " .. tostring(nid) .. ". " .. _tc_jewel_socket_hint())
 		end
+		local old_jewel = build.itemsTab.items[build.spec.jewels[nid] or sock.selItemId or 0]
 		sock:SetSelItemId(item.id)
 		build.spec.jewels[nid] = item.id
+		if old_jewel and old_jewel ~= item then
+			replaced_item = old_jewel.name
+			_tc_drop_if_unused(old_jewel)
+		end
 		if not (build.spec.allocNodes or {})[nid] then
 			jewel_warning = "Jewel socket " .. nid .. " is not allocated, so this jewel does nothing yet. Allocate the socket first."
 		end
@@ -2021,6 +2143,7 @@ function tc_equip_item(payload_json)
 		if build.itemsTab.activeItemSet and build.itemsTab.activeItemSet[target_slot] then
 			build.itemsTab.activeItemSet[target_slot].selItemId = item.id
 		end
+		if old and old ~= item then _tc_drop_if_unused(old) end
 	end
 
 	build.itemsTab:PopulateSlots()
@@ -2041,17 +2164,21 @@ function tc_unequip_slot(payload_json)
 	if jewel_node_id then
 		local nid = tonumber(jewel_node_id)
 		local sock = build.itemsTab.sockets and build.itemsTab.sockets[nid]
+		local old_jewel = build.itemsTab.items[(build.spec and build.spec.jewels and build.spec.jewels[nid]) or (sock and sock.selItemId) or 0]
 		if sock then sock:SetSelItemId(0) end
 		if build.spec and build.spec.jewels then build.spec.jewels[nid] = 0 end
+		if old_jewel then _tc_drop_if_unused(old_jewel) end
 	else
 		local slot = build.itemsTab.slots and build.itemsTab.slots[target_slot]
 		if not slot then
 			return _tc_err("Unknown equipment slot: " .. tostring(target_slot))
 		end
+		local old = build.itemsTab.items[slot.selItemId or 0]
 		slot:SetSelItemId(0)
 		if build.itemsTab.activeItemSet and build.itemsTab.activeItemSet[target_slot] then
 			build.itemsTab.activeItemSet[target_slot].selItemId = 0
 		end
+		if old then _tc_drop_if_unused(old) end
 	end
 	build.itemsTab:PopulateSlots()
 	build.itemsTab:AddUndoState()
@@ -2359,7 +2486,9 @@ function tc_audit_unparsed_mods()
 			equipped_items = equipped_items,
 			socketed_gems = socketed_gems,
 			enemy_level = build.calcsTab.mainEnv and build.calcsTab.mainEnv.enemyLevel,
-			dual_wielding = (build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.modDB.conditions.DualWielding) and true or false,
+			-- Either weapon set: a "while dual wielding" line on the tree helps the set that holds two weapons.
+			dual_wielding = ((build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.modDB.conditions.DualWielding)
+				or _tc_is_dual_wielding() or _tc_is_dual_wielding(" Swap")) and true or false,
 		},
 		stats = _tc_collect_stats_table(),
 	})
@@ -2721,6 +2850,7 @@ function tc_eval_support_candidates(payload_json)
 				delta_poison_dps = pois - base_poison,
 				mana_cost = mana,
 				mana_cost_per_s = mana_ps,
+				kept_up_dps = comb * _tc_mana_share(out),
 				delta_mana_cost = mana + mana_ps - base_mana,
 				delta_life_cost = _tc_num(out.LifeCost) + _tc_cost_per_s(out, "Life") - base_life_cost,
 				delta_spirit_reserved = base_spirit_unres - sp_unres,
@@ -2741,6 +2871,7 @@ function tc_eval_support_candidates(payload_json)
 			total_dps = base_total,
 			full_dps = base_full,
 			mana_cost = base_mana,
+			kept_up_dps = base_combined * _tc_mana_share(base_out),
 			mana_cost_per_use = _tc_num(base_out.ManaCost),
 			mana_cost_per_s = _tc_cost_per_s(base_out, "Mana"),
 		},
@@ -2784,6 +2915,7 @@ function tc_eval_passive_candidates(payload_json)
 				local pts_used = (st.character.passive_points_used - base_pts) + (st.character.ascendancy_points_used - base_asc_pts)
 				if pts_used > 0 then
 					local d_dps = st.offense.combined_dps - base_comb
+					local d_kept = _tc_num(st.offense.kept_up_dps) - _tc_num(base_stats.offense.kept_up_dps)
 					local d_full = st.offense.full_dps - base_full
 					local d_ehp = st.defense.total_ehp - base_ehp
 					local d_mhit = st.defense.phys_max_hit - base_mhit
@@ -2794,6 +2926,8 @@ function tc_eval_passive_candidates(payload_json)
 						ascendancy = node.ascendancyName or "",
 						points_cost = pts_used,
 						delta_combined_dps = d_dps,
+						delta_kept_up_dps = d_kept,
+						kept_up_per_point = d_kept / pts_used,
 						dps_per_point = d_dps / pts_used,
 						pct_dps = (base_comb > 0) and (d_dps / base_comb * 100.0) or 0,
 						delta_full_dps = d_full,
@@ -2817,6 +2951,7 @@ function tc_eval_passive_candidates(payload_json)
 	return _tc_ok({
 		baseline = {
 			combined_dps = base_comb,
+			kept_up_dps = base_stats.offense.kept_up_dps,
 			total_ehp = base_ehp,
 			phys_max_hit = base_mhit,
 			passive_points_used = base_pts,
@@ -2862,6 +2997,7 @@ function tc_eval_unique_candidates(payload_json)
 				base_name = item.baseName or "",
 				combined_dps = st.offense.combined_dps,
 				delta_combined_dps = st.offense.combined_dps - base_comb,
+				delta_kept_up_dps = _tc_num(st.offense.kept_up_dps) - _tc_num(base_st.offense.kept_up_dps),
 				pct_combined_dps = (base_comb > 0) and ((st.offense.combined_dps - base_comb) / base_comb * 100.0) or 0,
 				delta_ehp = st.defense.total_ehp - base_ehp,
 				delta_phys_max_hit = st.defense.phys_max_hit - base_mhit,
@@ -2885,6 +3021,7 @@ function tc_eval_unique_candidates(payload_json)
 	return _tc_ok({
 		baseline = {
 			combined_dps = base_comb,
+			kept_up_dps = base_st.offense.kept_up_dps,
 			total_ehp = base_ehp,
 			phys_max_hit = base_mhit,
 			warnings = base_st.warnings,
@@ -2905,11 +3042,17 @@ local function _tc_rank_metric(hit_matters)
 	local main_in_full = main_group and main_group.includeInFullDPS
 	local average = _tc_shows_average()
 	return function(out)
-		local dps = _tc_combined_dps(out)
+		-- Damage a skill cannot pay for is not dealt: mana regeneration and leech count when the main skill runs dry.
+		-- Only the main skill's own share is scaled; `out` holds its costs, not those of the other ticked groups.
+		local main = _tc_combined_dps(out)
+		local share = _tc_mana_share(out)
+		local dps = main * share
 		local full = _tc_full_dps(out)
 		if full > 0 and not average then
-			-- Full DPS covers the ticked groups, so the main skill is added only when it is not one of them.
-			dps = main_in_full and full or full + dps
+			-- Full DPS covers the ticked groups, so the main skill is added only when it is not one of them. There it is
+			-- counted as many times as its count says, and each copy is scaled.
+			local counted = main * _tc_minion_count()
+			dps = main_in_full and (math.max(full - counted, 0) + counted * share) or (full + dps)
 		end
 		local ehp = _tc_num(out.TotalEHP)
 		if hit_matters and ehp < math.huge then ehp = math.sqrt(ehp * math.min(_tc_num(out.PhysicalMaximumHitTaken), 1e9)) end

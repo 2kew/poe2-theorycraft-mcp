@@ -7,6 +7,7 @@ import ctypes
 import contextlib
 import json
 import os
+import re
 import sys
 import traceback
 import uuid
@@ -328,6 +329,9 @@ class PoB2Runtime:
             self._save_active()
             code_or_xml = params["code_or_xml"]
             xml_text = decode_pob_code(code_or_xml)
+            if not params.get("keep_unlinked"):
+                # Only a live refresh (or this server's own saved file of one) may keep passives PoB2 cannot link.
+                xml_text = re.sub(r"<!-- tc-keep-unlinked [\d,:;]+ -->\r?\n?", "", xml_text)
             build_id = params.get("build_id") or f"build_{uuid.uuid4().hex[:8]}"
             stats = self._call("tc_load_xml", xml_text, params.get("name") or build_id)
             self.active_build_id = build_id

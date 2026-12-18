@@ -7,6 +7,7 @@ Here every line comes from the game's own list of what the base can roll at that
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from typing import Any
@@ -285,7 +286,7 @@ def equip_realistic_gear(
         if summoner:
             force[:0] = [_MINION_LEVELS] + ([_SPIRIT] if _SLOTS.get(slot) in ("Amulet", "Body Armour") and _SPIRIT not in force else [])
         if dry and _SLOTS.get(slot) in ("Ring", "Amulet"):
-            force.append(_MANA_REGEN)  # no ranking shows its value, because PoB2 never runs out of mana
+            force.append(_MANA_REGEN)  # the ranking counts mana from level 45 only, and rings and amulets are where it rolls
         item = dict(measured.get(slot) or {"base_name": base, "lines": []})
         capped = {upgrades.RESIST_TEMPLATES[k] for k in upgrades.RESIST_TEMPLATES if k not in missing}
         # More of a resistance that is already at its maximum does nothing.
@@ -345,7 +346,7 @@ def equip_realistic_gear(
     if lost := int(upgrades.BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") or 0):
         # A live character whose tree did not load in full: its points are spent in the game, not free here.
         out["do_this_first"] = (
-            f"{lost} passives the character has in the game did not load, so this tree is incomplete and the points are not free. "
+            f"{lost} passive{'' if lost == 1 else 's'} the character has in the game did not load, so this tree is incomplete and the points are not free. "
             "Check the tree in the game before trusting attribute-based choices, and do not spend points here."
         )
     elif int(stats["character"].get("passive_points_used") or 0) < 0.5 * (level - 1):
@@ -390,6 +391,23 @@ def _focus_words(conn: sqlite3.Connection, skill: str | None) -> set[str]:
     return {t for t in _FOCUS_TAGS if t in tags}
 
 
+def build_kinds(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
+    """The kinds of every enabled active skill in the build (slam, banner, curse, spell...), the words a granted skill
+    such as "Your placed Banners..." needs one of."""
+    kinds: set[str] = set()
+    for group in stats.get("skills") or []:
+        if group.get("enabled") is False:
+            continue
+        for gem in group.get("gems") or []:
+            if gem.get("support") or gem.get("enabled") is False or not gem.get("name"):
+                continue
+            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (gem["name"],)).fetchone()
+            if row:
+                tags = {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
+                kinds |= tags & (set(_FOCUS_TAGS) | {"curse"})
+    return kinds
+
+
 def _useless(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) -> bool:
     """The passive grants a skill that only works off a kind of skill this build does not use."""
     for line in (str(s) for s in option.get("stats") or []):
@@ -399,14 +417,15 @@ def _useless(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) 
     return False
 
 
-def _fit(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) -> int:
-    """How much a passive speaks to the main skill: a skill it grants counts by that skill's own kind, defence lines not at all."""
-    fit = 0
+def _fit(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str], has: set[str] | None = None) -> int:
+    """How much a passive speaks to the main skill: a skill it grants counts by that skill's own kind, defence lines not at all.
+    `has`: the kinds of every skill the build uses, for a granted skill that works off one of them (default `focus`)."""
+    fit, has = 0, focus | (has or set())
     for line in (str(s) for s in option.get("stats") or []):
         granted = re.match(r"Grants Skill: (.+)", line.strip(), re.I)
         if granted:
             skill = granted.group(1).strip()
-            if (needs := _needs(conn, skill)) and not needs & focus:
+            if (needs := _needs(conn, skill)) and not needs & has:
                 fit -= 3  # it needs a kind of skill the build does not use, so it never does anything
             else:
                 # A granted skill of another kind is one more button that does nothing for this build.
@@ -437,18 +456,68 @@ def _switch_attributes(client: PoB2Client, conn: sqlite3.Connection, build_id: s
     return {a: list(picked.values()).count(a) for a in ("str", "dex", "int") if a in picked.values()}
 
 
+def _shortfall(stats: dict[str, Any]) -> dict[str, float]:
+    attrs = stats.get("attributes") or {}
+    return {a: max(0.0, float(attrs.get(f"req_{a}") or 0) - float(attrs.get(a) or 0)) for a in ("str", "dex", "int")}
+
+
+def _short(stats: dict[str, Any]) -> float:
+    return sum(_shortfall(stats).values())
+
+
+def settle_attributes(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> int:
+    """Point the free Attribute passives elsewhere while an attribute is still short. Gems and buffs added after the tree
+    and gear can need attributes the earlier choice did not plan for. Returns how many passives were changed."""
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    if not _short(stats):
+        return 0
+    allocated = [int(n) for n in stats["character"].get("allocated_node_ids") or []]
+    marks = ",".join("?" * len(allocated)) or "NULL"
+    nodes = [r["id"] for r in conn.execute(f"SELECT id FROM passives WHERE name = 'Attribute' AND id IN ({marks}) ORDER BY id", allocated)]
+    usual = _CLASS_ATTRIBUTES.get(str(stats["character"].get("class_name")), ("str",))
+    order = [*usual, *(a for a in ("str", "dex", "int") if a not in usual)]
+    changed = 0
+    def values(s: dict[str, Any]) -> tuple[float, ...]:
+        return tuple(float((s.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int"))
+
+    for node in nodes:
+        now = _short(stats)
+        if not now:
+            break
+        met = {a for a, v in _shortfall(stats).items() if v <= 0}
+        tried: dict[str, tuple[float, dict[str, Any]]] = {}
+        for attr in order:
+            after = client.call("modify_passives", build_id=build_id, alloc_ids=[], dealloc_ids=[], attr_switches={str(node): attr}, weapon_set=0, passive_choices={})["stats"]
+            # A choice that breaks a requirement already met trades one unusable gem or item for another: never taken.
+            breaks = any(_shortfall(after)[a] > 0 for a in met)
+            tried[attr] = (math.inf if breaks else _short(after), after)
+        best = min(order, key=lambda a: tried[a][0])
+        if tried[best][0] >= now:
+            # No better: put the passive back the way it was, the choice that gives the same attributes as before.
+            best = next((a for a in order if values(tried[a][1]) == values(stats)), best)
+        else:
+            changed += 1
+        if best != order[-1]:
+            stats = client.call("modify_passives", build_id=build_id, alloc_ids=[], dealloc_ids=[], attr_switches={str(node): best}, weapon_set=0, passive_choices={})["stats"]
+        else:
+            stats = tried[best][1]
+    return changed
+
+
 def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id: str, goal: str = "balanced", stage: str | None = None) -> dict[str, Any]:
     """Take the best reachable passive per point again and again until the level's points are used."""
     if goal not in upgrades.GOALS:
         raise ValueError(f"goal is one of {', '.join(upgrades.GOALS)}.")
     if lost := int(upgrades.BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") or 0):
         raise ValueError(
-            f"{lost} passives this character has in the game did not load, so its points look free here but are spent in the game. "
+            f"{lost} passive{'' if lost == 1 else 's'} this character has in the game did not load, so its points look free here but are spent in the game. "
             "Spending them would plan a tree the character cannot have. Check the tree in the game first."
         )
     first = client.call("get_stats", build_id=build_id)["stats"]
     char = first["character"]
     focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name"))
+    # A granted skill can work off any skill the build uses, a banner or curse on the side as much as the main one.
+    has = focus | build_kinds(conn, first)
     level = int(char.get("level") or 1)
     start = {int(n) for n in char.get("allocated_node_ids") or []}
     most, most_asc = progression_validation.usual_passive_points(level), _ascendancy_points(level)
@@ -484,13 +553,15 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         # Among equal gains, the passive that speaks about the main skill's kind wins, and one that only adds a button loses.
         # A gain under the cutoff never wins a tie with one above it, or the loop would stop with a good passive left.
         # A passive whose granted skill never fires here loses even when PoB2 counts some gain for it.
-        best = max(options, key=lambda r: (bool(r["ascendancy"]), not _useless(conn, r, focus), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus), r["gain"]))
+        best = max(options, key=lambda r: (bool(r["ascendancy"]), not _useless(conn, r, has), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus, has), r["gain"]))
         if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
             stopped = "no_measured_gain"
             break
-        char = client.call(
+        after = client.call(
             "modify_passives", build_id=build_id, alloc_ids=best["path"], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={}
-        )["stats"]["character"]
+        )["stats"]
+        char = after["character"]
+        has = focus | build_kinds(conn, after)  # a passive just taken can grant a skill of its own
         if best["id"] not in (char.get("allocated_node_ids") or []):
             refused.add(best["id"])  # for example a passive that another one has to unlock first
             continue

@@ -446,7 +446,7 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
     spare = progression_validation.usual_passive_points(level) - int(char.get("passive_points_used") or 0)
     if lost := int(BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") or 0):
         add(
-            f"{lost} passives the character has in the game did not load, so this tree is incomplete.",
+            f"{lost} passive{'' if lost == 1 else 's'} the character has in the game did not load, so this tree is incomplete.",
             "Ask the player to check the tree in game. Passive, attribute and Spirit advice here is not reliable until then.",
         )
     elif level >= 30 and spare >= 5:
@@ -496,12 +496,20 @@ def support_upgrades(
         client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED,
         max_mana_cost=max_mana_cost,
     )
-    # The same damage baseline as gear and passives (every skill ticked for Full DPS together), so their percentages compare.
+    # The same damage baseline as gear and passives (every skill ticked for Full DPS together, the main one scaled by the
+    # share of a fight its mana lasts), so their percentages compare. Each support's gain is scaled the same way.
     dps = float(client.call("measure_changes", build_id=build_id, changes=[])["baseline"]["dps"] or 0) or float(found.get("baseline", {}).get("combined_dps") or 0)
+    base = found.get("baseline", {})
+
+    def kept_up(row: dict[str, Any]) -> float:
+        # Measured by PoB2 for each candidate with its own use rate, cost and mana income (`_tc_mana_share`).
+        return float(row["kept_up_dps"]) if row.get("kept_up_dps") is not None else float(row.get("combined_dps") or 0)
+
     lineage = {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
     rows = []
     for r in found.get("top_supports") or []:
-        row = {"skill": group["gems"][0]["name"], "support": r["name"], "replaces": r.get("replaces"), "damage_pct": round(100 * float(r.get("delta_combined_dps") or 0) / dps, 1) if dps else 0.0}
+        gain = kept_up(r) - kept_up(base) if base.get("combined_dps") is not None and r.get("combined_dps") is not None else float(r.get("delta_combined_dps") or 0)
+        row = {"skill": group["gems"][0]["name"], "support": r["name"], "replaces": r.get("replaces"), "damage_pct": round(100 * gain / dps, 1) if dps else 0.0}
         if r["name"].lower() in lineage:
             row["cost"] = "a lineage support: a rare drop, often expensive"
         if r.get("warning"):
