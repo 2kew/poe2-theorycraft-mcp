@@ -452,8 +452,47 @@ local function _tc_unused_slots()
 	return #found > 0 and found or nil
 end
 
+-- Rain of Arrows, Firestorm and Ball Lightning keep hitting after the button press, and PoB2 counts those hits as if they
+-- never stopped. With a cooldown (Hourglass) they do stop. This is the part of the time in which the skill really hits.
+-- The second value is true when the length of one use is not known and the skill's base use time stands in for it.
+local function _tc_time_hitting(out)
+	local uses = _tc_num(out.Speed)
+	if _tc_num(out.Cooldown) <= 0 or uses <= 0 or _tc_num(out.HitSpeed) <= uses * 1.01 then return 1, false end
+	local env = build and build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local granted = skill and skill.activeEffect and skill.activeEffect.grantedEffect
+	local seconds = _tc_num(out.Duration)
+	for _, set in ipairs(granted and granted.statSets or {}) do
+		for _, stat in ipairs(set.constantStats or {}) do
+			if stat[1] == "rain_of_arrows_delay_per_arrow" then
+				seconds = math.max(seconds, _tc_num(out.ProjectileCount or (out.MainHand and out.MainHand.ProjectileCount)) * stat[2] / 1000)
+			end
+		end
+	end
+	local estimated = seconds <= 0
+	if estimated then
+		seconds = _tc_num(granted and granted.castTime, 1) -- not the current cast speed: faster casting does not shorten the hits
+	end
+	return math.min(1, seconds * uses), estimated
+end
+
+-- Hit damage per second that a cooldown takes away. Ailments and other damage over time are left as PoB2 has them.
+local function _tc_hits_lost(out)
+	return (_tc_num(out.TotalDPS) + _tc_num(out.ImpaleDPS)) * (1 - _tc_time_hitting(out))
+end
+
+-- Full DPS with the same correction, when the main skill is one of the skills it adds up.
+local function _tc_full_dps(out)
+	local group = build.skillsTab and build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+	local full = _tc_num(out.FullDPS)
+	if full > 0 and group and group.includeInFullDPS then
+		full = math.max(0, full - _tc_hits_lost(out))
+	end
+	return full
+end
+
 local function _tc_combined_dps(out)
-	local combined = _tc_num(out.CombinedDPS)
+	local combined = math.max(0, _tc_num(out.CombinedDPS) - _tc_hits_lost(out))
 	if combined <= 0 and out.Minion then -- the skill's damage is its minions'
 		return _tc_num(out.Minion.CombinedDPS) * _tc_minion_count()
 	end
@@ -745,7 +784,7 @@ local function _tc_collect_stats_table()
 	local first_hit_only = sustained and {
 		passives = first_hit_passives,
 		combined_dps = _tc_combined_dps(out),
-		full_dps = _tc_num(out.FullDPS),
+		full_dps = _tc_full_dps(out),
 		note = "These passives only work on enemies that are not Poisoned yet, so combined_dps and full_dps leave them out.",
 	} or nil
 	local dps_out = sustained or out
@@ -911,15 +950,17 @@ local function _tc_collect_stats_table()
 			main_skill_stat_set_index = main_skill_stat_set_index,
 			main_skill_stat_set_label = main_skill_stat_set_label,
 			available_stat_sets = main_available_stat_sets,
-			total_dps = _tc_num(dps_out.TotalDPS),
+			total_dps = _tc_num(dps_out.TotalDPS) * _tc_time_hitting(dps_out),
 			combined_dps = _tc_combined_dps(dps_out),
+			time_hitting = _tc_time_hitting(dps_out),
+			time_hitting_estimated = select(2, _tc_time_hitting(dps_out)) or nil,
 			first_hit_only = first_hit_only,
 			minion = minion,
 			usage_limits = #usage_limits > 0 and usage_limits or nil,
 			shows_average_damage = _tc_shows_average(),
 			charged_in_stages = _tc_charged_in_stages(),
 			enemy = build.configTab and build.configTab.input and build.configTab.input.enemyIsBoss or nil,
-			full_dps = _tc_num(dps_out.FullDPS),
+			full_dps = _tc_full_dps(dps_out),
 			full_dps_breakdown = full_dps_breakdown,
 			full_dot_dps = _tc_num(dps_out.FullDotDPS),
 			total_dot_dps = _tc_num(dps_out.TotalDotDPS or dps_out.TotalDot),
@@ -1387,6 +1428,17 @@ function tc_set_skill_group(payload_json)
 	end
 
 	local existing = sgl[idx]
+	local wanted = args.gems and args.gems[1]
+	if existing and existing.source and existing.source ~= "Default Attack" and wanted then
+		-- The caller's index is out of date: an item or passive grants the skill that is here now.
+		local here = existing.gemList[1] and tostring(existing.gemList[1].nameSpec or "") or ""
+		local name = type(wanted) == "table" and (wanted.name or wanted.gem_id) or wanted
+		local data = _tc_resolve_gem(tostring(name), type(wanted) == "table" and wanted.gem_id or nil, type(wanted) == "table" and wanted.variant_id or nil)
+		local effect = data and (data.grantedEffect or build.data.skills[data.grantedEffectId or ""])
+		if here ~= "" and data and not (effect and effect.support) and tostring(data.name):lower() ~= here:lower() then
+			return _tc_err(string.format("Skill group %d holds %s, which an item or passive grants, so %s cannot go there. Leave out group_index to add it as a new skill, or read the current indexes with get_build_stats.", idx, here, tostring(data.name)))
+		end
+	end
 	local grp = {
 		label = args.label or (existing and existing.label) or "",
 		enabled = (args.enabled == nil) and true or (args.enabled == true),
@@ -1538,6 +1590,9 @@ function tc_remove_skill_group(payload_json)
 		return _tc_err("Invalid skill group index: " .. tostring(args.group_index))
 	end
 	table.remove(sgl, idx)
+	if idx < (build.mainSocketGroup or 1) then
+		build.mainSocketGroup = build.mainSocketGroup - 1 -- the main skill moved up one place
+	end
 	if (build.mainSocketGroup or 1) > #sgl then
 		build.mainSocketGroup = math.max(1, #sgl)
 	end
@@ -1945,6 +2000,13 @@ function tc_audit_unparsed_mods()
 		items = item_issues,
 		gems = gem_issues,
 		custom_mod_blocks = custom_mod_blocks,
+		quest_rewards_on = (function()
+			local on = {}
+			for key, value in pairs((build.configTab and build.configTab.input) or {}) do
+				if tostring(key):match("^quest") and value and value ~= 0 then on[key] = value end
+			end
+			return on
+		end)(),
 		build_context = {
 			allocated_nodes = alloc_node_names,
 			equipped_items = equipped_items,
@@ -2199,8 +2261,8 @@ function tc_eval_support_candidates(payload_json)
 	_tc_flush()
 	local base_out = _tc_sustained_output()
 	local base_combined = _tc_combined_dps(base_out)
-	local base_total = _tc_num(base_out.TotalDPS)
-	local base_full = _tc_num(base_out.FullDPS)
+	local base_total = _tc_num(base_out.TotalDPS) * _tc_time_hitting(base_out)
+	local base_full = _tc_full_dps(base_out)
 	local base_bleed = _tc_num(base_out.BleedDPS)
 	local base_ignite = _tc_num(base_out.IgniteDPS)
 	local base_poison = _tc_num(base_out.PoisonDPS)
@@ -2228,8 +2290,8 @@ function tc_eval_support_candidates(payload_json)
 					gem_index = i,
 					name = g.nameSpec or ge.name or "",
 					delta_combined_dps = _tc_combined_dps(out) - base_combined,
-					delta_total_dps = _tc_num(out.TotalDPS) - base_total,
-					delta_full_dps = _tc_num(out.FullDPS) - base_full,
+					delta_total_dps = _tc_num(out.TotalDPS) * _tc_time_hitting(out) - base_total,
+					delta_full_dps = _tc_full_dps(out) - base_full,
 					delta_bleed_dps = _tc_num(out.BleedDPS) - base_bleed,
 					delta_ignite_dps = _tc_num(out.IgniteDPS) - base_ignite,
 					delta_poison_dps = _tc_num(out.PoisonDPS) - base_poison,
@@ -2274,8 +2336,8 @@ function tc_eval_support_candidates(payload_json)
 
 			local out = _tc_sustained_output()
 			local comb = _tc_combined_dps(out)
-			local tot = _tc_num(out.TotalDPS)
-			local full = _tc_num(out.FullDPS)
+			local tot = _tc_num(out.TotalDPS) * _tc_time_hitting(out)
+			local full = _tc_full_dps(out)
 			local bleed = _tc_num(out.BleedDPS)
 			local ign = _tc_num(out.IgniteDPS)
 			local pois = _tc_num(out.PoisonDPS)
@@ -2482,6 +2544,98 @@ end
 -- Each mod is measured at its middle roll on the equipped item itself, without the item's own roll of that mod.
 -- PoB2's own weighted search uses an empty item, which hides how weapon rolls multiply each other.
 local _tc_query_mods, _tc_trade_helpers
+
+-- Damage and effective HP of one calculator result, as the rankings use them.
+-- With `hit_matters`, toughness also counts the biggest physical hit survived: evasion raises effective HP but not that.
+local function _tc_rank_metric(hit_matters)
+	local main_group = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+	local main_in_full = main_group and main_group.includeInFullDPS
+	local average = _tc_shows_average()
+	return function(out)
+		local dps = _tc_combined_dps(out)
+		local full = _tc_full_dps(out)
+		if full > 0 and not average then
+			-- Full DPS covers the ticked groups, so the main skill is added only when it is not one of them.
+			dps = main_in_full and full or full + dps
+		end
+		local ehp = _tc_num(out.TotalEHP)
+		if hit_matters and ehp < math.huge then ehp = math.sqrt(ehp * math.min(_tc_num(out.PhysicalMaximumHitTaken), 1e9)) end
+		return dps, ehp
+	end
+end
+
+-- What the build would have with one change, without changing it. Each change can replace lines of a worn item
+-- (`slot`, `keep` = explicit lines to keep, `add` = new lines), drop its anoint (`strip_anoint`), set another (`anoint`) and
+-- grant passives (`nodes`). With `want_raw` the changed item's text is returned too, ready for tc_equip_item.
+function tc_measure_changes(payload_json)
+	local args = dkjson.decode(payload_json or "{}") or {}
+	_tc_flush()
+	local calc_func = build.calcsTab:GetMiscCalculator()
+	local first_hit_nodes = _tc_first_hit_passives(build.calcsTab.mainOutput or {})
+	local metric = _tc_rank_metric(args.hit_matters)
+
+	local function row(override)
+		override.removeNodes = first_hit_nodes
+		local out = calc_func(override, true)
+		local dps, ehp = metric(out)
+		local unmet = {}
+		for _, attr in ipairs({ "Str", "Dex", "Int" }) do
+			local short = _tc_num(out["Req" .. attr]) - _tc_num(out[attr])
+			if short > 0 then unmet[attr] = short end
+		end
+		return {
+			dps = dps, ehp = ehp < math.huge and ehp or 0, phys_max_hit = _tc_num(out.PhysicalMaximumHitTaken),
+			life = _tc_num(out.Life), energy_shield = _tc_num(out.EnergyShield), spirit = _tc_num(out.SpiritUnreserved),
+			resists = { Fire = _tc_num(out.FireResist), Cold = _tc_num(out.ColdResist), Lightning = _tc_num(out.LightningResist), Chaos = _tc_num(out.ChaosResist) },
+			movement = _tc_num(out.MovementSpeedMod), unmet = unmet,
+			hits_per_use = _tc_num(out.Speed) > 0 and _tc_num(out.HitSpeed or out.Speed) / out.Speed or 1,
+		}
+	end
+
+	local rows = {}
+	for i, change in ipairs(args.changes or {}) do
+		local override, raw = {}, nil
+		if change.slot then
+			local slot = build.itemsTab.slots[change.slot]
+			local item = slot and build.itemsTab.items[slot.selItemId or 0]
+			if slot and change.raw then
+				override.repSlotName, override.repItem = change.slot, new("Item"):Item(change.raw)
+			elseif item then
+				local test = new("Item"):Item(item:BuildRaw())
+				if change.keep then
+					local kept = {}
+					for _, n in ipairs(change.keep) do table.insert(kept, test.explicitModLines[n]) end
+					for _, line in ipairs(change.add or {}) do table.insert(kept, { line = line, custom = true }) end
+					test.explicitModLines = kept
+				end
+				if change.strip_anoint or change.anoint then
+					for _, key in ipairs({ "enchantModLines", "implicitModLines", "explicitModLines" }) do
+						local kept = {}
+						for _, ml in ipairs(test[key] or {}) do
+							if not (ml.line or ""):find("^Allocates ") then table.insert(kept, ml) end
+						end
+						test[key] = kept
+					end
+				end
+				if change.anoint then table.insert(test.enchantModLines, { line = "Allocates " .. change.anoint, enchant = true }) end
+				test:BuildAndParseRaw()
+				override.repSlotName, override.repItem = change.slot, test
+				raw = args.want_raw and test:BuildRaw() or nil
+			end
+		end
+		if change.nodes then
+			override.addNodes = {}
+			for _, id in ipairs(change.nodes) do
+				local node = build.spec.nodes[id]
+				if node then override.addNodes[node] = true end
+			end
+		end
+		rows[i] = row(override)
+		rows[i].raw = raw
+	end
+	return _tc_ok({ baseline = row({}), results = rows })
+end
+
 function tc_trade_weights(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local dps_weight, ehp_weight = args.dps_weight or 1, args.ehp_weight or 0.5
@@ -2496,18 +2650,7 @@ function tc_trade_weights(payload_json)
 		return calc_func(override, true)
 	end
 	local base_out = calc({})
-	local main_group = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
-	local main_in_full = main_group and main_group.includeInFullDPS
-
-	local function metric(out)
-		local dps = _tc_combined_dps(out)
-		local full = _tc_num(out.FullDPS)
-		if full > 0 and not _tc_shows_average() then
-			-- Full DPS covers the ticked groups, so the main skill is added only when it is not one of them.
-			dps = main_in_full and full or full + dps
-		end
-		return dps, _tc_num(out.TotalEHP)
-	end
+	local metric = _tc_rank_metric(args.hit_matters)
 	local base_dps, base_ehp = metric(base_out)
 
 	local function score(out)
@@ -2579,14 +2722,14 @@ function tc_trade_weights(payload_json)
 		end
 
 		local function add_lines(list, kind)
-			for _, ml in ipairs(list or {}) do
+			for n, ml in ipairs(list or {}) do
 				if item:CheckModLineVariant(ml) then
 					local text = itemLib.formatModLine(ml) and ml.line or ml.line
 					if ml.range and text:find("%(") then text = itemLib.applyRange(text, ml.range, ml.valueScalar) end
 					local hashes, value, negate = _tc_trade_helpers.findTradeHash(text)
 					local ids = {}
 					for _, h in ipairs(hashes or {}) do table.insert(ids, tostring(h)) end
-					table.insert(entry_out.lines, { text = text, kind = ml.rune and "rune" or kind, hashes = ids,
+					table.insert(entry_out.lines, { text = text, kind = ml.rune and "rune" or kind, n = n, hashes = ids,
 						value = value and (negate and -value or value) or nil })
 				end
 			end

@@ -1,0 +1,440 @@
+"""Give a build realistic rare gear for its level and budget, and spend its passive points.
+
+Inventing a full set of items by hand is where most guides went wrong: impossible mods, missing resistances, empty flasks.
+Here every line comes from the game's own list of what the base can roll at that level.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from typing import Any
+
+from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, progression_validation, upgrades
+from poe2_mcp.pob_client import PoB2Client
+
+# price: (tiers below the best one, useful (prefixes, suffixes))
+PRICES = {"cheap": (4, (1, 2)), "medium": (2, (2, 2)), "expensive": (1, (3, 3))}
+_SLOTS = {
+    "Body Armour": "Body Armour", "Helmet": "Helmet", "Gloves": "Gloves", "Boots": "Boots", "Belt": "Belt",
+    "Ring 1": "Ring", "Ring 2": "Ring", "Amulet": "Amulet", "Weapon 1": "", "Weapon 2": "",
+}  # fmt: skip
+_BASE_MAY_BE_ANY = ("Belt", "Ring", "Amulet", "Quiver")
+_CHARMS = ("Thawing Charm", "Stone Charm", "Staunching Charm", "Silver Charm", "Antidote Charm")  # freeze, stun, bleeding, slow, poison
+# Where a class starts on the tree decides which attributes its armour and skills usually need.
+_CLASS_ATTRIBUTES = {
+    "Warrior": ("str",), "Marauder": ("str",), "Ranger": ("dex",), "Huntress": ("dex",), "Witch": ("int",), "Sorceress": ("int",),
+    "Mercenary": ("str", "dex"), "Duelist": ("str", "dex"), "Druid": ("str", "int"), "Templar": ("str", "int"), "Monk": ("dex", "int"), "Shadow": ("dex", "int"),
+}  # fmt: skip
+_RUNE_QUALITY = {"cheap": "", "medium": "Greater ", "expensive": "Perfect "}
+_RUNE_RE = re.compile(r"(Lesser |Greater |Perfect )?\w+ Rune")
+_RUNES_FROM_LEVEL = 30  # sockets have to be added by hand, which is not worth it on gear that lasts an hour
+WEAPON_KINDS = ("Bow", "Crossbow", "Claw", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Spear", "Staff", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword")
+_MANA_REGEN = "#% increased mana regeneration rate"
+_CHAOS = "#% to chaos resistance"
+_MOVEMENT = "#% increased movement speed"
+_SPIRIT = "# to spirit"
+
+
+def _plain(conn: sqlite3.Connection, slot: str, base: str, item_level: int, rarity: str = "RARE") -> str:
+    row = conn.execute("SELECT implicit FROM bases WHERE name = ? LIMIT 1", (base,)).fetchone()
+    implicits = [upgrades.middle_roll(line) for line in str(row["implicit"] if row else "").splitlines() if line.strip()]
+    name = f"Suggested {slot}\n" if rarity == "RARE" else ""
+    return "\n".join([f"Rarity: {rarity}", f"{name}{base}", f"Item Level: {item_level}", f"Implicits: {len(implicits)}", *implicits])
+
+
+def _base_options(conn: sqlite3.Connection, item_class: str, level: int, attributes: dict[str, float], class_name: str) -> list[str]:
+    """The best base of each defence type that suits the class and that the character can wear. Jewellery has no such types."""
+    rows = conn.execute(
+        "SELECT name, sub_type, req_str, req_dex, req_int FROM bases WHERE item_class = ? AND req_level <= ? "
+        "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC",
+        (item_class, max(level, 1)),
+    ).fetchall()
+    if item_class in _BASE_MAY_BE_ANY:
+        return [r["name"] for r in rows]
+    defences = {{"str": "Armour", "dex": "Evasion", "int": "Energy Shield"}[a] for a in _CLASS_ATTRIBUTES.get(class_name, ())}
+    out: dict[str, str] = {}
+    for r in rows:
+        if defences and not set(str(r["sub_type"]).split("/")) <= defences:
+            continue
+        fits = all((r[f"req_{a}"] or 0) <= float(attributes.get(a) or 0) for a in ("str", "dex", "int"))
+        if fits and r["sub_type"]:
+            out.setdefault(r["sub_type"], r["name"])
+    return list(out.values())
+
+
+def _state(client: PoB2Client, build_id: str) -> dict[str, Any]:
+    return client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
+
+
+def stage_for(level: int, price: str = "medium") -> str:
+    """The kind of guide stage a character of this level and price belongs to."""
+    if level < 65:
+        return "campaign_early" if level < 34 else "campaign_late"
+    if level < 80 or price == "cheap":
+        return "early_maps"
+    return "pinnacle" if price == "expensive" and level >= 90 else "endgame"
+
+
+def _weights(goal: str, now: dict[str, Any], stage: str) -> tuple[tuple[float, float], bool]:
+    """((damage, toughness) weights, whether the biggest hit matters more than average toughness).
+
+    `balanced` looks at what the stage needs. Damage that is already plenty does not help a character that dies to one hit.
+    """
+    if goal != "balanced":
+        return upgrades.GOALS[goal], goal == "survival"
+    need = feel_audit.STAGE_TARGETS[stage]
+    hit, dps = now["phys_max_hit"] / need["max_hit_floor"], now["dps"] / need["dps_floor"]
+    if hit < 1 and hit <= dps:
+        return upgrades.GOALS["survival"], True
+    if dps < 1 and dps < hit:
+        return upgrades.GOALS["damage"], False
+    return upgrades.GOALS["balanced"], hit < 1.5
+
+
+def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str, weapon_types: list[str]) -> str | None:
+    """The base of these weapon types that gives the main skill the most damage at the character's level."""
+    level = int(client.call("get_stats", build_id=build_id)["stats"]["character"].get("level") or 1)
+    options: list[str] = []
+    for kind in weapon_types:
+        rows = conn.execute(
+            "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+            "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC LIMIT 8",
+            (kind, max(level, 1)),
+        )
+        options += [r["name"] for r in rows]
+    if not options:
+        return None
+    res = client.call("measure_changes", build_id=build_id, changes=[{"slot": "Weapon 1", "raw": _plain(conn, "Weapon 1", b, level)} for b in options])
+    # A base the character cannot hold yet is no option; the shortfall the skill gem causes itself is the same for all.
+    short = [sum((r.get("unmet") or {}).values()) for r in res["results"]]
+    fits = [i for i in range(len(options)) if short[i] <= min(short)]
+    best = max(fits, key=lambda i: res["results"][i]["dps"])
+    return options[best] if res["results"][best]["dps"] > 0 else None
+
+
+def _sockets(conn: sqlite3.Connection, slot: str, base: str) -> tuple[int, set[str]]:
+    """(usual number of rune sockets, names of the rune tables that apply)"""
+    row = conn.execute("SELECT item_class, sub_type, raw_json FROM bases WHERE name = ? LIMIT 1", (base,)).fetchone()
+    if not row or row["item_class"] in (*_BASE_MAY_BE_ANY, "Flask", "Charm", "Jewel"):
+        return 0, set()
+    raw = json.loads(row["raw_json"])
+    tables = gear_validation._rune_slots({"type": row["item_class"], "subType": row["sub_type"], "weapon": raw.get("weapon"), "armour": raw.get("armour")})
+    if not slot.startswith("Weapon"):
+        tables.add("armour")
+    two = slot == "Body Armour" or bool((raw.get("tags") or {}).get("twohand")) or row["item_class"] in ("Bow", "Crossbow")
+    return 2 if two else 1, tables
+
+
+def _with_runes(client: PoB2Client, conn: sqlite3.Connection, build_id: str, slot: str, base: str, raw: str, level: int, price: str, stage: str, target_resist: int) -> tuple[str, str]:
+    """The same item with one kind of ordinary rune in every socket, and that rune's name: first against missing resistances, then what measures best."""
+    count, tables = _sockets(conn, slot, base)
+    if level < _RUNES_FROM_LEVEL or not count:
+        return raw, ""
+    wanted = _RUNE_QUALITY[price]
+    marks = ",".join("?" * len(tables))
+    names = [
+        r["name"] for r in conn.execute(f"SELECT DISTINCT name FROM runes WHERE rune_type = 'Rune' AND level_req <= ? AND item_type IN ({marks}) ORDER BY name", (level, *sorted(tables)))
+        if (m := _RUNE_RE.fullmatch(r["name"])) and (m[1] or "") == wanted
+    ]
+    if not names:
+        return raw, ""
+
+    def filled(rune: str) -> str:
+        sockets = "\n".join([f"Sockets: {' '.join('S' * count)}", *[f"Rune: {rune}"] * count])
+        return re.sub(r"(?m)^Implicits: ", f"{sockets}\nImplicits: ", raw, count=1)
+
+    now = _state(client, build_id)
+    weights, hit_matters = _weights("balanced", now, stage)
+    res = client.call("measure_changes", build_id=build_id, hit_matters=hit_matters, changes=[{"slot": slot, "raw": raw}, *[{"slot": slot, "raw": filled(n)} for n in names]])
+    plain, rows = res["results"][0], res["results"][1:]
+
+    def rank(row: dict[str, Any]) -> tuple[float, float]:
+        return -sum(max(0, target_resist - row["resists"][k]) for k in upgrades.RESIST_TEMPLATES), upgrades.score(row, plain, weights)
+
+    best = max(range(len(names)), key=lambda i: rank(rows[i]))
+    if rank(rows[best]) <= rank(plain) or guide_preflight.validate_raw_item(filled(names[best]))["obtainable"] is False:
+        return raw, ""
+    return filled(names[best]), names[best]
+
+
+def _shown(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "damage": round(row["dps"], 1), "life": round(row["life"]), "energy_shield": round(row["energy_shield"]),
+        "physical_hit_survived": round(row["phys_max_hit"]), "resistances": {k: round(v) for k, v in row["resists"].items()},
+    }  # fmt: skip
+
+
+def equip_realistic_gear(
+    client: PoB2Client,
+    conn: sqlite3.Connection,
+    build_id: str,
+    price: str = "medium",
+    slots: list[str] | None = None,
+    weapon_base: str | None = None,
+    replace: bool = False,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    if price not in PRICES:
+        raise ValueError(f"price is one of {', '.join(PRICES)}.")
+    if unknown := set(slots or ()) - set(_SLOTS):
+        raise ValueError(f"Unknown slot {', '.join(sorted(unknown))}. Use {', '.join(_SLOTS)}.")
+    tiers_below, useful = PRICES[price]
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    level = int(stats["character"].get("level") or 1)
+    stage = stage or stage_for(level, price)
+    target_resist = 75 if level >= 60 else 60 if level >= 45 else 30
+    worn = stats.get("equipment") or {}
+    before = _state(client, build_id)
+    skipped: dict[str, str] = {}
+
+    named = conn.execute("SELECT req_level FROM bases WHERE name = ?", (weapon_base,)).fetchone() if weapon_base else None
+    if named and int(named["req_level"] or 0) > level:
+        raise ValueError(f"{weapon_base} needs level {named['req_level']}, and the character is level {level}. Give the weapon type instead (for example 'Bow'), and the best base for this level is chosen.")
+    if weapon_base and not named:
+        try:
+            kind = db.weapon_class(weapon_base)
+        except ValueError:
+            raise ValueError(f"'{weapon_base}' is not an item base or a weapon type. Find one with search_bases_and_runes.") from None
+        weapon_base = best_weapon_base(client, conn, build_id, [kind])
+        if not weapon_base:
+            raise ValueError(f"The main skill deals no damage with a {kind}. Set the main skill first, and use a weapon type it works with (`weapon_types` in search_gems).")
+
+    main_hand = weapon_base or (worn.get("Weapon 1") or {}).get("base_name")
+    bow = bool(conn.execute("SELECT 1 FROM bases WHERE item_class = 'Bow' AND name = ?", (main_hand or "",)).fetchone())
+
+    todo: list[str] = []
+    for slot in slots or _SLOTS:
+        item = worn.get(slot)
+        if item and not replace and not (slot == "Weapon 1" and weapon_base):
+            continue
+        if item and str(item.get("rarity")).upper() in ("UNIQUE", "RELIC") and not (slots and slot in slots):
+            skipped[slot] = "A unique is worn there. Name the slot in `slots` to replace it."
+            continue
+        if slot == "Weapon 1" and not (weapon_base or item):
+            skipped[slot] = "Give `weapon_base`: a base the main skill can use, from search_bases_and_runes with max_level."
+            continue
+        if slot == "Weapon 2" and not item and not bow:
+            if slots and slot in slots:
+                skipped[slot] = "Equip a plain off hand (shield, focus, quiver or second weapon) there first, then run this again with replace=true."
+            continue
+        todo.append(slot)
+
+    # 1. Plain bases everywhere, so that every mod is valued on a dressed character.
+    attributes = {k.lower()[:3]: v for k, v in (stats.get("attributes") or {}).items() if isinstance(v, (int, float))}
+    bases: dict[str, str] = {}
+    for slot in todo:
+        if slot == "Weapon 1" and weapon_base:
+            base: str | None = weapon_base
+        elif slot.startswith("Weapon") and worn.get(slot):
+            base = worn[slot]["base_name"]
+        else:
+            options = _base_options(conn, "Quiver" if slot == "Weapon 2" else _SLOTS[slot], level, attributes, str(stats["character"].get("class_name")))
+            changes = [{"slot": slot, "raw": _plain(conn, slot, b, level)} for b in options]
+            weights, hit_matters = _weights("balanced", before, stage)
+            res = client.call("measure_changes", build_id=build_id, changes=changes, hit_matters=hit_matters) if options else None
+            ranked = sorted(zip(options, res["results"]), key=lambda p: -upgrades.score(p[1], res["baseline"], weights)) if res else []
+            base = ranked[0][0] if ranked else None
+        if not base:
+            skipped[slot] = "No base fits the character's level and attributes."
+            continue
+        bases[slot] = base
+        client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=_plain(conn, slot, base, level))
+
+    # 2. Mods, one slot after the other: first what is still missing, then what helps most.
+    def worth(now: dict[str, Any]) -> dict[str, Any]:
+        (dps_weight, ehp_weight), hit_matters = _weights("balanced", now, stage)
+        return {i["key"]: i for i in client.call("trade_weights", build_id=build_id, dps_weight=dps_weight, ehp_weight=ehp_weight, hit_matters=hit_matters)["items"]}
+
+    measured: dict[str, Any] = {}
+    valued_for: Any = None
+    uncounted = {i["line"] for i in client.call("audit_unparsed_mods", build_id=build_id)["items"] if damage_coverage.mechanics_of(i["line"])}
+    equipped: list[dict[str, Any]] = []
+    raws: dict[str, str] = {}
+    dry = upgrades.runs_dry(client.call("get_stats", build_id=build_id)["stats"])
+    for slot, base in bases.items():
+        now = _state(client, build_id)
+        # What helps most changes while the character gets dressed: once it hits hard enough, toughness is worth more.
+        if (wanted := _weights("balanced", now, stage)) != valued_for:
+            measured, valued_for = worth(now), wanted
+        missing = sorted((k for k in upgrades.RESIST_TEMPLATES if now["resists"][k] < target_resist), key=lambda k: now["resists"][k])
+        force = [upgrades.RESIST_TEMPLATES[k] for k in missing[:2]] if not slot.startswith("Weapon") else []
+        if not missing and not slot.startswith("Weapon") and now["resists"]["Chaos"] < feel_audit.STAGE_TARGETS[stage]["chaos_res_floor"] and level >= 65:
+            force = [_CHAOS]
+        unmet = now["unmet"] or {}
+        force = [upgrades.ATTR_TEMPLATES[name] for name in sorted(unmet, key=lambda n: -unmet[n])[:1]] + force
+        if slot == "Boots":
+            force.insert(0, _MOVEMENT)
+        if now["spirit"] < 0:
+            force.insert(0, _SPIRIT)
+        if dry and _SLOTS.get(slot) in ("Ring", "Amulet"):
+            force.append(_MANA_REGEN)  # no ranking shows its value, because PoB2 never runs out of mana
+        item = dict(measured.get(slot) or {"base_name": base, "lines": []})
+        capped = {upgrades.RESIST_TEMPLATES[k] for k in upgrades.RESIST_TEMPLATES if k not in missing}
+        # More of a resistance that is already at its maximum does nothing.
+        item["weights"] = [w for w in item.get("weights") or [] if upgrades.trade_template(w["text"]) not in capped]
+        item["lines"] = []
+        plan = upgrades.realistic_item(item, level, uncounted, tuple(force), tiers_below=tiers_below, useful=useful)
+        raw = "\n".join([_plain(conn, slot, base, level), *[line["text"] for line in (plan or {"lines": []})["lines"]]])
+        checked = guide_preflight.validate_raw_item(raw)
+        if plan is None or checked["obtainable"] is False:
+            skipped[slot] = "Only the plain base is equipped, because no useful mod could be measured for it." if plan is None else checked["findings"][0]["message"]
+            continue
+        client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=raw)
+        raws[slot] = raw
+        equipped.append({"slot": slot, "base": base, "mods": [line["text"] for line in plan["lines"]]})
+    for row in equipped:  # last, when it is clear what the whole set still lacks
+        slot = row["slot"]
+        raw, rune = _with_runes(client, conn, build_id, slot, row["base"], raws[slot], level, price, stage, target_resist)
+        if rune:
+            client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=raw)
+            row["rune"] = rune
+
+    # 3. Flasks and charms are cheap and always forgotten.
+    if not slots:
+        fresh = client.call("get_stats", build_id=build_id)["stats"]
+        free = " ".join(fresh.get("unused_slots") or [])
+        for slot, kind in (("Flask 1", "Life"), ("Flask 2", "Mana")):
+            row = conn.execute("SELECT name FROM bases WHERE item_class = 'Flask' AND sub_type = ? AND req_level <= ? ORDER BY req_level DESC LIMIT 1", (kind, max(level, 1))).fetchone()
+            if f"{slot}: empty" in free and row:
+                client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=_plain(conn, slot, row["name"], level, "NORMAL"))
+                equipped.append({"slot": slot, "base": row["name"], "mods": []})
+        if found := re.search(r"Charms: (\d) of (\d) used", free):
+            wearing = {str(i.get("base_name")) for s, i in (fresh.get("equipment") or {}).items() if s.startswith("Charm")}
+            empty = [s for s in ("Charm 1", "Charm 2", "Charm 3")[: int(found[2])] if s not in (fresh.get("equipment") or {})]
+            usable = [r["name"] for r in conn.execute("SELECT name FROM bases WHERE item_class = 'Charm' AND req_level <= ?", (max(level, 1),))]
+            for slot, charm in zip(empty, [c for c in _CHARMS if c in usable and c not in wearing]):
+                client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=_plain(conn, slot, charm, level, "NORMAL"))
+                equipped.append({"slot": slot, "base": charm, "mods": []})
+
+    after = _state(client, build_id)
+    out = {
+        "build_id": build_id,
+        "price": price,
+        "equipped": equipped,
+        "before": _shown(before),
+        "after": _shown(after),
+        "still_to_fix": upgrades.fix_first(client, conn, build_id),
+        "what_this_is": (
+            "Example items with mods that can roll on these bases at this level, not items seen for sale. They show the player what to look for; "
+            "the published guide adds a trade search for each. Improve them with equip_item."
+        ),
+    }
+    if skipped:
+        out["skipped"] = skipped
+    if int(stats["character"].get("passive_points_used") or 0) < 0.5 * (level - 1):
+        out["do_this_first"] = (
+            "Most passive points are unspent. They give the attributes that armour needs, so weak bases were chosen. "
+            "Spend the points (spend_passive_points), then run this again with replace=true."
+        )
+    if after["unmet"]:
+        out["attributes_missing"] = (
+            "The character lacks " + ", ".join(f"{v:g} {k}" for k, v in after["unmet"].items()) + " for its gems or items, so the game would not let it use them. "
+            "Take attribute passives (spend_passive_points), lower the gem levels, or pick other bases."
+        )
+    if after["dps"] <= 0:
+        out["warning"] = "The main skill deals no damage in PoB2, so only defensive mods could be chosen. Set the main skill and a weapon it can use, then run this again with replace=true."
+    return out
+
+
+_LEAST_GAIN = 0.05  # percent per point; less is noise
+
+
+def _ascendancy_points(level: int) -> int:
+    """Ascendancy points a player usually has at this level."""
+    return 0 if level < 22 else 2 if level < 40 else 4 if level < 60 else 6 if level < 75 else 8
+
+
+def _switch_attributes(client: PoB2Client, conn: sqlite3.Connection, build_id: str, node_ids: list[int]) -> dict[str, int]:
+    """Set free Attribute passives: first what items and gems still need, the rest to what the class uses."""
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    need = {a: float(stats["attributes"].get(f"req_{a}") or 0) - float(stats["attributes"].get(a) or 0) for a in ("str", "dex", "int")}
+    usual = _CLASS_ATTRIBUTES.get(str(stats["character"].get("class_name")), ("str",))
+    picked: dict[str, str] = {}
+    for n, node in enumerate(node_ids):
+        short = max(need, key=lambda a: need[a])
+        choice = short if need[short] > 0 else usual[n % len(usual)]
+        need[choice] -= 5
+        picked[str(node)] = choice
+    if picked:
+        client.call("modify_passives", build_id=build_id, alloc_ids=[], dealloc_ids=[], attr_switches=picked, weapon_set=0, passive_choices={})
+    return {a: list(picked.values()).count(a) for a in ("str", "dex", "int") if a in picked.values()}
+
+
+def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id: str, goal: str = "balanced", stage: str | None = None) -> dict[str, Any]:
+    """Take the best reachable passive per point again and again until the level's points are used."""
+    if goal not in upgrades.GOALS:
+        raise ValueError(f"goal is one of {', '.join(upgrades.GOALS)}.")
+    char = client.call("get_stats", build_id=build_id)["stats"]["character"]
+    level = int(char.get("level") or 1)
+    start = {int(n) for n in char.get("allocated_node_ids") or []}
+    most, most_asc = progression_validation.usual_passive_points(level), _ascendancy_points(level)
+    has_ascendancy = (char.get("ascendancy_name") or "None") != "None"
+    stage = stage or stage_for(level)
+    before = now_state = _state(client, build_id)
+    taken: list[dict[str, Any]] = []
+    refused: set[int] = set()
+    for _ in range(80):
+        used, used_asc = int(char.get("passive_points_used") or 0), int(char.get("ascendancy_points_used") or 0)
+        left, left_asc = most - used, most_asc - used_asc if has_ascendancy else 0
+        if left <= 0 and left_asc <= 0:
+            break
+        reachable = db.get_reachable_notables_and_keystones(
+            conn, char.get("allocated_node_ids") or [], max_distance=8, class_name=char.get("class_name"), ascendancy_name=char.get("ascendancy_name") if left_asc else None
+        )
+        # A keystone changes how the build works, and a jewel socket is empty: both are decisions, not points to fill in.
+        options = [
+            r for r in reachable
+            if r["node_type"] == "Notable" and r["id"] not in refused and 0 < r["distance"] <= (left_asc if r["ascendancy"] else left)
+        ]
+        if not options:
+            break
+        weights, hit_matters = _weights(goal, now_state, stage)
+        res = client.call("measure_changes", build_id=build_id, changes=[{"nodes": r["path"]} for r in options], hit_matters=hit_matters)
+        now_state = res["baseline"]
+        now = upgrades.score(res["baseline"], res["baseline"], weights)
+        for r, row in zip(options, res["results"]):
+            r["gain"] = 100 * (upgrades.score(row, res["baseline"], weights) / now - 1) / r["distance"] if now else 0.0
+        # Ascendancy points are separate. PoB2 measures some of these passives as 0, but any of them beats an unused point.
+        best = max(options, key=lambda r: (bool(r["ascendancy"]), r["gain"]))
+        if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
+            break
+        char = client.call(
+            "modify_passives", build_id=build_id, alloc_ids=best["path"], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={}
+        )["stats"]["character"]
+        if best["id"] not in (char.get("allocated_node_ids") or []):
+            refused.add(best["id"])  # for example a passive that another one has to unlock first
+            continue
+        taken.append(
+            {
+                "passive": best["name"], "points": best["distance"], "gives": best["stats"],
+                **({"ascendancy": True} if best["ascendancy"] else {}),
+                **({"not_measured": True} if best["gain"] <= 0 else {}),
+            }  # fmt: skip
+        )
+    new = [int(n) for n in char.get("allocated_node_ids") or [] if int(n) not in start]
+    marks = ",".join("?" * len(new)) or "NULL"
+    free = [r["id"] for r in conn.execute(f"SELECT id FROM passives WHERE name = 'Attribute' AND id IN ({marks}) ORDER BY id", new)]
+    attributes = _switch_attributes(client, conn, build_id, free)
+    out = {
+        "build_id": build_id,
+        "taken_in_order": taken,
+        "attribute_passives": attributes,
+        "points_left": max(0, most - int(char.get("passive_points_used") or 0)),
+        "ascendancy_points_left": max(0, most_asc - int(char.get("ascendancy_points_used") or 0)),
+        "before": _shown(before),
+        "after": _shown(_state(client, build_id)),
+        "what_this_is": (
+            "The best measured passive per point, one after the other, which is also a sensible order to level in. It cannot see mechanics PoB2 leaves out, "
+            "and it skips keystones and jewel sockets: look at those yourself with optimize_passives and search_passives."
+        ),
+    }
+    if not has_ascendancy and most_asc:
+        out["ascendancy"] = f"No ascendancy is chosen. Set one with set_class_and_level and run this again: a level {level} player has about {most_asc} of its points."
+    if before["dps"] <= 0:
+        out["warning"] = "The main skill deals no damage in PoB2, so only defensive passives could be ranked. Set the main skill and a weapon first."
+    return out
+
+
+__all__ = ["PRICES", "WEAPON_KINDS", "best_weapon_base", "equip_realistic_gear", "spend_passive_points", "stage_for"]

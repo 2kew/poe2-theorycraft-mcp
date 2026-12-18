@@ -235,13 +235,14 @@ def optimize_supports(
     max_support_tier: int | None = None,
     progression_profile: str | None = None,
     max_mana_cost: float | None = None,
+    include_lineage: bool = False,
 ) -> dict[str, Any]:
     """Evaluate compatible support gems in live PoB2 and optionally build a multi-support link.
 
     ``max_candidates`` None (default) evaluates every compatible support. ``max_support_tier`` or a
     campaign ``progression_profile`` excludes supports above the obtainable Uncut Support tier.
     ``max_mana_cost`` drops supports whose resulting per-use mana cost exceeds the budget from the
-    ranking and from ``fill_slots`` picks (they are still reported in ``mana_rejected``).
+    ranking and from ``fill_slots`` picks (``mana_rejected_count`` says how many).
     ``group_index`` None uses the build's main skill. When all support sockets are full, candidates are
     measured in place of the weakest current support instead of as an impossible extra one.
     """
@@ -415,6 +416,7 @@ def optimize_supports(
                         entry["stage_count"] = g["stage_count"]
                     chosen_gems.append(entry)
             chosen_names = {g["name"].lower() for g in chosen_gems}
+            lineage = set() if include_lineage else _lineage_supports(conn)
             chosen_families: set[str] = set()
             for nm in chosen_names:
                 row = conn.execute("SELECT gem_families_json FROM gems WHERE LOWER(name) = ? LIMIT 1", (nm,)).fetchone()
@@ -453,7 +455,8 @@ def optimize_supports(
                     group_index=group_index,
                     candidates=step_cands,
                 )
-                step_eval["results"] = [r for r in step_eval.get("results", []) if r["name"].lower() not in blocked]
+                # A recommended link has to be something the player can get, so the rare lineage supports stay out of it.
+                step_eval["results"] = [r for r in step_eval.get("results", []) if r["name"].lower() not in blocked and r["name"].lower() not in lineage]
                 step_ranked = sorted(step_eval.get("results", []), key=_score_row, reverse=True)
                 usable = [r for r in step_ranked if _objective_delta(r) > 0 and _mana_ok(r)]
                 exact = next((r for r in usable if r["name"].lower() in exact_sizes), None)
@@ -509,6 +512,15 @@ def optimize_supports(
             except Exception:
                 pass
 
+    if not useful:
+        # Without this, a list of zeros looks like a ranking.
+        warnings.append(f"No support changed {objective}, so `top_supports` is not a ranking.")
+    rare = _lineage_supports(conn)
+    for r in {id(r): r for r in [*top_results, *(recommended_link or [])]}.values():
+        r["works_with_skill"] = r.pop("applied", False)
+    for r in top_results:
+        if r["name"].lower() in rare:
+            r["cost"] = "lineage support: a rare drop, often very expensive. Not for a budget build."
     return {
         "build_id": build_id,
         "group_index": group_index,
@@ -519,9 +531,9 @@ def optimize_supports(
         "truncated_count": max(0, total_eligible - evaluated),
         "candidates_tested": evaluated,
         "support_tier_cap": tier_cap,
-        "tier_excluded": sorted(tier_excluded),
+        "tier_excluded_count": len(tier_excluded),
         "max_mana_cost": max_mana_cost,
-        "mana_rejected": sorted(mana_rejected),
+        "mana_rejected_count": len(mana_rejected),
         "baseline": baseline,
         "open_support_sockets": open_sockets,
         "current_supports": [
@@ -531,10 +543,18 @@ def optimize_supports(
         "usage_limited_supports": usage_limited,
         "unmeasured_supports": unmeasured,
         "recommended_added_links": recommended_link,
+        **(
+            {"next_step": "Nothing was added to the build. To use this link: set_skill_setup with this group_index and gems=" + json.dumps([*active_names, *[g["name"] for g in socketed if g.get("name")], *[r["name"] for r in recommended_link]], ensure_ascii=False)}
+            if recommended_link else {}
+        ),
         "fill_stop_reason": fill_stop_reason,
         "link_alternatives": link_alternatives,
         "warnings": warnings,
     }
+
+
+def _lineage_supports(conn: sqlite3.Connection) -> set[str]:
+    return {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
 
 
 def _unmeasured_supports(

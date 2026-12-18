@@ -121,7 +121,8 @@ def site() -> Iterator[str]:
 
 
 def _dom(url: str, profile: Path, budget: int = 60000) -> str:
-    cmd = [str(CHROME), "--headless=new", "--disable-gpu", "--no-first-run", "--no-sandbox", f"--user-data-dir={profile}", f"--virtual-time-budget={budget}", "--dump-dom", url]
+    # From an administrator window Chrome restarts itself as a normal user, and the output of that second process is lost.
+    cmd = [str(CHROME), "--headless=new", "--disable-gpu", "--no-first-run", "--no-sandbox", "--do-not-de-elevate", f"--user-data-dir={profile}", f"--virtual-time-budget={budget}", "--dump-dom", url]
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300).stdout
 
 

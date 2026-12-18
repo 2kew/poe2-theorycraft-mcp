@@ -1,0 +1,554 @@
+"""Find what would improve a build most, by measuring it.
+
+An experienced player checks a build in a fixed order: unused slots, broken requirements, weak items, the anoint, supports,
+gem levels, passives. This module does the same for any build, so nobody has to know what to ask for. Every gain is one
+change measured on its own. Gains of several changes do not simply add up.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sqlite3
+import statistics
+import uuid
+from typing import Any
+
+from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, trade_search
+from poe2_mcp.pob_client import PoB2Client
+
+GOALS = {"balanced": (1.0, 0.5), "damage": (1.0, 0.15), "survival": (0.3, 1.0)}
+RESIST_CAP = 75
+# A "realistic" item: the third-best tier at a middle roll, with this many useful (prefixes, suffixes).
+_TIERS_BELOW_BEST = 2
+_USEFUL_MODS = {"jewel": (2, 1)}
+_USEFUL_MODS_DEFAULT = (2, 2)
+_MOST_MODS = {"jewel": (2, 2)}
+_MIN_GAIN = 3.0  # percent of the ranking score; less is inside the error of the model
+# In a guide: an item this much (percent damage plus half the percent toughness) behind a realistic one is a mistake or needs a reason.
+_WEAK_ITEM = 15.0
+_WEAK_ANOINT = 8.0
+_KEEP_RE = re.compile(r"movement speed|to spirit$", re.I)
+_GEM_FIELDS = ("name", "gem_id", "variant_id", "level", "quality", "count", "enabled", "stat_set_index", "skill_part", "stage_count")
+AREAS = ("gear", "anoint", "supports", "passives")
+_SUPPORTS_TESTED = 90  # the most fitting ones first; all of them would take half a minute per skill
+_ANOINT_LEVEL = 65  # the oils come from endgame content
+
+
+def score(row: dict[str, Any], base: dict[str, Any], goal: str | tuple[float, float]) -> float:
+    """1000 is the build as it is for `balanced`-like weights; each part is capped so that one number cannot hide the other."""
+    dps_weight, ehp_weight = GOALS[goal] if isinstance(goal, str) else goal
+    out = 0.0
+    if base["dps"] > 0:
+        out += dps_weight * min(row["dps"] / base["dps"], 3)
+    if base["ehp"] > 0:
+        out += ehp_weight * min(row["ehp"] / base["ehp"], 3)
+    return out
+
+
+def _weight(row: dict[str, Any], goal: str) -> float:
+    return GOALS[goal][0] * row["damage_pct"] + GOALS[goal][1] * row.get("toughness_pct", 0.0)
+
+
+def _pct(new: float, old: float) -> float:
+    return round(100 * (new / old - 1), 1) if old > 0 else 0.0
+
+
+def _gain(row: dict[str, Any], base: dict[str, Any], goal: str) -> dict[str, float]:
+    return {
+        "damage_pct": _pct(row["dps"], base["dps"]),
+        "toughness_pct": _pct(row["ehp"], base["ehp"]),
+        "score_pct": round(100 * (score(row, base, goal) / score(base, base, goal) - 1), 1) if score(base, base, goal) else 0.0,
+    }
+
+
+# --------------------------------------------------------------------------- gear
+
+
+def trade_template(text: str) -> str:
+    return " ".join(text.lower().replace("(local)", "").split())
+
+
+def _mod_templates(mod: Any) -> list[tuple[str, float]]:
+    """(template, middle roll) per line of a modifier. "Adds 5 to 9" counts as 7, as on the trade site."""
+    return [(template, statistics.mean((lo + hi) / 2 for lo, hi in values)) for template, values in mod.stats if values]
+
+
+def middle_roll(line: str) -> str:
+    """"(10-20)% increased" as "15% increased"."""
+    def middle(match: re.Match[str]) -> str:
+        low, high = float(match.group(1)), float(match.group(2))
+        value = (low + high) / 2
+        return f"{round(value)}" if low.is_integer() and high.is_integer() else f"{value:.2f}".rstrip("0").rstrip(".")
+
+    return re.sub(r"\((-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)\)", middle, line)
+
+
+def _roll_text(mod: Any) -> list[str]:
+    return [middle_roll(line) for line in mod.text.split(" / ")]
+
+
+def _affix_choices(base_name: str, level: int, tiers_below: int = _TIERS_BELOW_BEST) -> list[Any]:
+    """One realistic tier of every modifier the base can roll at this character level."""
+    data = gear_validation._load_data()
+    key = gear_validation._base_key(base_name, data.bases)
+    if key is None:
+        return []
+    ordinary, _ = gear_validation._mods_for_base(key, 0)
+    groups: dict[tuple[str, tuple[str, ...]], list[Any]] = {}
+    for mod in ordinary:
+        if mod.side in ("prefix", "suffix") and mod.level <= max(level, 1):
+            groups.setdefault((mod.group, tuple(sorted(mod.templates))), []).append(mod)
+    out = []
+    for tiers in groups.values():
+        tiers.sort(key=lambda m: -m.level)
+        # Cheap never means worse than the middle of what drops at this level.
+        out.append(tiers[min(tiers_below, len(tiers) - 1) if tiers_below <= _TIERS_BELOW_BEST else min(tiers_below, len(tiers) // 2)])
+    return out
+
+
+def realistic_item(
+    item: dict[str, Any], level: int, uncounted: set[str], force: tuple[str, ...] = (), *,
+    tiers_below: int = _TIERS_BELOW_BEST, useful: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    """The lines a good but purchasable item of the same base would have for this build, or None if it cannot be judged.
+
+    Damage lines PoB2 cannot read (Impale magnitude) stay on the item, so they are never reported as a waste.
+    """
+    worth = {}
+    for w in item.get("weights") or []:
+        worth.setdefault(trade_template(w["text"]), (float(w["weight"]), w["id"]))
+    if not worth and not force:
+        return None
+    choices = _affix_choices(item["base_name"], level, tiers_below)
+    if not choices:
+        return None
+    sides = {t: m.side for m in choices for t in m.templates}
+    kind = "jewel" if item.get("category") == "jewel" else ""
+    useful = dict(zip(("prefix", "suffix"), useful or _USEFUL_MODS.get(kind, _USEFUL_MODS_DEFAULT)))
+    room = dict(zip(("prefix", "suffix"), _MOST_MODS.get(kind, (3, 3))))
+
+    keep: list[dict[str, Any]] = []
+    taken: set[str] = set()
+    for line in item.get("lines") or []:
+        if line.get("kind") != "explicit":
+            continue
+        template, _ = gear_validation._parse_stat(line["text"])
+        if _KEEP_RE.search(line["text"]) or line["text"] in uncounted:
+            keep.append(line)
+            taken.add(template)
+            side = sides.get(template, "suffix")
+            room[side] -= 1
+            useful[side] -= 1
+    picks: list[Any] = []
+    groups: set[str] = set()
+
+    def value(mod: Any) -> float:
+        return sum(worth[t][0] * roll for t, roll in _mod_templates(mod) if t in worth)
+
+    def take(mod: Any) -> None:
+        picks.append(mod)
+        groups.add(mod.group)
+        taken.update(mod.templates)
+        room[mod.side] -= 1
+        useful[mod.side] -= 1
+
+    for wanted in force:
+        fitting = [m for m in choices if wanted in m.templates and m.group not in groups and not (m.templates & taken)]
+        if fitting and room[fitting[0].side] > 0:
+            take(min(fitting, key=lambda m: len(m.templates)))
+    for mod in sorted(choices, key=value, reverse=True):
+        if value(mod) > 0 and mod.group not in groups and not (mod.templates & taken) and min(room[mod.side], useful[mod.side]) > 0:
+            take(mod)
+    if not picks:
+        return None
+    lines = []
+    for mod in picks:
+        rolls = dict(_mod_templates(mod))
+        for text, (template, _) in zip(_roll_text(mod), mod.stats):
+            stat_id, roll = worth.get(template, (0, ""))[1], rolls.get(template)
+            lines.append({"text": text, "kind": "explicit", "value": roll, "hashes": [trade_search._hash_of(stat_id)] if stat_id else []})
+    return {"keep": keep, "lines": lines}
+
+
+RESIST_TEMPLATES = {name: f"#% to {name.lower()} resistance" for name in ("Fire", "Cold", "Lightning")}
+ATTR_TEMPLATES = {"Str": "# to strength", "Dex": "# to dexterity", "Int": "# to intelligence"}
+
+
+def _lost(row: dict[str, Any], base: dict[str, Any]) -> tuple[str, ...]:
+    """Resistances and attributes that are enough now and would not be with the changed item."""
+    out = [t for name, t in RESIST_TEMPLATES.items() if row["resists"][name] < min(RESIST_CAP, base["resists"][name])]
+    out += [t for name, t in ATTR_TEMPLATES.items() if (row["unmet"] or {}).get(name, 0) > (base["unmet"] or {}).get(name, 0)]
+    return tuple(out)
+
+
+def gear_upgrades(
+    client: PoB2Client, build_id: str, goal: str = "balanced", budget: float | None = None, stage_type: str = "endgame", league: str | None = None
+) -> dict[str, Any]:
+    """Compare every worn rare with a realistic item for the same slot. The gain shows how weak the worn one is."""
+    measured = client.call("trade_weights", build_id=build_id, dps_weight=GOALS[goal][0], ehp_weight=GOALS[goal][1])
+    level = int(measured.get("level") or 1)
+    uncounted = {i["line"] for i in client.call("audit_unparsed_mods", build_id=build_id)["items"] if damage_coverage.mechanics_of(i["line"])}
+    rows: list[dict[str, Any]] = []
+    fine: list[str] = []
+    skipped: dict[str, str] = {}
+    base: dict[str, Any] | None = None
+    for item in measured["items"]:
+        key = item["key"]
+        if key.startswith(("Flask", "Charm")):
+            continue
+        if item["rarity"] in ("UNIQUE", "RELIC"):
+            skipped[key] = f"{item['name']} is a unique. Compare it with rank_uniques_for_slot."
+            continue
+        force: tuple[str, ...] = ()
+        best = None
+        for _ in range(3):
+            plan = realistic_item(item, level, uncounted, force)
+            if plan is None:
+                break
+            change = {"slot": key, "keep": [line["n"] for line in plan["keep"]], "add": [line["text"] for line in plan["lines"]]}
+            res = client.call("measure_changes", build_id=build_id, changes=[change], want_raw=True)
+            base, row = res["baseline"], res["results"][0]
+            lost = _lost(row, base)
+            best = (plan, row, lost)
+            if not set(lost) - set(force):
+                break
+            force = tuple(dict.fromkeys((*force, *lost)))
+        if best is None:
+            skipped[key] = (
+                "Not used by the main skill's weapon set, so it was not measured. Select a skill that uses it and run this again."
+                if key.startswith("Weapon") else "PoB2 finds no stat for this slot that helps the build."
+            )
+            continue
+        plan, row, lost = best
+        gain = _gain(row, base, goal)
+        if gain["score_pct"] < _MIN_GAIN:
+            fine.append(key)
+            continue
+        if lost:
+            skipped[key] = "A stronger item would cost resistances or attributes that the build needs. Fix those on another item first."
+            continue
+        target = {**item, "lines": [x for x in item["lines"] if x["kind"] != "explicit"] + plan["keep"] + plan["lines"]}
+        search = trade_search.build_trade_searches({"items": [target], "level": level}, stage_type, level, budget)[key]
+        rows.append(
+            {
+                "slot": key,
+                "now": f"{item['name']}, {item['base_name']}".strip(", "),
+                "look_for": [line["text"] for line in plan["lines"]],
+                "keep_if_possible": [line["text"] for line in plan["keep"]],
+                **gain,
+                "trade_url": trade_search.trade_url(search, league),
+                "_raw": row.get("raw"),
+            }
+        )
+    rows.sort(key=lambda r: -r["score_pct"])
+    return {"baseline": base, "upgrades": rows, "already_fine": fine, "not_checked": skipped}
+
+
+# --------------------------------------------------------------------------- anoint
+
+
+def anoint_upgrades(client: PoB2Client, conn: sqlite3.Connection, build_id: str, goal: str = "balanced", top: int = 5) -> dict[str, Any]:
+    """Measure every passive an amulet can be anointed with."""
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    amulet = (stats.get("equipment") or {}).get("Amulet")
+    if not amulet:
+        return {"upgrades": [], "note": "No amulet is equipped, so there is nothing to anoint."}
+    taken = set(stats["character"].get("allocated_node_ids") or [])
+    options = [
+        r for r in conn.execute("SELECT id, name, stats_json, anoint_recipe_json FROM passives WHERE anoint_recipe_json NOT IN ('', '[]')")
+        if r["id"] not in taken
+    ]
+    res = client.call(
+        "measure_changes", build_id=build_id,
+        changes=[{"slot": "Amulet", "strip_anoint": True, "nodes": [r["id"]]} for r in options],
+    )  # fmt: skip
+    base = res["baseline"]
+    ranked = sorted(zip(options, res["results"]), key=lambda pair: -score(pair[1], base, goal))
+    now = next((m for m in amulet.get("mods") or [] if str(m).startswith("Allocates ")), None)
+    rows = []
+    for r, row in ranked[:top]:
+        gain = _gain(row, base, goal)
+        if gain["score_pct"] >= 1:
+            rows.append({"anoint": r["name"], "oils": json.loads(r["anoint_recipe_json"]), "gives": json.loads(r["stats_json"]), **gain, "_node": r["id"]})
+    return {"now": str(now)[10:] if now else None, "tested": len(options), "upgrades": rows}
+
+
+# --------------------------------------------------------------------------- everything together
+
+
+def _damage_groups(stats: dict[str, Any]) -> list[dict[str, Any]]:
+    return [g for g in stats["skills"] if g.get("enabled", True) and (g.get("gems") or [{}])[0].get("gem_id")]
+
+
+def find_impale_combo(client: PoB2Client, build_id: str) -> dict[str, Any] | None:
+    """The pair of skills (one Impales, one extracts) with the most damage, or None if the build has no such pair."""
+    audit = client.call("audit_unparsed_mods", build_id=build_id)
+    impaling = list(dict.fromkeys(g["group_index"] for g in audit["gems"] if impale._INFLICTS_RE.search(g["line"])))
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    groups = {g["index"]: g for g in _damage_groups(stats)}
+    main = next((g["index"] for g in stats["skills"] if g.get("is_main")), None)
+    others = sorted((i for i in groups if i not in impaling), key=lambda i: i != main)[:4]
+
+    def weapon_set(index: int, default: int) -> int:
+        found = re.search(r"[12]", str(groups[index].get("weapon_set") or ""))
+        return int(found.group()) if found else default
+
+    best: dict[str, Any] | None = None
+    for a in [i for i in impaling if i in groups][:3]:
+        for b in others:
+            args = {"impale_group": a, "extract_group": b, "impale_weapon_set": weapon_set(a, 1), "extract_weapon_set": weapon_set(b, 1)}
+            try:
+                res = impale.estimate_impale_combo(client, build_id, **args)
+            except (ValueError, RuntimeError):
+                continue  # this pair does not work together
+            total = res["cases"]["one_use"]["total"]
+            if best is None or total > best["total"]:
+                best = {"args": args, "total": total, "impale_skill": res["impale_skill"], "extract_skill": res["extract_skill"]}
+    return best
+
+
+def _remeasure_impale(client: PoB2Client, build_id: str, combo: dict[str, Any], rows: list[dict[str, Any]], apply: Any) -> None:
+    """Replace PoB2's damage gain, which leaves Impale out, with the gain of the whole combo."""
+    for row in rows:
+        work = client.call("clone_build", source_build_id=build_id)["build_id"]
+        try:
+            apply(work, row)
+            total = impale.estimate_impale_combo(client, work, **combo["args"])["cases"]["one_use"]["total"]
+            row["damage_pct"] = _pct(total, combo["total"])
+            row["damage_includes"] = "Impale"
+        except (ValueError, RuntimeError):
+            row["damage_includes"] = "not Impale"
+        finally:
+            client.call("delete_session", build_id=work)
+
+
+def mana_use(stats: dict[str, Any]) -> tuple[float, float, float, float]:
+    """(mana per use, uses per second, mana coming back per second, mana pool) of the main skill."""
+    offence, defence = stats["offense"], stats["defense"]
+    income = sum(float(defence.get(k) or 0) for k in ("mana_regen", "mana_leech_rate"))
+    return float(offence.get("mana_cost") or 0), float(offence.get("speed") or 0), income, float(defence.get("mana_unreserved") or 0)
+
+
+def runs_dry(stats: dict[str, Any]) -> bool:
+    cost, rate, income, pool = mana_use(stats)
+    # In the campaign packs die in a few uses and a mana flask covers the rest.
+    return int(stats["character"].get("level") or 1) >= 45 and income < 0.6 * cost * rate and pool / (cost * rate - income) < 15
+
+
+def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> list[dict[str, str]]:
+    """Problems and unused things that cost nothing or little to fix. These come before any purchase."""
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    char, defence = stats["character"], stats["defense"]
+    level = int(char.get("level") or 1)
+    out: list[dict[str, str]] = []
+
+    def add(what: str, why: str) -> None:
+        out.append({"fix": what, "why": why})
+
+    for w in stats.get("warnings") or []:
+        if "Unmet" in w:
+            add(w, "The skill or item behind it does not work until this is met.")
+    if (spirit := defence.get("spirit_unreserved")) is not None and spirit < 0:
+        add(f"The auras need {-spirit:.0f} more Spirit than the character has.", "The game switches off what cannot be paid. On an imported character, first check that the quest Spirit rewards are ticked.")
+    offence = stats["offense"]
+    cost, rate, income, pool = mana_use(stats)
+    spend = cost * rate
+    if runs_dry(stats):
+        add(
+            f"{offence.get('main_skill_name') or 'The main skill'} runs out of mana when used back to back: one use costs {cost:.0f}, and {income:.0f} mana per second comes back.",
+            f"A full pool of {pool:.0f} lasts {pool / (spend - income):.0f} seconds. After that it can be used {income / cost:.1f} times per second instead of {rate:.1f}, so real damage in a long fight "
+            f"is about {100 * income / spend:.0f}% of the number shown, before flasks. Look for a lower gem level, a support without a cost increase, mana leech, or more mana regeneration.",
+        )
+    target = RESIST_CAP if level >= 60 else 60 if level >= 45 else 0
+    low = [f"{n} {defence[k]:.0f}%" for n, k in (("Fire", "fire_res"), ("Cold", "cold_res"), ("Lightning", "lightning_res")) if defence.get(k) is not None and defence[k] < target]
+    if low:
+        add(f"Raise resistances to {target}%: {', '.join(low)}.", "Low resistances are the most common cause of sudden deaths.")
+    stage = feel_audit.resolve_stage_type("campaign_early" if level < 34 else "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame", level)
+    hits = {kind: defence.get(f"{kind}_max_hit") for kind in ("phys", "fire", "cold", "lightning")}
+    weakest = min((float(v) for v in hits.values() if v), default=0.0)  # None is immune
+    least = feel_audit.STAGE_TARGETS[stage]["max_hit_floor"]
+    if 0 < weakest < least:
+        add(
+            f"Too easy to kill in one hit: the biggest hit survived is {weakest:,.0f}, and about {least:,.0f} is the safe minimum at this level.",
+            "More maximum Life and Energy Shield help against everything. Run find_upgrades with goal='survival' for the best items and passives.",
+        )
+    for free in stats.get("unused_slots") or []:
+        if "anoint" in free and level < _ANOINT_LEVEL:
+            continue
+        add(f"Use what is empty: {free}.", "An empty slot is the cheapest upgrade there is.")
+    left = optimizer.MAX_ASCENDANCY_POINTS - int(char.get("ascendancy_points_used") or 0)
+    if level >= 75 and left > 0:
+        add(f"{left} ascendancy points are not used.", "Ascendancy passives are stronger than normal ones. The Trials give the points.")
+    spare = progression_validation.usual_passive_points(level) - int(char.get("passive_points_used") or 0)
+    if level >= 30 and spare >= 5:
+        add(f"About {spare} passive points are not used.", "This assumes every campaign quest is done. Some quests give passive points.")
+    low_gems: list[str] = []
+    for group in _damage_groups(stats):
+        gems = group["gems"]
+        supports = [g for g in gems if g.get("support") and g.get("name")]
+        name = gems[0]["name"]
+        best = progression_validation.best_gem_level(name, level)
+        have = int(gems[0].get("level") or 0)
+        if best and have and min(best, 20) - have >= (1 if group.get("is_main") else 3):
+            low_gems.append(f"{name} {have} to {min(best, 20)}")
+        if group.get("is_main") and level >= 40 and len(supports) < (4 if level >= 65 else 3):
+            add(f"{name} has {len(supports)} supports.", "Every free support socket of the main skill is lost damage. See `supports`.")
+        for g in gems:
+            row = conn.execute("SELECT availability FROM gems WHERE LOWER(name) = ? ORDER BY availability = 'retired_or_unavailable' LIMIT 1", (str(g.get("name") or "").lower(),)).fetchone()
+            if row and row["availability"] == "retired_or_unavailable":
+                add(f"Replace {g['name']}.", "This gem no longer exists in the current game version.")
+    if low_gems:
+        add(f"Raise gem levels: {', '.join(low_gems)}.", "The character's level already allows it, and uncut gems are cheap. Check the attribute requirements.")
+    return out
+
+
+def support_upgrades(client: PoB2Client, conn: sqlite3.Connection, build_id: str, group: dict[str, Any], level: int, combo: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The best supports to add to, or swap into, one skill. With an Impale combo the whole combo is measured."""
+    profile = None if level >= 65 else _campaign_profile(level)
+    found = optimizer.optimize_supports(client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED)
+    dps = float(found.get("baseline", {}).get("combined_dps") or 0)
+    lineage = {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
+    rows = []
+    for r in found.get("top_supports") or []:
+        row = {"skill": group["gems"][0]["name"], "support": r["name"], "replaces": r.get("replaces"), "damage_pct": round(100 * float(r.get("delta_combined_dps") or 0) / dps, 1) if dps else 0.0}
+        if r["name"].lower() in lineage:
+            row["cost"] = "a lineage support: a rare drop, often expensive"
+        if r.get("warning"):
+            row["warning"] = r["warning"]
+        rows.append(row)
+    if combo:
+        _remeasure_impale(client, build_id, combo, rows[:5], lambda work, row: _apply_support(client, work, group["index"], row))
+        rows = rows[:5]
+    rows = sorted((r for r in rows if r["damage_pct"] >= 1), key=lambda r: -r["damage_pct"])
+    # Longshot I next to Longshot II only confuses: the weaker grade of the same support is left out.
+    families: set[str] = set()
+    rows = [r for r in rows if not ((family := re.sub(r" [IVX]+$", "", r["support"])) in families or families.add(family))]
+    # A player can act on a normal support today, so those come before the rare ones.
+    return sorted(rows, key=lambda r: ("cost" in r, -r["damage_pct"]))
+
+
+def _apply_support(client: PoB2Client, build_id: str, index: int, row: dict[str, Any]) -> None:
+    group = next(g for g in client.call("get_stats", build_id=build_id)["stats"]["skills"] if g["index"] == index)
+    gems = [{k: v for k, v in g.items() if k in _GEM_FIELDS and v is not None} for g in group["gems"] if not (g.get("support") and g.get("name") == row["replaces"])]
+    client.call(
+        "set_skill_group", build_id=build_id, group_index=index, gems=[*gems, {"name": row["support"]}], label=group.get("label") or "",
+        set_as_main=bool(group.get("is_main")), include_in_full_dps=bool(group.get("include_in_full_dps")), main_active_skill=group.get("main_active_skill") or 1,
+    )  # fmt: skip
+
+
+def find_upgrades(
+    client: PoB2Client,
+    conn: sqlite3.Connection,
+    build_id: str,
+    goal: str = "balanced",
+    budget: float | None = None,
+    top: int = 8,
+    league: str | None = None,
+    areas: tuple[str, ...] | list[str] = AREAS,
+) -> dict[str, Any]:
+    if unknown := set(areas) - set(AREAS):
+        raise ValueError(f"Unknown area {', '.join(sorted(unknown))}. Use {', '.join(AREAS)}.")
+    if goal not in GOALS:
+        raise ValueError(f"goal is one of {', '.join(GOALS)}.")
+    if budget is not None and not (math.isfinite(budget) and budget > 0):
+        raise ValueError("budget_exalted is a price per item in exalted orbs, above 0.")
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    level = int(stats["character"].get("level") or 1)
+    stage = "endgame" if level >= 85 else "early_maps" if level >= 65 else "campaign_late" if level >= 34 else "campaign_early"
+    missing = [m["mechanic"] for m in damage_coverage.for_build(client, build_id).get("mechanics") or [] if m["needs_answer"] and m["mechanic"] != "Damage"]
+    combo = find_impale_combo(client, build_id) if "Impale" in missing else None
+
+    def weighed(r: dict[str, Any]) -> float:
+        return _weight(r, goal)
+
+    nothing: dict[str, Any] = {"upgrades": [], "already_fine": [], "not_checked": {}, "now": None}
+    gear = gear_upgrades(client, build_id, goal, budget, stage, league) if "gear" in areas else nothing
+    anoint = anoint_upgrades(client, conn, build_id, goal, top=8 if combo else 5) if "anoint" in areas and level >= _ANOINT_LEVEL else nothing
+    if combo:
+        _remeasure_impale(client, build_id, combo, gear["upgrades"], lambda work, r: client.call("equip_item", build_id=work, slot_name=r["slot"], raw_text=r["_raw"]))
+        _remeasure_impale(client, build_id, combo, anoint["upgrades"], lambda work, r: _apply_anoint(client, work, r["anoint"]))
+        anoint["upgrades"].sort(key=weighed, reverse=True)
+
+    ranked: list[dict[str, Any]] = []
+    for r in gear["upgrades"]:
+        ranked.append({"change": f"Buy a better item for {r['slot']}", "cost": "trade", **r})
+    if anoint["upgrades"]:
+        r = anoint["upgrades"][0]
+        change = f"Anoint the amulet with {r['anoint']}" + (f" instead of {anoint['now']}" if anoint["now"] else "")
+        ranked.append({"change": change, "cost": f"oils: {', '.join(r['oils'])}", "now": anoint["now"], **{k: v for k, v in r.items() if k != "oils"}})
+
+    main = next((g for g in _damage_groups(stats) if g.get("is_main")), None)
+    supports: list[dict[str, Any]] = []
+    if "supports" in areas:
+        indexes = [combo["args"]["extract_group"], combo["args"]["impale_group"]] if combo else [main["index"]] if main else []
+        if combo or stats["offense"].get("combined_dps", 0) > 0:
+            for group in (g for i in indexes for g in _damage_groups(stats) if g["index"] == i):
+                found = support_upgrades(client, conn, build_id, group, level, combo)
+                if found:
+                    s = found[0]
+                    change = f"{s['skill']}: " + (f"swap {s['replaces']} for {s['support']}" if s["replaces"] else f"add {s['support']}")
+                    ranked.append({"change": change, "cost": s.get("cost", "a support gem"), **{k: s[k] for k in ("damage_pct", "damage_includes", "warning") if k in s}})
+                    supports += found[1:4]
+    passives: list[dict[str, Any]] = []
+    if "passives" in areas:
+        objective = {"balanced": "balanced", "damage": "dps", "survival": "ehp"}[goal]
+        tree = optimizer.optimize_passives(client, conn, build_id, max_distance=5, objective=objective, top_n=5, max_candidates=30)
+        passives = [
+            {"passive": n["name"], "points": n["points_cost"], "damage_pct": round(n["pct_dps"], 1), "toughness_pct": n["pct_ehp"], "gives": n["stats"], **({"warning": n["warning"]} if n.get("warning") else {})}
+            for n in tree["top_nodes"]
+            if n["score"] > 0
+        ]
+
+    ranked = sorted((r for r in ranked if weighed(r) >= 1), key=weighed, reverse=True)
+    for rows in (ranked, anoint["upgrades"]):
+        for r in rows:
+            for key in ("_raw", "_node", "score_pct"):
+                r.pop(key, None)
+    return {
+        "build_id": build_id,
+        "goal": goal,
+        "fix_first": fix_first(client, conn, build_id),
+        "upgrades": ranked[:top],
+        "next_passives": passives,
+        "other_supports": supports,
+        "other_anoints": anoint["upgrades"][1:4],
+        "gear_already_fine": gear["already_fine"],
+        "gear_not_checked": gear["not_checked"],
+        "damage_is": (
+            f"one full combo: {combo['impale_skill']} then {combo['extract_skill']}, Impale included" if combo
+            else f"PoB2 damage of {stats['offense'].get('main_skill_name') or 'the main skill'}"
+        ),
+        "damage_not_counted": missing if not combo else [m for m in missing if m != "Impale"],
+        "how_to_use": (
+            "Each gain is one change on its own, measured on this build; they do not add up exactly. Items in `look_for` are realistic, "
+            "not perfect, rolls. Tell the player `fix_first` before any purchase, then the top upgrades in plain words with their links "
+            "(the trade site needs a login)."
+            + (" Supports and passives are ranked without the mechanics in damage_not_counted or Impale, so check them before recommending." if missing else "")
+        ),
+    }
+
+
+def _apply_anoint(client: PoB2Client, build_id: str, name: str) -> None:
+    raw = client.call("measure_changes", build_id=build_id, changes=[{"slot": "Amulet", "anoint": name}], want_raw=True)["results"][0]["raw"]
+    client.call("equip_item", build_id=build_id, slot_name="Amulet", raw_text=raw)
+
+
+def weak_points(client: PoB2Client, conn: sqlite3.Connection, code_or_xml: str) -> list[dict[str, Any]]:
+    """Worn rares and the anoint of a finished build that an ordinary replacement would clearly beat. For guide checks."""
+    work = client.call("import_build", code_or_xml=code_or_xml, build_id=f"weak-{uuid.uuid4().hex[:8]}")["build_id"]
+    try:
+        found = find_upgrades(client, conn, work, top=99, league=trade_search.TRADE_LEAGUE, areas=("gear", "anoint"))
+        return [
+            r for r in found["upgrades"]
+            # An amulet without any anoint is reported as an unused slot.
+            if _weight(r, "balanced") >= (_WEAK_ITEM if "slot" in r else _WEAK_ANOINT if r["now"] else math.inf)
+        ]
+    finally:
+        client.call("delete_session", build_id=work)
+
+
+def _campaign_profile(level: int) -> str:
+    """The same campaign progress that create_build and draft_stage assume at this level, so all three agree on gem tiers."""
+    return profiles.campaign_state(level)[0]

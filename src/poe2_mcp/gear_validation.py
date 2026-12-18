@@ -1436,10 +1436,10 @@ def validate_item(raw_text: str) -> list[dict[str, Any]]:
     except Exception as exc:  # lupa missing, or an absent or unreadable vendor checkout
         return [
             _finding(
-                "warning",
+                "error",
                 "affix_data_unavailable",
                 "item",
-                "The vendored PoB2 affix tables could not be loaded, so gear was not checked.",
+                "Item data could not be loaded, so this item was not checked. The installation is incomplete: run `python scripts/setup.py`.",
                 {"reason": type(exc).__name__},
             )
         ]
@@ -1464,8 +1464,9 @@ def validate_item(raw_text: str) -> list[dict[str, Any]]:
         ]
     indexes = [i for i, base in enumerate(candidates) if base["id"] == item.base_id]
     if not indexes:
-        # Same-named bases can differ in tags. Try each kind and accept the best fit.
-        indexes = list({base["tags"]: i for i, base in enumerate(candidates)}.values())
+        # Same-named bases can differ in tags or implicits (a Two-Stone Ring is three bases). Try each and accept the best fit,
+        # so an item has to match one of them as a whole.
+        indexes = list({(base["tags"], str(base.get("implicit") or "")): i for i, base in enumerate(candidates)}.values())
     if item.rarity in ("UNIQUE", "RELIC"):
         unique = _uniques().get(item.name.lower())
         results = [_Checker(item, index).run_unique(unique) for index in indexes]

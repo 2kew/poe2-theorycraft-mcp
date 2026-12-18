@@ -9,6 +9,7 @@ description = "Agent-native Path of Exile 2 (Patch 1.0.0) theorycrafting, intera
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "lupa>=2.4",
     "mcp>=2.3,<3",
     "pydantic>=2.0",
     "pywin32>=306; sys_platform == 'win32'",

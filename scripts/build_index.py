@@ -114,7 +114,7 @@ def build_index(
 
     snapshot_overlay = datamine_snapshot
     if snapshot_overlay is None and use_datamine_overlay:
-        snapshot_overlay = datamine.load_latest_snapshot()
+        snapshot_overlay = datamine.load_overlay()
 
     # Build into a unique temp database -> validate -> publish.
     db_path.parent.mkdir(parents=True, exist_ok=True)

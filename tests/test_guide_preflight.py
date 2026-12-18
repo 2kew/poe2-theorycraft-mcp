@@ -38,6 +38,8 @@ def validators(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, str]
     )
     install("poe2_mcp.progression_validation", validate_progression=lambda spec: [dict(f) for f in results["progression"]])
     install("poe2_mcp.rotation_validation", validate_rotations=lambda spec: [dict(f) for f in results["rotation"]])
+    # These guides are one tiny stage on purpose.
+    monkeypatch.setattr("poe2_mcp.guide_preflight.check_finished", lambda spec: [])
     return results
 
 

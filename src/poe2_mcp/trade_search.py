@@ -22,16 +22,20 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import statistics
 from collections.abc import Iterable
 from functools import lru_cache
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 from pathlib import Path
 from typing import Any
 
 from poe2_mcp.config import POB2_SRC_DIR
 
-TRADE_LEAGUE = "Conquerors of Wraeclast"
+TRADE_LEAGUE = "Conquerors of Wraeclast"  # used when the site's own list cannot be read
+_LEAGUES_URL = "https://www.pathofexile.com/api/trade2/data/leagues"
 
 # The site allows a logged-in query a complexity of 200. A weighted group costs 54 and each stat in it 4.
 MAX_WEIGHTED_STATS = 16
@@ -62,6 +66,58 @@ _LOCAL_DEFENCE = {  # trade filter: (item field, its "+# to" stat)
     "es": ("energy_shield", "explicit.stat_4052037485"),
 }
 _STAT_ID_RE = re.compile(r'\["id"\] = "([a-z]+\.[^"]+)",\s*\["text"\] = "((?:[^"\\]|\\.)*)"')
+
+
+@lru_cache(maxsize=1)
+def current_league() -> str:
+    """The running softcore trade league, so that links keep working after a new league starts. Asked once per run;
+    POE2_TRADE_LEAGUE overrides it."""
+    if chosen := os.environ.get("POE2_TRADE_LEAGUE", "").strip():
+        return chosen
+    try:
+        with urlopen(Request(_LEAGUES_URL, headers={"User-Agent": "poe2-theorycraft-mcp"}), timeout=5) as res:
+            names = [str(row["id"]) for row in json.load(res)["result"] if row.get("realm") == "poe2"]
+    except Exception:
+        return TRADE_LEAGUE
+    return next((n for n in names if n not in ("Standard", "Hardcore") and not re.match(r"(HC|SSF|Hardcore|Solo)\b", n)), TRADE_LEAGUE)
+
+
+def trade_url(search: dict[str, Any], league: str | None = None) -> str:
+    """One stored search as a link. The guide page does the same in JavaScript (`tradeQuery` in web_guide.py)."""
+
+    def at_least(values: dict[str, float]) -> dict[str, Any]:
+        return {"filters": {key: {"min": value} for key, value in values.items()}}
+
+    kind: dict[str, Any] = {} if search.get("name") else {"rarity": {"option": "nonunique"}}
+    if search.get("category"):
+        kind["category"] = {"option": search["category"]}
+    filters: dict[str, Any] = {"type_filters": {"filters": kind}}
+    if search.get("lvl"):
+        filters["req_filters"] = {"filters": {"lvl": {"max": search["lvl"]}}}
+    if search.get("max"):
+        filters["trade_filters"] = {"filters": {"price": {"max": search["max"]}}}
+    if search.get("equipment"):
+        filters["equipment_filters"] = at_least(search["equipment"])
+    stats: list[dict[str, Any]] = []
+    if search.get("weights"):
+        weighted = []
+        for part in search["weights"].split(" "):
+            stat, weight = part.split(":")
+            stat_id = f"implicit.stat_{stat[1:]}" if stat.startswith("i") else f"explicit.stat_{stat}"
+            weighted.append({"id": stat_id, "value": {"weight": float(weight)}})
+        stats.append({"type": "weight", "value": {"min": search["min"]}, "filters": weighted})
+    if search.get("stats"):
+        stats.append({"type": "and", "filters": [{"id": i, "value": {"min": v}} for i, v in search["stats"].items()]})
+    query = {
+        "query": {
+            "status": {"option": "securable"},
+            **{key: search[key] for key in ("name", "type") if search.get(key)},
+            "filters": filters,
+            "stats": stats,
+        },
+        "sort": {"statgroup.0": "desc"} if search.get("weights") else {"price": "asc"},
+    }
+    return f"https://www.pathofexile.com/trade2/search/poe2/{quote(league or current_league())}?q={quote(json.dumps(query, separators=(',', ':')))}"
 
 
 @lru_cache(maxsize=1)
@@ -202,7 +258,7 @@ def _rare_query(item: dict[str, Any], stage_type: str) -> dict[str, Any] | None:
     return query
 
 
-def build_trade_searches(measured: dict[str, Any], stage_type: str, level: int = 0) -> dict[str, dict[str, Any]]:
+def build_trade_searches(measured: dict[str, Any], stage_type: str, level: int = 0, budget: float | None = None) -> dict[str, dict[str, Any]]:
     """Turn the worker's `trade_weights` result into one trade search per equipped item, keyed by PoB2 slot name."""
     level = level or int(measured.get("level") or 0)
     items = {i["key"]: i for i in measured.get("items") or []}
@@ -213,6 +269,8 @@ def build_trade_searches(measured: dict[str, Any], stage_type: str, level: int =
             out[key] = {"name": item["name"], "type": item["base_name"], "stats": _minimums(item, unique_share, 8)}
             if 0 < level < 100:
                 out[key]["lvl"] = level
+            if budget:
+                out[key]["max"] = _round(budget)
             continue
         if not item.get("weights") and key.startswith("Weapon "):
             # PoB2 only measures the weapon set the main skill uses. The same weapon often sits in both sets.
@@ -222,8 +280,12 @@ def build_trade_searches(measured: dict[str, Any], stage_type: str, level: int =
         query = None
         if item.get("category") and not item["category"].startswith("flask"):
             query = _rare_query(item, stage_type)
+        if query and budget:
+            query["max"] = _round(budget)
         # Flasks, charms and items without a measurable stat: the same base with the guide's mods at a fair roll.
         out[key] = query or {"type": item["base_name"], "stats": _minimums(item, _BASE_SHARE, 4)}
+        if not query and (budget or stage_type != "pinnacle"):
+            out[key]["max"] = _round(budget) if budget else _BUDGET.get(stage_type, _BUDGET["endgame"])  # the player's price cap holds for every link
         if 0 < level < 100:
             out[key]["lvl"] = level
     return out

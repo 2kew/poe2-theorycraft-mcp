@@ -26,7 +26,7 @@ from poe2_mcp.config import DB_PATH, GUIDES_DIR, POB2_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec, PUBLIC_VIEWER_BASE_URL, decode_guide_share_code, encode_guide_share_code, format_guide_share_url
 from poe2_mcp.guide_preflight import build_report, check_private_data, run_preflight
 from poe2_mcp.pob_codec import strip_code_identifiers
-from poe2_mcp.trade_search import TRADE_LEAGUE
+from poe2_mcp.trade_search import current_league
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 SHOWCASE_SLUGS = (
@@ -1237,7 +1237,7 @@ def _build_index_html(docs_dir: Path) -> Path:
         shareUrl,
         agentSnippet,
         howToPlay: normalizeHowToPlay(spec.how_to_play, spec.stages),
-        tradeLeague: "{TRADE_LEAGUE}",
+        tradeLeague: "{current_league()}",
         stages: (spec.stages || []).map(normalizeStage),
         validationFindings: normalizeFindings(spec.validation_findings),
         verificationTests: spec.verification_tests || [],

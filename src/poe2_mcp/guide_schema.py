@@ -74,6 +74,8 @@ class ProgressionStageSpec(BaseModel):
     damage_gaps: list[dict[str, Any]] = Field(default_factory=list)
     # Filled in by publishing: one trade site search per equipped item, keyed by PoB2 slot name.
     trade_searches: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Highest price per item in the trade links, in exalted orbs. Empty uses the usual price for this stage type.
+    trade_budget: float | None = Field(default=None, gt=0)
     # True allows gear that cannot normally be obtained; every rendered output is marked as hypothetical.
     simulation_only: bool = False
     skills: list[SkillGroupSpec] = Field(default_factory=list)
@@ -108,6 +110,7 @@ class BuildGuideSpec(BaseModel):
     ascendancy: str
     endgame_pivot_ascendancy: str | None = None
     budget: str = ""  # blank shows as "not stated"
+    covers_only: str = ""  # what a deliberately partial guide covers, shown to players
     playstyle_tags: list[str] = Field(default_factory=list)
     overview: str = ""
     how_to_play: dict[str, Any] = Field(default_factory=dict)
@@ -120,6 +123,11 @@ class BuildGuideSpec(BaseModel):
     author: str = "poe2-theorycraft"
     # Written by publishing (see guide_preflight); anything supplied by an author is replaced.
     validation_findings: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version_text(cls, value: Any) -> Any:
+        return str(value) if isinstance(value, (int, float)) else value
 
     @field_validator("how_to_play")
     @classmethod

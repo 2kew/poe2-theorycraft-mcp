@@ -1,6 +1,8 @@
 # PoE2 Theorycrafting Agent Playbook (Patch 1.0.0+)
 
-Use this workflow whenever a player asks for an OP build, a crazy interaction, or a pivot guide for an existing character.
+Call `start_here(task)` first. It gives the questions to ask, the defaults and the steps for a leveling guide, an endgame guide, improving a character or changing a build. This file has the details.
+
+**Do not wait for the player to notice what is missing.** Most players do not know that a build needs an anoint, that a buff has to be kept up while mapping, or that a damage number leaves something out. Every check below exists because an experienced player once had to point it out.
 
 ## 1. Anti-Hallucination Rules (Strict)
 - **Never guess PoE1 rules.** PoE2 uses Spirit reservations, tiered support gem families, single-step damage conversion, Meta-gem energy triggers, and Weapon Set passives.
@@ -18,20 +20,28 @@ Keep the returned build ID as the baseline and clone it for changes. Verify the 
 
 If a live import reports negative Spirit, check PoB's quest reward settings before recommending a gear or aura change. PoB can import the Spirit rewards for King In The Mists, Ignagduk and Lythara as unchecked. Test confirmed rewards on a clone. Label unconfirmed rewards as assumptions and keep the raw result available for comparison.
 
+### Improving a character ("what should I upgrade?")
+
+1. `refresh_pob_character`, or `import_build` for a code or link. Mention `import_warnings` first.
+2. `find_upgrades(build_id, goal, budget_exalted)`. It measures realistic replacements for every worn rare, every possible anoint, supports and reachable passives, and lists unused slots and unmet requirements in `fix_first`. On an Impale build it measures the whole combo.
+3. Check surprising gains on a `clone_build`. Put the top changes together there, because the gains do not add up exactly.
+4. Answer with free fixes first, then three to five upgrades (gain, what to look for, trade link), then what is already good.
+
 ### A. Fresh Build ("I want an OP Deadeye / Assassin / etc.")
 1. Call `get_patch_info` and `get_class_overview(class_name)`.
 2. Call `suggest_pivots(class_name, level, budget)` and `find_synergies` / `find_mechanic_loops` / `find_scaling_stacks` to uncover broken multi-axis scaling or closed trigger/charge loops.
 3. Spin up two live PoB2 builds (`create_build` -> `clone_build`):
    - **Leveling / Pre-Swap** (campaign-friendly skills, cheap rares, no build-enabling uniques required)
    - **Endgame / Post-Swap** (full interaction loop, optimized passives, uniques, supports)
-4. Run `optimize_supports`, `optimize_passives`, and `rank_uniques_for_slot` to squeeze real DPS & EHP per point.
+   - For an endgame guide, make a ladder: `early_maps` with cheap gear, `endgame` with an ordinary budget, `pinnacle` with the best items. Do not publish only the most expensive version.
+4. Start from a measured base instead of inventing one. `rank_main_skills` shows which skills are strong at a level. `draft_stage` then builds a whole stage (weapon, supports, tree, aura, runes, gear, flasks, anoint) and returns the filled-in `guide_stage`; call it again with `from_build_id` and a higher level or price for the next stage. `equip_realistic_gear` and `spend_passive_points` do the single parts. Then run `optimize_supports`, `optimize_passives`, and `rank_uniques_for_slot`, then `find_upgrades` on every endgame stage, and apply what it finds. Publishing repeats the gear and anoint part and lists weak points in `improve_before_publishing`.
 5. Check playability floors via `get_build_stats` **and run `audit_build_feel`** on every stage:
    - `spirit_unreserved >= 0`
    - `fire_res >= 75`, `cold_res >= 75`, `lightning_res >= 75`, positive `chaos_res` (or `chaos_inoculation`)
    - Unmet attribute warnings == `[]`
    - Strong `phys_max_hit` and `total_ehp`
    - Mana / life sustain validated via `simulate_combat_loop` if triggers or high cast rates are used.
-6. Publish the standardized interactive guide using `publish_build_guide` (passing `BuildGuideSpec` with stages referencing each live `build_id`). On campaign and early-leveling stages, always populate `leveling_steps` with granular, level-by-level Uncut Skill/Support/Spirit Gem picks (verified against real Uncut Gem Tiers in `data/poe2.db`), socket/link swaps, early passive click order, and vendor checks — while keeping endgame stages concise without `leveling_steps`. This emits a Maxroll-style HTML guide + persistent checklist (`guides/<slug>.html`), verified PoB2 share codes per stage, and a portable `POE2GUIDE1:` agent-to-agent share code (`import_build_guide`).
+6. Publish the standardized interactive guide using `publish_build_guide` (passing `BuildGuideSpec` with stages referencing each live `build_id`). On campaign and early-leveling stages, always populate `leveling_steps` with granular, level-by-level Uncut Skill/Support/Spirit Gem picks (verified against real Uncut Gem Tiers in `data/poe2.db`), socket/link swaps, early passive click order, and vendor checks — while keeping endgame stages concise without `leveling_steps`. This emits an interactive HTML guide + persistent checklist (`guides/<slug>.html`), verified PoB2 share codes per stage, and a portable `POE2GUIDE1:` agent-to-agent share code (`import_build_guide`).
    - **Publishing workflow:** call `get_guide_template` (`leveling` or `endgame`), fill in every `<replace: ...>` marker, then run `validate_build_guide` until `ok` is true. It writes nothing. `publish_build_guide` runs the same checks and refuses definite errors with `repair_steps`. Warnings do not block, but they appear in the published guide, so fix or explain them.
    - **Label every damage number (`damage_profiles`).** `ordinary` has no temporary buffs, `buffed` has the listed conditions on, and `rotation` is averaged over the real button sequence. Each needs `dps`, `skill`, `variant`, `enemy`, `assumptions` and `method`. Endgame stages need all three. When a figure is unknown, use `dps: null` and say so in `method` (for example "not modeled in PoB2"). Never use 0.
    - **Explain upkeep (`mechanic_upkeep`).** For each condition the damage depends on, give the `mechanic`, its `source`, the player's `action` and `when`.
@@ -46,7 +56,7 @@ If a live import reports negative Spirit, check PoB's quest reward settings befo
    - **How to Play rotations (`how_to_play: {mapping, bossing, tips}`):**
      - **Never waste a rotation step telling players to toggle persistent Spirit auras on** (`Herald of Blood`, `Grim Bargain`, `Wind Dancer`, `Ghost Dance`, `Blasphemy`, etc.) — persistent Spirit reservations are assumed active.
      - **Always identify & explain every active 0-Spirit enabler / maintenance buff** (e.g. `Blood Sacrifice`, `Shroud`, `Bone Offering`, `Infernal Cry`, `Sniper's Mark`, `Charged Staff`, `Tempest Bell`, `Mana Tempest`) in BOTH Mapping and Bossing. Read the skill's exact DB description and explain **why** keeping it up makes the clear loop work (e.g., `Blood Sacrifice` guarantees 100% Bleed on Hit + Presence Corrupted Blood, enabling `Viper's Pledge` bleed-chaining and `Herald of Blood` explosions while mapping).
-     - **Trade links are made for you.** Publishing measures what each stat is worth on the build and gives every item a weighted trade search. Leave `trade_url` empty unless you need a special search. Players must be logged in to the trade site. Links are open before the top-end stage (`pinnacle`, or level 95+): the best items of any base within a budget the player can change. So name the base to aim for in `target_base` and say what it adds, but do not call it required unless the build fails without it. Top-end links ask for the exact base of weapons with a built-in bonus, at any price.
+     - **Trade links are made for you.** Publishing measures what each stat is worth on the build and gives every item a weighted trade search. Leave `trade_url` empty unless you need a special search. Players must be logged in to the trade site. Links are open before the top-end stage (`pinnacle`, or level 95+): the best items of any base within a budget the player can change. If the player named a budget, set `trade_budget` (exalted per item) on the stage. So name the base to aim for in `target_base` and say what it adds, but do not call it required unless the build fails without it. Top-end links ask for the exact base of weapons with a built-in bonus, at any price.
      - **Publishing checks the build against game data.** It refuses gems the live game has removed (`gem_retired`), granted skills without their item or passive, skills the weapon cannot use, uniques on the wrong base, changed implicits and rune lines the sockets cannot hold.
      - **Passives change with the class.** Node 34168 is Crashing Wave for a Monk and Assassinate for a Shadow, with other stats. Always pass `class_name` to the search tools. Publishing refuses another class's name for a passive you take (`passive_wrong_class_name`).
      - **Match PoB2's defaults to the character.** PoB2 puts the enemy 2 metres away, so set `enemyDistance` to 50 (5 metres) for a ranged build. It also grants every quest reward at any level, so switch off the ones the character has not reached yet.

@@ -225,7 +225,7 @@ def test_optimize_supports_mana_budget_and_full_candidate_set() -> None:
         res = optimizer.optimize_supports(client, conn, "b1", max_mana_cost=20.0, progression_profile="act1_end")
     assert res["support_tier_cap"] == 1
     assert res["truncated_count"] == 0 and res["evaluated_candidates"] == res["total_eligible_candidates"]
-    assert "Rapid Attacks I" in res["mana_rejected"]
+    assert res["mana_rejected_count"] == 1
     assert res["top_supports"][0]["name"] == "Cold Attunement"
     assert all(r["within_mana_budget"] for r in res["top_supports"])
 

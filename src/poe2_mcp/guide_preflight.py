@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ValidationError
 
 from poe2_mcp import keywords, privacy, profiles
-from poe2_mcp.feel_audit import STAGE_TYPES, resolve_stage_type
+from poe2_mcp.feel_audit import STAGE_TARGETS, STAGE_TYPES, resolve_stage_type
 from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_codec import check_build_xml, decode_pob_code, strip_identifiers
 
@@ -257,6 +257,12 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
             "damage_gaps counted_in": list(GAP_FIGURES),
             "damage_gaps adds": "number or [low, high], only when counted_in names a figure",
         },
+        "stages_needed": (
+            "The template shows one stage. A leveling guide needs several, from level 1 to the first maps: for example Lv 1-15 and 16-32 (campaign_early), 33-64 (campaign_late) and 65-75 (early_maps)."
+            if kind == "leveling"
+            else "The template shows one stage. An endgame guide needs a ladder: cheap gear (early_maps), an ordinary budget (endgame) and the best items (pinnacle)."
+        )
+        + " Each stage is its own build with supports, passives and gear for its level. Publishing refuses a stage where they are missing.",
         "notes": [
             f"Replace every '{PLACEHOLDER} ...>' marker. Publishing with one left in is refused.",
             "dps is a positive number, or null with a method such as 'not modeled in PoB2'. Never 0. For a one-use burst, leave dps null and put the damage of the whole combo in `total_damage` (a number or [low, high]).",
@@ -874,7 +880,9 @@ def check_damage_gaps(st: Any, base: str) -> list[Finding]:
             finding("error", "effect_does_not_apply", f"{base}.damage_profiles", str(line), repair="Raise the gem's level in the build, or disable it and measure the damage again.")
         )
     if coverage.get("custom_modifiers_active"):
-        out.append(finding("warning", "custom_modifiers_active", f"{base}.live_stats", "Custom modifiers are switched on, so PoB2's figures include adjustments you typed in. Say which in the profile's method."))
+        typed = coverage["custom_modifiers_active"] if isinstance(coverage["custom_modifiers_active"], list) else []
+        lines = f" Typed in: {'; '.join(typed[:6])}." if typed else ""
+        out.append(finding("warning", "custom_modifiers_active", f"{base}.live_stats", f"Custom modifiers are switched on, so PoB2's figures include adjustments you typed in. Say which in the profile's method.{lines}"))
     out.extend(_overfull_figures(st, base))
     offense = (st.live_stats or {}).get("offense") or {}
     answered: set[str] = set()
@@ -948,9 +956,81 @@ def resolve_kind(st: Any) -> str:
         return ""
 
 
+# What a stage needs before a stranger can play it: (supports on one skill, share of level-up passives spent, ascendancy points).
+_FINISHED = {
+    "campaign_early": (1, 0.75, 0),
+    "campaign_late": (2, 0.75, 2),
+    "early_maps": (3, 0.85, 4),
+    "endgame": (4, 0.9, 6),
+    "pinnacle": (4, 0.9, 8),
+}
+_LEVELING_ENDS = 60
+
+
+def check_finished(spec: BuildGuideSpec) -> list[Finding]:
+    """Refuse a guide that is only a sketch. Readers follow it as written and cannot tell that the hard part is missing."""
+    out: list[Finding] = []
+    for i, st in enumerate(spec.stages):
+        char, kind = (st.live_stats or {}).get("character") or {}, resolve_kind(st)
+        if st.simulation_only or kind not in _FINISHED or not char.get("level"):
+            continue
+        build, level = st.build_id or "the build", int(char["level"])
+        supports, share, ascendancy = _FINISHED[kind]
+
+        def add(code: str, field: str, message: str, repair: str) -> None:
+            out.append(finding("error", code, f"stages[{i}].{field}", f"{st.label}: {message}", repair=repair))
+
+        skills = (st.live_stats or {}).get("skills")  # left out of a saved guide
+        main = next((s for s in skills or [] if s.get("is_main")), None)
+        # Only supports that are switched on and work with the skill count, and only on the skill the stage is about.
+        linked = sum(1 for g in (main or {}).get("gems") or [] if g.get("support") and g.get("enabled", True) and not g.get("err")) if main and main.get("enabled", True) else 0
+        if skills is not None and level >= 8 and linked < supports:
+            add("unfinished_supports", "skills", f"the main skill has {linked} working support gem(s). This stage needs at least {supports}.",
+                f"Run optimize_supports on {build} with fill_slots, then set_skill_setup with the recommended link.")
+        dps = float(((st.live_stats or {}).get("offense") or {}).get("combined_dps") or 0)
+        floor = STAGE_TARGETS[kind]["dps_floor"]
+        claimed = max((float(p.get("dps") or 0) for p in (st.damage_profiles or {}).values() if isinstance(p, dict)), default=0)
+        if skills is not None and dps < 0.1 * floor and claimed < floor:
+            add("no_damage", "damage_profiles", f"the main skill deals {dps:,.0f} damage per second, and {floor:,.0f} is the least that works here.",
+                f"Check the main skill and its weapon on {build} (get_build_stats). If PoB2 cannot count this build's damage, give your estimate in damage_profiles with its method. Otherwise choose another skill (rank_main_skills, then draft_stage).")
+        used = char.get("passive_points_used")
+        if used is not None and used < int(share * (level - 1)):
+            add("unfinished_passives", "passives", f"only {used} passive points are spent, but a level {level} character has at least {level - 1}.",
+                f"Run spend_passive_points on {build}, then adjust with modify_passives.")
+        if (char.get("ascendancy_points_used") or 0) < ascendancy:
+            add("unfinished_ascendancy", "passives", f"{char.get('ascendancy_points_used') or 0} ascendancy points are spent. Players have about {ascendancy} by then.",
+                f"Choose the ascendancy with set_class_and_level, then run spend_passive_points on {build}.")
+        if (st.feel_audit or {}).get("grade") == "D":
+            fails = " ".join(str(g.get("message")) for g in st.feel_audit.get("gates") or [] if g.get("status") == "FAIL")
+            add("not_playable", "feel_audit", f"this stage is graded D, so a player would struggle with it. {fails}".strip(),
+                f"Fix these on {build}: equip_realistic_gear fills empty slots and resistances, and find_upgrades shows what helps most. If the idea cannot reach it, choose another main skill (rank_main_skills, then draft_stage).")
+    real = [st for st in spec.stages if not st.simulation_only]
+    # Copies of the same stage are still one version of the build.
+    versions = {(resolve_kind(st), ((st.live_stats or {}).get("character") or {}).get("level"), round(float(((st.live_stats or {}).get("offense") or {}).get("combined_dps") or 0))) for st in real}
+    if real and len(versions) == 1 and resolve_kind(real[0]) in ("endgame", "pinnacle") and (real[0].live_stats or {}).get("character"):
+        if spec.covers_only.strip():
+            out.append(finding("warning", "partial_guide", "covers_only", f"This guide only covers: {spec.covers_only.strip()}"))
+        else:
+            out.append(finding("error", "one_price_only", "stages",
+                "The guide shows one version of the build. Players with less or more to spend have nothing to follow, and nobody sees how to get there.",
+                repair="Add a cheaper step (early_maps) and a better one with draft_stage: the same skill with another level and `price`. "
+                "Only if the player asked for exactly one version, say so in `covers_only`."))
+    levels = [int(n) for st in spec.stages for n in re.findall(r"\d+", st.level_range or "")]
+    kinds = {resolve_kind(st) for st in spec.stages}
+    if "campaign_early" in kinds and levels and max(levels) < _LEVELING_ENDS:
+        if spec.covers_only.strip():
+            out.append(finding("warning", "partial_guide", "covers_only", f"This guide only covers: {spec.covers_only.strip()}"))
+        else:
+            out.append(finding("error", "leveling_guide_stops_early", "stages",
+                f"The guide ends at level {max(levels)}, in the middle of the campaign. The player would have nothing to follow after that.",
+                repair="Add a stage for every act or two up to the first maps (campaign_late, early_maps): draft_stage with from_build_id of the last stage and a higher level. "
+                "Only if the player asked for a part of the campaign, say which part in `covers_only`."))
+    return out
+
+
 def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
     """Run every check against a hydrated spec. Reads only; a pobb.in link in pob_code is not fetched."""
-    out = check_authored_fields(spec)
+    out = [*check_authored_fields(spec), *check_finished(spec)]
     sibling: list[Finding] = []
     for i, st in enumerate(spec.stages):
         base = f"stages[{i}]"
@@ -972,6 +1052,9 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
         if resolve_kind(st) in ("endgame", "pinnacle"):
             for free in (st.live_stats or {}).get("unused_slots") or []:
                 out.append(finding("warning", "unused_slot", f"{base}.live_stats.unused_slots", f"{free}. Fill it, or tell players what goes there."))
+        spare = (((st.live_stats or {}).get("defense") or {}).get("spirit_unreserved")) or 0
+        if spare >= 30 and not st.simulation_only:
+            out.append(finding("warning", "unused_spirit", f"{base}.skills", f"{st.label}: {spare:.0f} Spirit is not used. A persistent buff costs nothing else, so add one or say what the Spirit is kept for."))
         out.extend(check_damage_gaps(st, base))
         if not st.pob_code:
             continue
@@ -1003,6 +1086,9 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
                         f"or set {base}.simulation_only=true to publish it as hypothetical gear."
                     )
         sibling.extend(gear)
+    kinds = {resolve_kind(st) for st in spec.stages}
+    if "pinnacle" in kinds and not kinds & {"early_maps", "endgame"}:
+        out.append(finding("warning", "no_budget_stage", "stages", "The guide only shows the most expensive version. Add an early_maps or endgame stage with gear that most players can buy."))
     sibling.extend(run_validator("progression", spec)[0])
     sibling.extend(run_validator("rotation", spec)[0])
     for f in sibling:
@@ -1011,6 +1097,10 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
             if example not in (None, "", [], {}):
                 f["example"] = example
     return _merge(out, sibling)
+
+
+# Not mistakes, but what an experienced player would change first.
+IMPROVEMENT_CODES = frozenset({"weak_item", "weak_anoint", "unused_slot", "unused_spirit", "no_budget_stage", "damage_profiles_missing"})
 
 
 def build_report(findings: list[Finding]) -> dict[str, Any]:
@@ -1028,7 +1118,9 @@ def build_report(findings: list[Finding]) -> dict[str, Any]:
     not_run = list(dict.fromkeys(f["path"] for f in findings if f["code"] == "check_not_run"))
     if not_run:
         steps.append(f"These checks crashed or are missing: {', '.join(not_run)}. Tell the player they are unverified.")
-    return {"ok": not errors, "errors": errors, "warnings": warnings, "repair_steps": steps, "checks_not_run": not_run}
+    better = list(dict.fromkeys(f["message"] for f in warnings if f["code"] in IMPROVEMENT_CODES))
+    report = {"ok": not errors, "errors": errors, "warnings": warnings, "repair_steps": steps, "checks_not_run": not_run}
+    return {**report, "improve_before_publishing": better} if better else report
 
 
 class GuidePreflightError(ValueError):

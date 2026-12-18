@@ -1291,6 +1291,7 @@ def build_spec(s1: dict[str, Any], s2: dict[str, Any], fa1: dict[str, Any], fa2:
     return BuildGuideSpec(
         slug=SLUG,
         title="Nightfang Shadow — Patch 1.0 Dagger Assassin (Lv 1 → 1st Ascendancy)",
+        covers_only="levels 1 to 28, which is Act 1, Act 2 and the first Ascendancy.",
         subtitle=(
             "Play a two-dagger Assassin from level 1 to your first Ascendancy, with every gem, weapon and passive point in order."
         ),

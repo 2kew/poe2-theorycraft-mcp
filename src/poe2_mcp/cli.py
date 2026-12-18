@@ -21,7 +21,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("info", help="Print indexed PoE2 patch & class summary")
 
     p_sync = sub.add_parser("sync", help="Sync PathOfBuilding-PoE2 upstream and rebuild index")
-    p_sync.add_argument("--branch", default="dev")
+    p_sync.add_argument("--branch", default="tested", help="'tested' (default), or an upstream branch such as dev")
 
     p_idx = sub.add_parser("index", help="Rebuild SQLite index from PoB2")
     p_idx.add_argument("--reuse-dump", action="store_true")
@@ -46,6 +46,8 @@ def main(argv: list[str] | None = None) -> None:
     p_piv.add_argument("--level", type=int, default=90)
     p_piv.add_argument("--budget", default="mid")
 
+    sub.add_parser("doctor", help="Check the installation and run one test simulation")
+    sub.add_parser("connect", help="Show how to add this server to your AI app, with the right paths")
     sub.add_parser("smoke", help="Run quick live PoB2 LuaJIT smoke check")
     sub.add_parser("guides", help="List saved interactive build guides")
     sub.add_parser("saves", help="List locally saved Path of Building (PoE2) build XML snapshots")
@@ -88,6 +90,18 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "serve":
         from poe2_mcp.server import main as serve_main
         serve_main()
+        return
+
+    if args.cmd in ("doctor", "connect"):
+        from poe2_mcp import health
+
+        if args.cmd == "connect":
+            print(health.connect_help())
+            return
+        report = health.doctor()
+        print(json.dumps(report, indent=2))
+        if not report["ok"]:
+            sys.exit(1)
         return
 
     if args.cmd == "sync":

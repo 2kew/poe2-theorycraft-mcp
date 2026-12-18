@@ -50,7 +50,7 @@ from poe2_mcp.guide_schema import (
 from poe2_mcp.pob_client import PoB2Client, get_pob_client
 from poe2_mcp.pob_codec import check_build_xml, decode_pob_code, drop_unequipped_items, encode_pob_code, strip_code_identifiers, strip_identifiers
 from poe2_mcp.rotation_cost import other_set_warnings
-from poe2_mcp.trade_search import TRADE_LEAGUE, build_trade_searches
+from poe2_mcp.trade_search import build_trade_searches, current_league
 from poe2_mcp.tree_layout import build_guide_tree_payload
 
 
@@ -5306,7 +5306,7 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "agentPrefix": agent_prefix,
         "agentSnippet": "" if agent_prefix else eff_snippet,
         "howToPlay": getattr(spec, "how_to_play", {}) or {},
-        "tradeLeague": TRADE_LEAGUE,
+        "tradeLeague": current_league(),
         "stages": [_compact_stage_for_ui(st) for st in spec.stages],
         "verificationTests": [vt.model_dump() for vt in spec.verification_tests],
         "validationFindings": spec.validation_findings,
@@ -5471,8 +5471,9 @@ def player_note(finding: dict[str, Any]) -> str:
     """What a check result means for someone following the guide, or "" when only its author can act on it."""
     message, code = str(finding.get("message") or ""), finding.get("code")
     if code == "custom_modifiers_active":
-        return "This guide's author changed the Path of Building numbers by hand here, so importing the code with default settings can show something else."
-    if finding.get("severity") == "error" or code in ("feel_audit_failed", "passive_point_budget"):
+        typed = message.split("Typed in: ", 1)[1].rstrip(".") if "Typed in: " in message else ""
+        return "This guide's author changed the Path of Building numbers by hand here" + (f" ({typed})" if typed else "") + ", so the numbers can differ from your own character."
+    if finding.get("severity") == "error" or code in ("feel_audit_failed", "passive_point_budget", "partial_guide"):
         return message
     if code == "profile_unverified" and (m := re.match(r"The (\w+) figure", message)):
         return f"The {m[1]} damage on this stage is an estimate or unknown. Nobody has measured it in the game."
@@ -5999,7 +6000,7 @@ def _add_trade_searches(spec: BuildGuideSpec, client: PoB2Client, remeasure: boo
                 stage_type = "endgame"
             if level >= 95:
                 stage_type = "pinnacle"
-            st.trade_searches = build_trade_searches(measured, stage_type, level)
+            st.trade_searches = build_trade_searches(measured, stage_type, level, st.trade_budget)
         except Exception as exc:
             st.trade_searches = {}
             findings.append(
@@ -6011,6 +6012,53 @@ def _add_trade_searches(spec: BuildGuideSpec, client: PoB2Client, remeasure: boo
                 )
             )
     return findings
+
+
+_WEAK_POINTS: dict[str, list[dict[str, Any]]] = {}
+
+
+def _weak_points_of(client: PoB2Client, pob_code: str) -> list[dict[str, Any]]:
+    """Remembered, because a guide is usually validated several times while only its text changes."""
+    from poe2_mcp import db, upgrades
+
+    if pob_code not in _WEAK_POINTS:
+        with db.connect_db() as conn:
+            found = upgrades.weak_points(client, conn, pob_code)
+        while len(_WEAK_POINTS) >= 32:
+            del _WEAK_POINTS[next(iter(_WEAK_POINTS))]
+        _WEAK_POINTS[pob_code] = found
+    return _WEAK_POINTS[pob_code]
+
+
+def _check_weak_points(spec: BuildGuideSpec, client: PoB2Client) -> list[dict[str, Any]]:
+    """Tell the author which worn items an ordinary replacement would beat. Readers would copy them as they are."""
+    findings: list[dict[str, Any]] = []
+    for i, st in enumerate(spec.stages):
+        if not st.pob_code or st.simulation_only or _stage_kind(st) not in ("endgame", "pinnacle"):
+            continue
+        try:
+            rows = _weak_points_of(client, st.pob_code)
+        except Exception as exc:
+            findings.append(finding("warning", "check_not_run", f"stages[{i}].gear_strength", f"Item strength could not be measured ({exc})."))
+            continue
+        for r in rows:
+            gain = f"{r['damage_pct']:+.0f}% damage, {r['toughness_pct']:+.0f}% toughness"
+            if "anoint" in r:
+                text = f"{st.label}: the anoint {r['anoint']} ({r['cost']}) gives {gain} over {r['now']}."
+                code = "weak_anoint"
+            else:
+                keep = f" Keep {', '.join(r['keep_if_possible'])}." if r["keep_if_possible"] else ""
+                text = f"{st.label}: {r['slot']} ({r['now']}) is weak. A realistic one with {'; '.join(r['look_for'])} gives {gain}.{keep}"
+                code = "weak_item"
+            findings.append(finding("warning", code, f"stages[{i}].gear", f"{text} Change it on the build, or say in the guide why it stays."))
+    return findings
+
+
+def _stage_kind(st: ProgressionStageSpec) -> str:
+    try:
+        return resolve_stage_type(st.stage_type, (st.live_stats.get("character") or {}).get("level"))
+    except ValueError:
+        return "endgame"
 
 
 def public_copy(spec: BuildGuideSpec) -> BuildGuideSpec:
@@ -6043,6 +6091,8 @@ def _check_and_render(
         return xml_by_stage, findings, None
     if trade_searches and client is not None:
         findings.extend(_add_trade_searches(spec, client, remeasure=refresh_live))
+    if refresh_live and client is not None:
+        findings.extend(_check_weak_points(spec, client))
     findings.extend(input_warnings or [])
     spec.validation_findings = [
         {**{k: f[k] for k in ("severity", "code", "path", "message")}, "player": player_note(f)} for f in findings

@@ -507,7 +507,7 @@ def test_missing_tables_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
         found = only(validate_item(RIME_CALL))
     finally:
         gear_validation._load_data.cache_clear()
-    assert (found["severity"], found["code"]) == ("warning", "affix_data_unavailable")
+    assert (found["severity"], found["code"]) == ("error", "affix_data_unavailable")
 
 
 # ---------------------------------------------------------------- whole exports

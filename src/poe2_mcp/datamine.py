@@ -1263,6 +1263,21 @@ def load_latest_snapshot(datamine_dir: Path | None = None) -> dict[str, Any] | N
         return None
 
 
+# Gem availability, anoint recipes, ids and icon names for installs without a local snapshot (scripts/export_game_lookup.py).
+PACKAGED_LOOKUP = Path(__file__).with_name("game_lookup.json")
+
+
+def load_overlay() -> dict[str, Any] | None:
+    """Game facts PoB2 does not have: the local snapshot if this PC has one, otherwise the lookup shipped with the project."""
+    snap = load_latest_snapshot()
+    if snap is not None:
+        return snap
+    try:
+        return json.loads(PACKAGED_LOOKUP.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def check_client_freshness(
     datamine_dir: Path | None = None,
     game_path: str | None = None,
@@ -1294,9 +1309,8 @@ def check_client_freshness(
         and isinstance(snap.get("anoint_recipes"), dict)
     )
     matches = bool(live_fp and snap_fp and live_fp == snap_fp)
-    needs_datamine = bool(
-        client_path is not None and (snap is None or not matches or not has_availability)
-    )
+    # Without a local snapshot the packaged lookup is used, so an ordinary player is never sent to read game files.
+    needs_datamine = bool(client_path is not None and snap is not None and (not matches or not has_availability))
     return {
         "client_detected": client_path is not None,
         "client_path": str(client_path) if client_path else None,

@@ -26,7 +26,7 @@ def connect_db(db_path: Path | None = None) -> sqlite3.Connection:
     path = Path(db_path or DB_PATH)
     if not path.exists():
         raise FileNotFoundError(
-            f"PoE2 knowledge index not found at {path}. Run `python scripts/build_index.py` first."
+            f"The game data index is missing ({path}), so setup did not finish. Run `python scripts/setup.py` in the project folder."
         )
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
@@ -679,6 +679,7 @@ def populate_from_dump(
         "built_at": datetime.now(timezone.utc).isoformat(),
         "counts_json": json.dumps(counts),
         "datamine_overlay": "1" if (gem_by_ge or gem_by_name or anoint_by_id) else "0",
+        "overlay_source": str(datamine_snapshot.get("source") or "local") if isinstance(datamine_snapshot, dict) else "",
         "datamine_extracted_at": str(datamine_snapshot.get("extracted_at", "")) if isinstance(datamine_snapshot, dict) else "",
         "datamine_league": str(datamine_snapshot.get("latest_league_string", "")) if isinstance(datamine_snapshot, dict) else "",
         "datamine_fingerprint_json": json.dumps(datamine_snapshot.get("fingerprint")) if isinstance(datamine_snapshot, dict) and datamine_snapshot.get("fingerprint") else "",
@@ -861,15 +862,11 @@ def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
         warnings.append(
             "Local PoE2 game client files changed (or snapshot lacks live gem availability/anoint recipes). Run sync_latest_patch."
         )
-    elif client_fresh.get("snapshot_exists") and not db_matches_snapshot:
+    elif not has_overlay or (client_fresh.get("snapshot_exists") and not db_matches_snapshot):
         if status == "fresh":
             status = "stale_index"
         warnings.append(
-            "Knowledge DB does not yet include the latest local datamine overlay (retired gem filtering + live anoint recipes). Run sync_latest_patch."
-        )
-    elif not has_overlay and not client_fresh.get("client_detected"):
-        warnings.append(
-            "No local PoE2 client datamine overlay present; retired support gem filtering and live anoint recipes are inactive."
+            "The index lacks the current list of removed gems and anoint recipes. Run sync_latest_patch."
         )
 
     freshness = {
@@ -878,13 +875,14 @@ def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
         "vendor_pob2_head": live_head,
         "db_matches_pob2_head": db_matches_head,
         "datamine_overlay_active": has_overlay,
+        "gem_and_anoint_data": rows.get("overlay_source") or None,
         "datamine_extracted_at": db_dm_extracted or None,
         "datamine_league": rows.get("datamine_league") or client_fresh.get("latest_league_string") or None,
         "client_detected": bool(client_fresh.get("client_detected")),
         "client_matches_snapshot": bool(client_fresh.get("client_matches_snapshot")),
         "db_matches_snapshot": db_matches_snapshot,
         "warnings": warnings,
-        "recommended_action": None if status == "fresh" else "Call `sync_latest_patch()` to update PoB2, datamine local client changes, and rebuild the DB.",
+        "recommended_action": None if status == "fresh" else "Call `sync_latest_patch()`. It rebuilds the index.",
     }
 
     return {
@@ -979,6 +977,18 @@ def get_class_overview(conn: sqlite3.Connection, class_name: str | None = None) 
     }
 
 
+def weapon_class(name: str) -> str:
+    """The game data's name for a weapon type: players write "Two Handed Sword" and "Quarterstaff", the data "Two Hand Sword" and "Staff"."""
+    wanted = re.sub(r"\b(one|two)[- ]?hand(?:ed)?\b", r"\1 hand", name.strip().lower())
+    wanted = {"quarterstaff": "staff", "quarterstaves": "staff", "warstaff": "staff"}.get(wanted, wanted)
+    known = ("Bow", "Claw", "Crossbow", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Spear", "Staff", "Talisman",
+             "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Wand", "Sceptre", "None")  # fmt: skip
+    exact = next((k for k in known if wanted in (k.lower(), f"{k.lower()}s")), None)
+    if exact is None:
+        raise ValueError(f"Unknown weapon_type '{name}'. Use one of: {', '.join(known[:-1])}. Spells are not tied to a weapon.")
+    return exact
+
+
 def search_gems(
     conn: sqlite3.Connection,
     query: str = "",
@@ -998,9 +1008,9 @@ def search_gems(
         where.append("LOWER(g.gem_type) LIKE ?")
         params.append(f"%{gem_type.strip().lower()}%")
     if weapon_type:
-        where.append("LOWER(g.weapon_types) LIKE ?")
-        # Players write "Two Handed Sword"; the game data says "Two Hand Sword".
-        params.append(f"%{re.sub(r'\b(one|two)[- ]?handed\b', r'\1 hand', weapon_type.strip().lower())}%")
+        # Whole names only: "Bow" is not "Crossbow".
+        where.append("INSTR(', ' || LOWER(g.weapon_types) || ',', ', ' || ? || ',') > 0")
+        params.append(weapon_class(weapon_type).lower())
 
     expr = _build_fts_expr(query)
     if expr:
@@ -1260,14 +1270,19 @@ def search_bases_and_runes(
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     expr = _build_fts_expr(query)
+    kind = {"base": "bases", "rune": "runes"}.get(kind.strip().lower(), kind.strip().lower())
+    if kind not in ("all", "bases", "runes"):
+        raise ValueError(f"kind is 'all', 'bases' or 'runes', not '{kind}'.")
 
     if kind in ("all", "bases"):
         where = ["1=1"]
         params: list[Any] = []
         if slot_or_type:
-            where.append("(LOWER(b.slot) LIKE ? OR LOWER(b.item_class) LIKE ?)")
-            s = f"%{slot_or_type.strip().lower()}%"
-            params.extend([s, s])
+            kind_of_item = slot_or_type.strip().lower()
+            # The game files call a quarterstaff a warstaff and list it with the caster staves.
+            where.append("(LOWER(b.slot) LIKE ? OR LOWER(b.item_class) LIKE ? OR LOWER(b.sub_type) LIKE ?)")
+            s = "%warstaff%" if "quarterstaff" in kind_of_item.replace(" ", "") else f"%{kind_of_item}%"
+            params.extend([s, s, s])
         if max_level is not None:
             where.append("b.req_level <= ?")
             params.append(max_level)
@@ -1284,11 +1299,18 @@ def search_bases_and_runes(
         else:
             sql = f"SELECT b.* FROM bases b WHERE {' AND '.join(where)} ORDER BY b.req_level DESC, b.name LIMIT ?"
             rows = conn.execute(sql, [*params, limit]).fetchall()
+        if not rows and (words := f"{query} {slot_or_type or ''}".lower().strip()):
+            classes = [c for (c,) in conn.execute("SELECT DISTINCT item_class FROM bases ORDER BY item_class")]
+            out["no_match"] = (
+                f"No base matches '{words}'. Put the item type in slot_or_type ({', '.join(classes)}, Quarterstaff), or a defence type such as "
+                "'Evasion/Energy Shield', and leave query empty or use part of a base's name."
+            )
         out["bases"] = [
             {
                 "name": r["name"],
                 "item_class": r["item_class"],
                 "slot": r["slot"],
+                **({"defences": r["sub_type"]} if r["sub_type"] and "Warstaff" not in r["sub_type"] else {}),
                 "req_level": r["req_level"],
                 "req_str": r["req_str"],
                 "req_dex": r["req_dex"],
@@ -1636,6 +1658,7 @@ def get_reachable_notables_and_keystones(
         return []
 
     dist: dict[int, int] = {aid: 0 for aid in alloc_set}
+    paths: dict[int, list[int]] = {aid: [] for aid in alloc_set}
     q: deque[int] = deque(alloc_set)
     out: list[dict[str, Any]] = []
 
@@ -1659,6 +1682,7 @@ def get_reachable_notables_and_keystones(
             free = nb_node["node_type"] in _FREE_PASSIVE_TYPES
             nd = d if free else d + 1
             dist[nb] = nd
+            paths[nb] = [*paths[cur], nb]
             if free:
                 q.appendleft(nb)
             else:
@@ -1673,6 +1697,7 @@ def get_reachable_notables_and_keystones(
                         "node_type": nb_node["node_type"],
                         "ascendancy": nb_asc,
                         "distance": nd,
+                        "path": paths[nb],
                         "stats": option.get("stats") or nb_node["stats"],
                     }
                 )

@@ -57,6 +57,7 @@ _DEALS_RE = re.compile(
     re.IGNORECASE,
 )
 # Skill variants that use something up, e.g. "Fire-Infused" or "Frenzy-Charged". PoB2 never checks the supply.
+_QUEST_REWARD_RE = re.compile(r"\+\d+ to Spirit|\+\d+% to (?:Fire|Cold|Lightning|Chaos) Resistance|\+\d+ to maximum (?:Life|Mana)|\d+% increased maximum (?:Life|Mana)", re.I)
 _FUELLED_RE = re.compile(r"infused|charged\b|empowered|perfect|vs frozen|combo", re.IGNORECASE)
 MAX_ENEMY_LEVEL = 85
 _LEVEL_CAP_RE = re.compile(r"does not apply to enemies above level (\d+)", re.IGNORECASE)
@@ -169,6 +170,15 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
             f"PoB2 treats every {offense.get('main_skill_name')} as '{variant}'. Work out how often the build can really pay for that "
             "(infusions, charges, cooldown, mana) and give the damage of the whole cycle, not this DPS."
         ]
+    uses, hits = float(offense.get("speed") or 0), float(offense.get("hit_speed") or 0)
+    if uses > 0 and hits > 1.5 * uses:
+        share = float(offense.get("time_hitting") or 1)
+        guess = " That time is a guess from the skill's use time, because PoB2 does not say how long one use keeps hitting." if offense.get("time_hitting_estimated") else ""
+        stops = f" Its cooldown stops it in between, so its hits are already reduced to the {share:.0%} of the time in which it hits (Path of Building itself shows more).{guess}" if share < 1 else ""
+        out.setdefault("counted_on_every_use", []).append(
+            f"PoB2 lets one enemy be hit {hits:.1f} times per second by {offense.get('main_skill_name')}, as if everything it throws or drops hit that enemy. "
+            f"Against a single target much of it misses, so call this number a best case.{stops}"
+        )
     if charge := offense.get("charged_in_stages"):
         most = charge.get("max_stages") if isinstance(charge, dict) else None
         held = f" This build is measured at {charge.get('stages') or 1:g} of {most:g} stages; set `stage_count` on the gem to change that." if most else (
@@ -178,13 +188,48 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
             f"{offense.get('main_skill_name')} is held down to build up stages. PoB2 counts quick uses at {offense.get('speed') or 0:.2f} per second, which "
             f"makes its DPS and any Bleed or Poison from repeated hits wrong for a charged hit. Work out one full charge: damage at full stages, seconds to charge, then the wait until the next one.{held}"
         )
-    if any(block.get("enabled") for block in audit.get("custom_mod_blocks") or []):
-        out["custom_modifiers_active"] = True
+    # PoB2 gives every build an empty "Default" block, and quest rewards typed in by hand are something every player has,
+    # but only as much as the quests of this level give, and not on top of the quest rewards PoB2 already counts.
+    if typed := _beyond_quest_rewards(audit, level):
+        out["custom_modifiers_active"] = typed
     if no_effect:
         out["counted_but_has_no_effect"] = list(dict.fromkeys(no_effect))
     if groups:
         out["mechanics"] = groups
     return out
+
+
+def _beyond_quest_rewards(audit: dict[str, Any], level: int) -> list[str]:
+    from poe2_mcp import progression_validation
+
+    from poe2_mcp import profiles
+
+    allowed = progression_validation.quest_reward_totals(level or 100)
+    # Rewards that PoB2's own quest settings already count cannot be typed in a second time.
+    on = audit.get("quest_rewards_on") or {}
+    for quest in profiles.load_quest_rewards():
+        value = on.get(quest["config_key"])
+        chosen = quest["stat"] if not quest["has_options"] else (value if isinstance(value, str) else "")
+        for line in str(chosen).replace("\\n", "\n").splitlines() if value else []:
+            key = progression_validation.quest_line_key(line.strip().strip(","))
+            if (number := re.search(r"\d+(?:\.\d+)?", line)) and key in allowed:
+                allowed[key] = max(0.0, allowed[key] - float(number.group()))
+    used: dict[str, float] = {}
+    typed: list[str] = []
+    for block in audit.get("custom_mod_blocks") or []:
+        if not block.get("enabled"):
+            continue
+        reward = "quest" in str(block.get("title")).lower()
+        for entry in [*(block.get("parsed_lines") or []), *(block.get("unparsed_lines") or [])]:
+            line = str(entry.get("line") or "") if isinstance(entry, dict) else str(entry)
+            key = progression_validation.quest_line_key(line)
+            number = re.search(r"\d+(?:\.\d+)?", line)
+            if reward and number and key in allowed:
+                used[key] = used.get(key, 0) + float(number.group())
+                if used[key] <= allowed[key] + 1e-6:
+                    continue
+            typed.append(line)
+    return typed
 
 
 def for_build(client: Any, build_id: str) -> dict[str, Any]:

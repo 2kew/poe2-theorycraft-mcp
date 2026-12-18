@@ -300,7 +300,7 @@ class _LinkClient:
 
 
 def _fill(conn: Any, client: _LinkClient, **kwargs: Any) -> dict[str, Any]:
-    return optimizer.optimize_supports(client, conn, "b", **{"fill_slots": 3, **kwargs})  # type: ignore[arg-type]
+    return optimizer.optimize_supports(client, conn, "b", **{"fill_slots": 3, "include_lineage": True, **kwargs})  # type: ignore[arg-type]
 
 
 def test_support_fill_is_not_trapped_by_a_lone_support_bonus(conn: Any) -> None:
@@ -330,7 +330,7 @@ def test_support_fill_explains_early_stops(conn: Any) -> None:
 def test_live_support_fill_passes_the_lone_support_trap(pob: PoB2Client, conn: Any) -> None:
     bid = pob.call("create_build", class_name="Witch", ascendancy="Lich", level=40, name="t")["build_id"]
     pob.call("set_skill_group", build_id=bid, group_index=1, gems=[{"name": "Essence Drain", "level": 9}], set_as_main=True)
-    res = optimizer.optimize_supports(pob, conn, bid, fill_slots=2)
+    res = optimizer.optimize_supports(pob, conn, bid, fill_slots=2, include_lineage=True)
     solo = next(a for a in res["link_alternatives"] if a["supports"] == ["Uhtred's Exodus"])
     assert len(res["recommended_added_links"]) == 2
     assert sum(r["delta_combined_dps"] for r in res["recommended_added_links"]) > solo["objective_gain"] > 0
@@ -689,7 +689,7 @@ def _full_link(pob: PoB2Client) -> str:
 def test_full_link_is_measured_as_swaps_on_the_main_skill(pob: PoB2Client, conn: Any) -> None:
     bid = _full_link(pob)
     before = pob.call("get_stats", build_id=bid)["stats"]
-    res = optimizer.optimize_supports(pob, conn, bid, fill_slots=3)
+    res = optimizer.optimize_supports(pob, conn, bid, fill_slots=3, include_lineage=True)
     assert res["group_index"] == 2 and res["active_skills"] == ["Essence Drain"]
     assert res["open_support_sockets"] == 0 and len(res["current_supports"]) == 5
     weakest = res["current_supports"][0]["name"]

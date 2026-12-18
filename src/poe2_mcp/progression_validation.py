@@ -102,6 +102,12 @@ def most_passive_points(level: int) -> int:
     return level - 1 + sum(points for _, points in data.quest_points)
 
 
+def usual_passive_points(level: int) -> int:
+    """Passive points at this level with the campaign quests done that a character of this level can have reached."""
+    data = _game_data(Path(DB_PATH), Path(POB2_SRC_DIR))
+    return level - 1 + sum(points for area, points in data.quest_points if area <= level + _QUEST_LEVEL_SLACK)
+
+
 def _gem_need(gem: _Gem, gem_level: int, need: int) -> str:
     """Why this gem needs that character level. A gem asked for below its own tier cannot exist at that level."""
     if not gem.support and gem_level < gem.tier:
@@ -190,6 +196,33 @@ def is_basic_attack(name: str) -> bool:
     """Whether `name` is the attack every weapon of a type comes with, e.g. Bow Shot. Nobody has to list it as a skill."""
     gem = _game_data(DB_PATH, POB2_SRC_DIR).gems_by_name.get(name.strip().lower())
     return bool(gem and gem.basic)
+
+
+def quest_reward_totals(level: int) -> dict[str, float]:
+    """The most each quest reward line can add up to by this level, keyed by its text with the number as '#'.
+
+    For a reward with options, each option counts, since the player picks one."""
+    path = Path(POB2_SRC_DIR) / "Data" / "QuestRewards.lua"
+    if not path.is_file():
+        return {}
+    out: dict[str, float] = {}
+    for block in path.read_text(encoding="utf-8", errors="replace").split('["Act"]')[1:]:
+        area = re.search(r'\["AreaLevel"\]\s*=\s*(\d+)', block)
+        if not area or int(area.group(1)) > level + _QUEST_LEVEL_SLACK:
+            continue
+        lines = re.findall(r'\["Stat"\]\s*=\s*"([^"]+)"', block) or [ln for opt in re.findall(r'^\s*"([^"]+)",\s*$', block, re.M) for ln in opt.split("\\n\\t")]
+        best: dict[str, float] = {}
+        for line in lines:
+            if m := re.search(r"\d+(?:\.\d+)?", line):
+                key = quest_line_key(line)
+                best[key] = max(best.get(key, 0), float(m.group()))
+        for key, value in best.items():
+            out[key] = out.get(key, 0) + value
+    return out
+
+
+def quest_line_key(line: str) -> str:
+    return re.sub(r"\d+(?:\.\d+)?", "#", line.strip()).lower()
 
 
 def _load_quest_points(src: Path) -> tuple[tuple[int, int], ...]:

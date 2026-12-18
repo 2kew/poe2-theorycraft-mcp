@@ -483,6 +483,9 @@ class PoB2Runtime:
             res = self._call("tc_eval_unique_candidates", json.dumps(params))
             return {"build_id": build_id, **res}
 
+        if action == "measure_changes":
+            return {"build_id": build_id, **self._call("tc_measure_changes", json.dumps(params))}
+
         if action == "trade_weights":
             res = self._call("tc_trade_weights", json.dumps(params))
             return {"build_id": build_id, **res}

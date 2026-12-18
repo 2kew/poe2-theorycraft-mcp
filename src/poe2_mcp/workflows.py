@@ -1,0 +1,117 @@
+"""What to do for each kind of player request.
+
+Players rarely know which details matter, so the questions, the defaults and the quality bar live here instead of depending on
+a player who asks the right follow-up questions.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Asked together, in one message, and only when the player has not said it. Without an answer the default is used and named.
+_QUESTIONS: dict[str, dict[str, str]] = {
+    "experience": {
+        "ask": "Have you played Path of Exile 2 before, and how far did you get?",
+        "default": "New player: explain every game term once, few buttons, safe before fast.",
+    },
+    "style": {
+        "ask": "Which class or way of fighting sounds fun (bow, spells, melee, minions), or should I pick?",
+        "default": "Pick an easy, safe build that needs no special items, and say in one sentence why.",
+    },
+    "budget": {
+        "ask": "About how much can you spend per item, or are you starting from nothing?",
+        "default": "Starting from nothing: only items that drop or cost a few exalted.",
+    },
+    "character": {
+        "ask": "What is your character's name? (It is read through Path of Building on your PC; you may be asked to sign in on the official website once.) A Path of Building code or link also works.",
+        "default": "",
+    },
+    "problem": {
+        "ask": "What bothers you most: dying, bosses taking too long, or slow clearing?",
+        "default": "Balanced: more damage and more toughness.",
+    },
+}
+
+_GUIDE_FINISH = [
+    "Fill in get_guide_template. `how_to_play` needs what to press while mapping and on bosses, and every short buff that has to be kept up, with the reason. Auras that stay on are not a step.",
+    "Say in `weapon_set` which weapon set each skill uses. List what keeps the damage conditions up in `mechanic_upkeep`.",
+    "Run validate_build_guide until `ok` is true, then work through `improve_before_publishing`. Each entry is something an experienced player would notice: a weak item, a missing anoint, an empty slot.",
+    "publish_build_guide, then save_in_game_build_file so the passive tree can be followed inside the game.",
+]
+
+_DAMAGE_STEP = (
+    "Read `damage_not_counted` in get_build_stats. Look each mechanic up with explain_keywords and estimate it "
+    "(estimate_impale_combo for Impale, simulate_mechanic_hypothesis otherwise). Quote a damage number only together with what it leaves out."
+)
+
+WORKFLOWS: dict[str, dict[str, Any]] = {
+    "leveling_guide": {
+        "for": "\"I'm new\", \"how do I level\", \"a build for the campaign\"",
+        "questions": ["experience", "style"],
+        "steps": [
+            "get_patch_info, then get_class_overview for the class and its ascendancies. Run rank_main_skills at level 14 and again at about level 55, and choose a main skill that is fun and in the upper half. One skill may carry the early levels and another the rest.",
+            "draft_stage with price=\"cheap\" for each part of the way, from low to high: level 15 (class_name), then 32, 60 and 72, each with from_build_id of the one before and the ascendancy. Each call returns a finished build and a filled-in `guide_stage`.",
+            "A stage graded D cannot be published. Draft it again with another main skill; do not give up and do not publish fewer stages. Read `still_to_fix` and `not_good_yet` on the others and fix what is cheap.",
+            _DAMAGE_STEP,
+            "Split the drafted `leveling_steps` into two to four per campaign stage: at which level to pick which gem, what to socket, which passives next, what to buy from vendors. Set gem_levels and gear_bases to what the player has at the START of the step, so level requirements are checked.",
+            *_GUIDE_FINISH,
+        ],
+    },
+    "endgame_guide": {
+        "for": "\"make me an OP / endgame / boss build\"",
+        "questions": ["style", "budget"],
+        "steps": [
+            "get_patch_info, then rank_main_skills at level 85, and suggest_pivots, find_synergies and find_scaling_stacks for the class. draft_stage two or three ideas at level 85 and compare their grade, damage and toughness before choosing one.",
+            "Make a ladder, not one perfect build, with draft_stage: level 75 price cheap (early_maps), level 88 price medium (endgame), level 95 price expensive (pinnacle). For a player with little currency use price cheap at 75 and 88 and medium at 95. Give the ascendancy from the first stage on. Use from_build_id for the second and third. Each returns a finished build and a filled-in `guide_stage`.",
+            "Then improve each stage beyond the draft: keystones and jewel sockets (optimize_passives), jewels, uniques that fit (rank_uniques_for_slot), and a second skill if the build needs one for bosses.",
+            "If `still_to_fix` says the skill runs out of mana, solve that before anything else. The damage shown is not real otherwise.",
+            _DAMAGE_STEP,
+            "find_upgrades on each stage, and apply what it finds until the remaining gains are small or too expensive for that stage.",
+            "audit_build_feel and estimate_rotation_cost: enough mana, resistances at 75%, Spirit not negative, few buttons.",
+            *_GUIDE_FINISH,
+        ],
+    },
+    "improve_character": {
+        "for": "\"what should I upgrade\", \"why do I die\", \"why is my damage low\"",
+        "questions": ["character", "problem", "budget"],
+        "steps": [
+            "refresh_pob_character with the name (list_pob_characters if unsure, pob_login only when sign_in_required), or import_build for a code or link. Tell the player about `import_warnings` first.",
+            "find_upgrades on the returned build_id with the matching goal (damage, survival or balanced) and their budget (10 exalted per item if they start from nothing). It checks unused slots, every worn rare, every anoint, supports and passives by measuring them.",
+            "If one gain looks too good, try it on a clone_build and measure again. Combine the top three on the clone, because gains do not add up exactly.",
+            "Answer in this order: what is free to fix now; then three to five upgrades with the gain in percent and the trade link; then what is already good. Say what the numbers leave out.",
+        ],
+    },
+    "change_build": {
+        "for": "\"I have a level 90 Monk, what else can I play\"",
+        "questions": ["style", "budget"],
+        "steps": [
+            "get_class_overview and suggest_pivots for the class and level. A character keeps its class; the ascendancy can be changed too.",
+            "Offer two or three clearly different options with what each is good and bad at and roughly what it costs. Let the player choose.",
+            "Then follow endgame_guide for the chosen one, and add the order of the swap: what to buy before respeccing, and what can wait.",
+        ],
+    },
+}
+
+QUALITY_BAR = [
+    "Write for the person playing: names, levels, numbers and buttons. No tool names, no codes, no advice that fits every build.",
+    "Every gem, item and passive comes from a tool result, never from memory. The game changes often.",
+    "Say what you assumed and what is an estimate.",
+    "Do not ask the player about things a tool can tell you, and do not wait for them to notice what is missing.",
+]
+
+
+def start_here(task: str) -> dict[str, Any]:
+    key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if key not in WORKFLOWS:
+        return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": "Call start_here again with one of these."}
+    flow = WORKFLOWS[key]
+    return {
+        "task": key,
+        "ask_once": {
+            "how": "Ask only what the player has not said yet, all in one message. If they do not answer or do not know, use the default, say so, and go on.",
+            "questions": [_QUESTIONS[q] for q in flow["questions"]],
+        },
+        "steps": [f"{n}. {step}" for n, step in enumerate(flow["steps"], 1)],
+        "quality_bar": QUALITY_BAR,
+        "more": "The resource poe2://playbook has the details and the pitfalls.",
+    }

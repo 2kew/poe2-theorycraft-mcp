@@ -301,7 +301,7 @@ def test_side_skills_and_campaign_stages_only_get_a_warning(kind: str, needs: bo
 
 def _one_stage(**change: Any) -> dict[str, Any]:
     spec = json.loads(GUIDE.read_text(encoding="utf-8"))["spec"]
-    return {**spec, "stages": [{**spec["stages"][2], **change}]}
+    return {**spec, "covers_only": "one stage, for this test", "stages": [{**spec["stages"][2], **change}]}
 
 
 @pytest.mark.parametrize("code", ["<PathOfBuilding/>", "<PathOfBuilding2/>", "<PathOfBuilding2><Build level='20' className='Nope'/></PathOfBuilding2>"])

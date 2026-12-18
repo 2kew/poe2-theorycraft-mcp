@@ -9,6 +9,7 @@ import difflib
 import functools
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,8 @@ def explain(terms: list[str]) -> dict[str, Any]:
     all_terms = {row["term"].lower(): row["term"] for row in load_keywords().values()}
     for term in terms:
         row = lookup(term)
+        if not row and re.fullmatch(r"(?:endurance|frenzy|power) charges?", term.strip(), re.I):
+            row = lookup("Charges")
         if row:
             found[row["term"]] = {"definition": row["definition"], "related": row["related"]}
         else:
@@ -85,7 +88,43 @@ def explain(terms: list[str]) -> dict[str, Any]:
             near += [all_terms[t] for t in difflib.get_close_matches(low, list(all_terms), n=5)]
             near += [row["term"] for word in low.split() if (row := lookup(word))]
             unknown[term] = list(dict.fromkeys(near))[:6]
-    return {"definitions": found, "not_defined_by_the_game": unknown}
+    out = {"definitions": found, "not_defined_by_the_game": unknown}
+    # "Unbound" is only explained by the skill Unbound Avatar, and "Avidity" is the name of a passive.
+    if unknown and (skills := _skills_named(list(unknown))):
+        out["explained_by_these_skills"] = skills
+    if unknown and (passives := _passives_named(list(unknown))):
+        out["names_of_passives"] = passives
+    return out
+
+
+def _skills_named(terms: list[str]) -> dict[str, str]:
+    from poe2_mcp.config import DB_PATH
+
+    out: dict[str, str] = {}
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            for term in terms:
+                if len(term.strip()) >= 4:
+                    out |= dict(conn.execute(
+                        "SELECT name, description || ' ' || replace(stats_text, char(10), '; ') FROM gems WHERE INSTR(' ' || LOWER(name) || ' ', ' ' || ? || ' ') > 0 AND description != '' LIMIT 3",
+                        (term.strip().lower(),),
+                    ).fetchall())
+    except sqlite3.Error:
+        pass
+    return {name: text[:500] for name, text in out.items()}
+
+
+def _passives_named(terms: list[str]) -> dict[str, str]:
+    from poe2_mcp.config import DB_PATH
+
+    out: dict[str, str] = {}
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            for term in terms:
+                out |= dict(conn.execute("SELECT name, replace(stats_text, char(10), '; ') FROM passives WHERE LOWER(name) = ? AND stats_text != '' LIMIT 1", (term.strip().lower(),)).fetchall())
+    except sqlite3.Error:
+        pass
+    return out
 
 
 def mentioned(text: str, among: tuple[str, ...]) -> list[str]:

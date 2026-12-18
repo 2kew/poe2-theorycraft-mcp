@@ -12,11 +12,13 @@ import pytest
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import PoB2Client
 from poe2_mcp.tree_layout import build_guide_tree_payload
+from poe2_mcp.web_guide import render_guide_html, render_guide_markdown
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "build_dagger_guide.py"
-GUIDES = ROOT / "guides"
 SLUG = "shadow-dagger-day1-ascendancy1"
+# Freshly generated if there is one, otherwise the published copy, so the tests also run on a new clone.
+GUIDES = next((d for d in (ROOT / "guides", ROOT / "docs" / "guides") if (d / f"{SLUG}.guide.json").is_file()), ROOT / "docs" / "guides")
 
 
 @pytest.fixture(scope="module")
@@ -141,10 +143,11 @@ def test_published_guide_matches_plan(plan, guide) -> None:
     assert decoded.stages[1].allocation_order == plan.STAGE2_NODES
 
 
-def test_rendered_outputs_have_no_stale_claims() -> None:
-    md = (GUIDES / f"{SLUG}.md").read_text(encoding="utf-8")
-    html = (GUIDES / f"{SLUG}.html").read_text(encoding="utf-8")
-    embed = (GUIDES / f"{SLUG}.embed.html").read_text(encoding="utf-8")
+def test_rendered_outputs_have_no_stale_claims(guide) -> None:
+    spec, share_code = guide
+    md = render_guide_markdown(spec, share_code)
+    html = render_guide_html(spec, share_code, embed_mode=False)
+    embed = render_guide_html(spec, share_code, embed_mode=True)
     for text in (md, html, embed):
         for stale in (
             "Unmet Dexterity",

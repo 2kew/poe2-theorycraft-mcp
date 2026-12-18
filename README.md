@@ -1,38 +1,56 @@
 # PoE2 Theorycraft MCP
 
-Evaluate a Path of Exile 2 build with [Path of Building Community for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2), compare gear and passive routes, and turn a progression plan into an interactive HTML guide. Use the command line or connect a local MCP client over stdio.
+Ask an AI for Path of Exile 2 builds, guides and upgrades, and have it check its answers in [Path of Building for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2) instead of guessing. It runs on your own PC and plugs into Claude, Codex, OpenCode or any other app that supports MCP tools.
+
+**See what it makes:** [example guides](https://2kew.github.io/poe2-theorycraft-mcp/)
 
 This project is independent of Grinding Gear Games and the Path of Building maintainers. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
 
-## What you can do
+## Set up (about 5 minutes, Windows)
 
-- Search gems, item bases, uniques, ascendancies and passives in a local SQLite index.
-- Import a PoB2 build, clone it for experiments, and compare support gems, equipment or passive allocations under the same conditions.
-- Inspect unparsed modifiers and test hypotheses about triggers, resource costs and ailment overlap. The combat model makes assumptions. Check the reported defaults and verify uncertain interactions in game.
-- Generate a guide with skill links, a passive allocation timeline, level checkpoints and PoB2 exports. The sample Shadow guide checks its progression against the worker.
+You need [Python 3.11 or newer (64-bit)](https://www.python.org/downloads/), [Git](https://git-scm.com/download/win) and an AI app. No AI subscription? [OpenCode](https://opencode.ai) had a free model, DeepSeek V4.1 Flash Free, that finished a three-stage guide in our test in December 2026. It was slow, and free models come and go. Free services may also keep what you send, so leave your own character out of it.
 
-The simulator runs PoB2 in a separate process. Results depend on its version, selected skill, weapon set and configuration. Check the active setup before using DPS figures to buy gear.
-
-## Install on Windows
-
-Use 64-bit Python 3.11 or later, Git and PowerShell. The worker loads the Windows LuaJIT runtime supplied by the upstream PoB2 project. Start in a new folder. These commands use the tested PoB2 revision for the 1.0 tree.
+Open PowerShell and run:
 
 ```powershell
 git clone https://github.com/2kew/poe2-theorycraft-mcp.git
-Set-Location poe2-theorycraft-mcp
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-git init vendor/pob2
-git -C vendor/pob2 remote add origin https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git
-git -C vendor/pob2 fetch --depth 1 origin ef82a74b73d4c7f732090f71e68efab4ce0e043c
-git -C vendor/pob2 checkout --detach FETCH_HEAD
-.\.venv\Scripts\python.exe scripts/build_index.py
-.\.venv\Scripts\poe2-tc.exe smoke
+cd poe2-theorycraft-mcp
+python scripts/setup.py
 ```
 
-Keep the editable installation in the checkout. Use a dedicated vendor folder. `scripts/sync_pob2.py` fetches the upstream dev branch and **hard-resets the vendor checkout** before rebuilding the index. Use `scripts/build_index.py` alone to rebuild from the existing version.
+That downloads everything, tests it, and prints the exact lines to paste into your AI app. Restart the app afterwards.
 
-## Refresh a character on demand
+- Something does not work? Run `.\.venv\Scripts\poe2-tc.exe doctor`. It says what is wrong and how to fix it.
+- Need the connection lines again? Run `.\.venv\Scripts\poe2-tc.exe connect`.
+- After a game patch, run `git pull` and `python scripts/setup.py` again.
+
+## What to ask
+
+You do not need to know the game well. The AI asks at most three short questions, uses sensible defaults for the rest, and checks the things an experienced player would check.
+
+| You want | Say |
+|---|---|
+| A first character | "I'm new to Path of Exile 2. Make me a leveling guide for an easy, safe build." |
+| A strong endgame build | "Make me an endgame guide for a Deadeye. I can spend about 50 exalted per item." |
+| Your character improved | "Look at my character *Name* and tell me the best upgrades, cheapest first." |
+| To stop dying | "Why does my character *Name* keep dying, and what fixes it?" |
+| Something different | "I have a level 90 Monk. What else could I play?" |
+
+A guide shows what to press while mapping and on bosses, the passive tree step by step, gear for a cheap, a normal and an expensive version with trade links (log in to the trade site first), and a build file that you can follow inside the game.
+
+Reading your character uses Path of Building's own sign-in on the official website. Never paste a password, cookie or token into a chat.
+
+**How far to trust it.** Damage numbers are Path of Building calculations plus labelled estimates for things it does not model. They are good for comparing two choices and are not a promise of what you will see in the game. A weaker AI model can still make mistakes, so use the strongest one you have for a full guide.
+
+## What it can do
+
+- Search gems, item bases, uniques, ascendancies and passives in a local index.
+- Import or create a build, and measure supports, items, anoints and passives under the same conditions.
+- Find the best upgrades for a character or build by trying them.
+- List the damage that Path of Building leaves out, and estimate part of it.
+- Publish an interactive guide after checking it for impossible items, removed gems, wrong levels, weak gear and missing explanations.
+
+## Read your own character
 
 The Windows integration uses an **experimental PoB2 add-on**. It runs PoB2's own Character Import controls in an isolated portable copy. Your normal PoB window can stay open. The add-on depends on the upstream UI implementation, so use the tested revision above.
 
@@ -55,52 +73,34 @@ If PoB reports negative Spirit after a refresh, compare its quest reward setting
 
 PoB2's **Import/Export → Character Import** lets you load **Passive Tree and Jewels** and **Items and Skills**. Save the build in your usual PoB2 window. Run `poe2-tc saves` and `poe2-tc simulate-save "BuildName"` or use `list_saved_builds` and `simulate_saved_build`. These commands reread the local XML on every request. The modification time tells you which snapshot was used. Set `POE2_BUILDS_DIR` for a custom Builds folder.
 
-## Try the guide and tests
+## For developers
+
+`python scripts/setup.py --dev` also installs the test tools.
 
 ```powershell
-.\.venv\Scripts\poe2-tc.exe search gems "Viper Strike"
-.\.venv\Scripts\python.exe scripts/build_dagger_guide.py
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\poe2-tc.exe search gems "Viper Strike"
 .\.venv\Scripts\poe2-tc.exe ui --open
 ```
 
-Generate the example guide before running the tests that read it. Tests for an optional local data snapshot skip when it is absent. The UI reads generated files under `guides/`. Share a guide only after checking the included build exports and notes.
+Setup installs the Path of Building revision this version was tested with (`TESTED_POB2_COMMIT` in `src/poe2_mcp/config.py`). `scripts/sync_pob2.py --branch dev` takes the newest upstream data instead. Both **hard-reset `vendor/pob2`**, so keep nothing of your own in there. `scripts/build_index.py` rebuilds the index from what is installed. `POE2_TRADE_LEAGUE` overrides the league used in trade links.
 
-## Connect an MCP client
-
-Replace both example paths with your checkout. Use a trusted local client. The server can open builds, write files and run the PoB2 worker.
-
-```json
-{
-  "mcpServers": {
-    "poe2-theorycraft": {
-      "command": "C:/Projects/poe2-theorycraft-mcp/.venv/Scripts/python.exe",
-      "args": ["-m", "poe2_mcp.server"],
-      "env": { "POE2_WORKSPACE": "C:/Projects/poe2-theorycraft-mcp" }
-    }
-  }
-}
-```
-
-Example request for your assistant
-
-> Clone the build I just imported. Compare the next four passive points for boss damage and survivability. Keep elemental resistances capped, report unmet requirements and flag any mechanics PoB doesn't model.
-
-See the [agent playbook](AGENT_PLAYBOOK.md) for more workflows.
+See the [agent playbook](AGENT_PLAYBOOK.md) for how the AI is told to work.
 
 ## Privacy and data sources
 
 The repository excludes the vendor checkout, game data dumps, the database, player builds, credentials and generated guides. The example guide generators and a mechanics ledger are included. Keep personal findings separate by setting `POE2_LEDGER_PATH` outside this repository.
 
-The normal indexing and simulation workflow needs only PoB2. The experimental local game-file extractor is separate from this workflow. GGG's [third-party policy](https://www.pathofexile.com/developer/docs) restricts interaction with game files. Leave extraction unused. No game files or extraction tools are distributed here.
+The normal workflow needs only PoB2 and the small lookup files in this repository: names of removed gems, anoint recipes, ids, icon names and keyword texts. Nobody has to touch their game files. The experimental local game-file extractor is separate from this workflow. GGG's [third-party policy](https://www.pathofexile.com/developer/docs) restricts interaction with game files. Leave extraction unused. No game files or extraction tools are distributed here.
 
 ## Tool reference
 
+- **Start:** `start_here` (which questions, defaults and steps fit a request), `find_upgrades` (what would improve a build most), `rank_main_skills` (which skills are strong at a level), `draft_stage` (a complete, measured guide stage in one call), `spend_passive_points` and `equip_realistic_gear` (its tree and gear parts on their own)
 - **Game Data & Routing:** `get_patch_info`, `get_class_overview`, `search_gems`, `search_uniques`, `search_passives`, `search_bases_and_runes`, `find_shortest_passive_path`
 - **Interaction Discovery:** `find_synergies`, `find_mechanic_loops`, `find_scaling_stacks`, `suggest_pivots`
 - **Live PoB2 Builder:** `create_build`, `import_build`, `clone_build`, `set_class_and_level`, `modify_passives`, `set_skill_setup`, `equip_item`, `set_config`, `get_build_stats`
 - **Optimization, Sim, Feel Scorecard & Guides:** `optimize_supports`, `optimize_passives`, `rank_uniques_for_slot`, `simulate_combat_loop`, `audit_build_feel`, `export_build`, `save_build_guide`, `publish_build_guide`, `import_build_guide`, `list_saved_guides`
 - **PoB2 Blind-Spot Auditing, Hypothesis Sandbox & Ledger Overrides:** `audit_unparsed_mods`, `set_custom_mods`, `simulate_mechanic_hypothesis`, `apply_ledger_overrides`, `query_mechanics_ledger`, `record_mechanic_finding`
 - **Local Steam/GGPK Datamining & Proxy Skills:** `datamine_local_client`, `search_datamined_data`, `build_proxy_skill_override`
-- **Prompts:** `theorycraft_op_build`, `pivot_character`, `hunt_broken_interactions`, `write_progression_guide`
+- **Prompts:** `improve_my_character`, `beginner_leveling_guide`, `theorycraft_op_build`, `pivot_character`, `hunt_broken_interactions`, `write_progression_guide`
 - **Resources:** `poe2://playbook`, `poe2://ledger`

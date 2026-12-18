@@ -227,6 +227,15 @@ def build_progression_config(
     return cfg
 
 
+def campaign_state(level: int) -> tuple[str, dict[str, Any]]:
+    """(profile name, resistance penalty and quest rewards) a character of this level normally has."""
+    steps = ((10, "act1_early"), (16, "act1_end"), (26, "act2_trial1"), (32, "act2_end"), (45, "act3_end"), (64, "act4_end"))
+    name = next((profile for top, profile in steps if level <= top), "endgame")
+    cfg = build_progression_config(name)
+    cfg.pop("enemyIsBoss")
+    return name, cfg
+
+
 _CONFIG_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
 _CONFIG_FILLER = frozenset({"condition", "multiplier", "use", "is", "active", "have", "has", "the", "in", "on", "recently", "enemy", "count", "stacks"})
 
