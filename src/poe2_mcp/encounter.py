@@ -30,7 +30,7 @@ from typing import Any
 
 __all__ = [
     "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "ES_RECHARGE_ASSUMPTIONS", "POISON_ASSUMPTIONS", "BITE_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
-    "MODEL",
+    "BASIC_ATTACK_ASSUMPTIONS", "BASIC_ATTACK_FIELDS", "MODEL",
 ]
 
 MODEL = "abstract_encounter_v1"
@@ -71,8 +71,11 @@ _TIME_BUCKETS = (
     "travel",
     "phase_wait",
     "stalled",
+    "basic_attack",  # appended last so earlier fields keep their order; zero unless use_basic_attack is on
 )
 TIME_FIELDS = tuple(f"{b}_seconds" for b in _TIME_BUCKETS)  # these always sum to elapsed_seconds
+BASIC_ATTACK_FIELDS = frozenset({"skill", "hit", "action_seconds", "mana_leech", "life_leech"})
+BASIC_ATTACK_EXCLUDED = ("combo", "poison", "sigil", "curse", "channel")  # profile blocks refused with a basic attack
 
 _REASON_ORDER = ("mana", "life", "fuel", "cooldown", "window", "dodge", "no_damage")
 _REASON_BUCKET = {
@@ -261,6 +264,22 @@ BITE_ASSUMPTIONS = (
     "phase breaks end both kinds of poison and reset the press count.",
     "Not modelled: the Serpent (heavily poisoned threshold, its two hits and extra Necrotic Poison), stealth, ambush "
     "or other burst, and Bite's lunge distance.",
+)
+
+BASIC_ATTACK_ASSUMPTIONS = (
+    "Basic attack (opt-in with use_basic_attack): the explicitly measured, cost-free basic attack of the same weapon, "
+    "with no cooldown. Its hit is the flat expected damage per use with accuracy already included and lands when the "
+    "attack completes; its own leech gives rate x its own duration on each completed attack, capped at the pool "
+    "maximum. Overkill is not counted.",
+    "The main skill always goes first, after flasks are checked. A basic attack is used only while the main skill is "
+    "blocked by mana or by its cooldown, and only if the basic attack itself fits the movement window and does not "
+    "overlap a planned dodge. It is never used just because the main skill does not fit the window or would cost "
+    "too much life.",
+    "A basic attack is committed once started: a main skill that becomes affordable or comes off cooldown mid-swing "
+    "waits for it to finish. It pays no cost, starts no cooldown, is not a main use and gets no main leech. Its time "
+    "is basic_attack_seconds, not a mana or cooldown wait. Kills and phase breaks treat it like any other action.",
+    "Only standalone direct-damage main skills: combo, poison, Sigil, curse, channel and damage over time profiles "
+    "are refused with a basic attack.",
 )
 
 
@@ -625,6 +644,9 @@ class _Encounter:
         self.sigil_position = position if position in SIGIL_POSITIONS else "return"
         self.life_threshold = _prob(s["life_threshold"])
         self.mana_threshold = _prob(s["mana_threshold"])
+        self.basic = self._basic_attack_spec(p, s)  # None unless use_basic_attack is on
+        self.basic_uses = self.basic_started = self.basic_cancelled = 0
+        self.basic_damage = self.basic_mana_leech = self.basic_life_leech = 0.0
         self.kill_charges = self.kind not in NO_ADD_KINDS
         self.kill_tol = 1e-9 * max(1.0, self.target_life)
         raw_phases = s.get("phases") if self.kind in NO_ADD_KINDS else None
@@ -747,6 +769,55 @@ class _Encounter:
         if not n and mode != "all":
             raise ValueError("Set bite_after_stabs to a positive count to compare conversion rules.")
         return int(n), mode
+
+    def _basic_attack_spec(self, p: dict[str, Any], s: dict[str, Any]) -> dict[str, Any] | None:
+        """Validate the opt-in basic attack. The profile block is read only when scenario use_basic_attack is true."""
+        use = s.get("use_basic_attack")
+        if use is None:
+            use = False
+        if not isinstance(use, bool):
+            raise ValueError("use_basic_attack must be true or false")
+        if not use:
+            return None
+        raw = p.get("basic_attack")
+        if not isinstance(raw, dict):
+            raise ValueError("use_basic_attack needs a profile basic_attack object with the measured basic attack")
+        if set(raw) != BASIC_ATTACK_FIELDS:
+            raise ValueError("basic_attack must have exactly the fields " + ", ".join(sorted(BASIC_ATTACK_FIELDS)))
+        skill = raw["skill"]
+        if not isinstance(skill, str) or not skill.strip():
+            raise ValueError("basic_attack.skill must be a non-empty string")
+
+        def real(key: str, positive: bool) -> float:
+            v = raw[key]
+            try:
+                bad = isinstance(v, bool) or not isinstance(v, numbers.Real) or not math.isfinite(v)
+            except OverflowError:
+                bad = True
+            if bad or (v <= 0 if positive else v < 0):
+                kind = "positive" if positive else "non-negative"
+                raise ValueError(f"basic_attack.{key} must be a finite {kind} number")
+            return float(v)
+
+        hit = real("hit", True)
+        seconds = real("action_seconds", True)
+        mana_leech = real("mana_leech", False)
+        life_leech = real("life_leech", False)
+        refused = [name for name in BASIC_ATTACK_EXCLUDED if p.get(name)]
+        if _num(p, "dot_dps") > 0:
+            refused.append("damage over time (dot_dps)")
+        if refused:
+            raise ValueError("use_basic_attack supports standalone direct-damage main skills only, not "
+                             + ", ".join(refused))
+        if not float(p["hit"]) > 0:
+            raise ValueError("use_basic_attack needs a main skill with direct damage (hit > 0)")
+        return {
+            "skill": skill,
+            "hit": hit,
+            "action_seconds": self._duration(seconds, "basic_attack.action_seconds"),
+            "mana_leech": mana_leech,
+            "life_leech": life_leech,
+        }
 
     def _bite_spec(self, b: dict[str, Any]) -> dict[str, Any]:
         def real(d: dict[str, Any], key: str, lo: float, hi: float, required: bool = False) -> float:
@@ -1780,7 +1851,49 @@ class _Encounter:
         self.compound_max_count = max(self.compound_max_count, count)
         self._trace("compound_ignite", count=count, until=applied_at + self.dot_seconds)
 
-    def _wait(self, blockers: dict[str, float], wake: float) -> None:
+    # ----- basic attack ---------------------------------------------------
+
+    def _basic_blockers(self) -> dict[str, float]:
+        """Why the cost-free basic attack cannot start now: only its own window and a planned dodge matter."""
+        t = self.t
+        span = self.basic["action_seconds"]
+        out: dict[str, float] = {}
+        if self.windows:
+            active, win_end, next_start = self._window(t)
+            if span > self.active + EPS:
+                out["window"] = math.inf
+            elif not active or t + span > win_end + EPS:
+                out["window"] = next_start
+        dodge_at = self._next_dodge_before(t + span)
+        if dodge_at is not None and dodge_at < t + span - EPS:
+            out["dodge"] = dodge_at
+        return out
+
+    def _perform_basic(self) -> None:
+        """One committed basic attack: no cost and no cooldown; damage and its own leech land on completion."""
+        self.unbounded_wait = None
+        self.basic_started += 1
+        status = self._timed(self.t + self.basic["action_seconds"], "basic_attack", stop_on_event=False)
+        if status == "reached":
+            self.basic_uses += 1
+            amount = self.basic["hit"]
+            seconds = self.basic["action_seconds"]
+            if self.basic["mana_leech"] > 0:
+                g = self._gain("mana", self.basic["mana_leech"] * seconds)
+                self.mana_leech_gained += g
+                self.basic_mana_leech += g
+            if self.basic["life_leech"] > 0:
+                g = self._gain("life", self.basic["life_leech"] * seconds)
+                self.life_leech_gained += g
+                self.basic_life_leech += g
+            eff = self._damage_target(amount, "hit")
+            self.basic_damage += eff
+            self._trace("basic_attack", damage=amount, dealt=eff)
+        elif status == "kill":
+            self.basic_cancelled += 1
+            self._trace("cancelled", action="basic_attack")
+
+    def _wait(self, blockers: dict[str, float], wake: float, *, retry_basic: float = math.inf) -> None:
         active, window_end, next_start = self._window(self.t)
         reason = max(blockers, key=lambda r: (blockers[r], -_REASON_ORDER.index(r)))
         bucket = "movement" if self.windows and not active else _REASON_BUCKET[reason]
@@ -1792,6 +1905,9 @@ class _Encounter:
         else:
             self.unbounded_wait = reason
             target = self.end
+        # A chance to retry the basic swing does not make the main skill affordable.
+        if retry_basic < target:
+            target = max(retry_basic, self.t + EPS)
         if self.windows:
             target = min(target, window_end if active else next_start)
         self._timed(target, bucket, stop_on_event=True)
@@ -1825,6 +1941,13 @@ class _Encounter:
             act, blockers, wake = self._choose()
             if act is not None:
                 self._perform(act)
+            elif self.basic and ("mana" in blockers or "cooldown" in blockers):
+                basic_blockers = self._basic_blockers()
+                if not basic_blockers:
+                    self._perform_basic()
+                else:
+                    # Wake for whichever comes first: the main skill or room for a basic attack.
+                    self._wait(blockers, wake, retry_basic=max(basic_blockers.values()))
             else:
                 self._wait(blockers, wake)
         if self.outcome == "timeout":
@@ -1966,8 +2089,19 @@ class _Encounter:
             + (list(SIGIL_ASSUMPTIONS) if self.sigil else [])
             + (list(POISON_ASSUMPTIONS) if self.poison else [])
             + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else [])
-            + (list(BITE_ASSUMPTIONS) if self.bite else []),
+            + (list(BITE_ASSUMPTIONS) if self.bite else [])
+            + (list(BASIC_ATTACK_ASSUMPTIONS) if self.basic else []),
         }
+        if self.basic:
+            out.update({
+                "basic_attack_skill": self.basic["skill"],
+                "basic_attack_uses": self.basic_uses,
+                "basic_attack_started": self.basic_started,
+                "basic_attack_cancelled": self.basic_cancelled,
+                "basic_attack_damage": r6(self.basic_damage),
+                "basic_attack_mana_leech_gained": r6(self.basic_mana_leech),
+                "basic_attack_life_leech_gained": r6(self.basic_life_leech),
+            })
         if self.es_recharge is not None:
             out["energy_shield_recharged"] = r6(self.es_recharged)
             out["es_recharge"] = {
