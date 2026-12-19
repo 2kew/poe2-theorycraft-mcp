@@ -135,25 +135,40 @@ class PoisonRoll(Inputs):
         return self
 
 
-class PoisonHand(Inputs):
+class StrikeHand(Inputs):
     hit_chance: Probability
-    poison_chance: Probability
     hit: Amount
-    first_dps: Positive
-    repeat_dps: Positive
     mana_on_hit: Amount = 0
     life_on_hit: Amount = 0
+
+
+class PoisonHand(StrikeHand):
+    poison_chance: Probability
+    first_dps: Positive
+    repeat_dps: Positive
     roll: PoisonRoll | None = None
+
+
+class Bite(Inputs):
+    action_seconds: Interval
+    mana_cost: Amount
+    life_cost: Amount
+    mana_leech: Amount
+    life_leech: Amount
+    hands: list[StrikeHand] = Field(min_length=1, max_length=2)
 
 
 class Poison(Inputs):
     seconds: Interval
     limit: int = Field(ge=1, le=8)
     hands: list[PoisonHand] = Field(min_length=1, max_length=2)
+    bite: Bite | None = None
     durations_by_recent_count: list[Interval] | None = Field(default=None, min_length=11, max_length=11)
 
     @model_validator(mode="after")
     def check_initial_duration(self):
+        if self.bite and len(self.bite.hands) != len(self.hands):
+            raise ValueError("Viper's Bite and Viper Strike must use the same number of hands.")
         if self.durations_by_recent_count and self.seconds != self.durations_by_recent_count[0]:
             raise ValueError("Poison duration at zero recent applications must match seconds.")
         return self
@@ -246,6 +261,8 @@ class Scenario(Inputs):
     dodge_seconds: Interval = 0.6
     use_flasks: bool = True
     use_curse: bool = True
+    bite_after_stabs: int = Field(default=0, ge=0, le=10_000)
+    bite_conversion: Literal["all", "strongest"] = "all"
     use_sigil: bool = True
     sigil_position: Literal["return", "leave"] = "return"
     sigil_swap_seconds: Annotated[float, Field(gt=0, le=10)] | None = None
@@ -256,6 +273,8 @@ class Scenario(Inputs):
 
     @model_validator(mode="after")
     def check_timing(self):
+        if self.bite_conversion != "all" and not self.bite_after_stabs:
+            raise ValueError("Set bite_after_stabs to a positive count to compare conversion rules.")
         if self.uber and self.kind != "pinnacle":
             raise ValueError("Use uber only with kind=pinnacle.")
         if self.active_seconds > self.period_seconds:
@@ -318,6 +337,9 @@ def _summary(rows):
         **({"poison": {key: round(mean(row["poison"][key] for row in rows), 4)
                        for key in ("applications", "first_applications", "peak_stacks", "damage")}}
            if "poison" in rows[0] else {}),
+        **({"bite": {key: round(mean(row["poison"]["bite"][key] for row in rows), 4)
+                     for key in ("uses", "conversions", "misses", "peak_necrotic", "necrotic_damage")}}
+           if "bite" in rows[0].get("poison", {}) else {}),
         **({key: round(mean(row[key] for row in rows), 4)
             for key in ("sigil_casts", "sigil_uptime_seconds", "sigil_max_stage")}
            if "sigil_casts" in rows[0] else {}),
@@ -355,7 +377,8 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
             Flask.model_validate(flask)
     kind = inputs["kind"]
     enemy = "Uber" if inputs["uber"] else PRESETS[kind][0]
-    measurement = measure_profile(client, build_id, enemy=enemy)
+    measurement = measure_profile(client, build_id, enemy=enemy,
+                                  **({"with_bite": True} if inputs["bite_after_stabs"] else {}))
     profile = Profile.model_validate({**measurement["profile"], **overrides, "combo": combo}).model_dump(exclude_none=True)
     if inputs["incoming_hit"] and not profile["phys_max_hit"]:
         raise ValueError("Incoming hits require a measured physical hit limit.")
@@ -407,7 +430,8 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
         for i in range(trials):
             row = simulate(profile, settings, seed=seed+i, trace_limit=trace if i == 0 else 0)
             if (row["operation_limit_reached"] or row["clamped_inputs"]
-                    or row.get("poison", {}).get("capped_entries")):
+                    or row.get("poison", {}).get("capped_entries")
+                    or row.get("poison", {}).get("bite", {}).get("capped_necrotic")):
                 raise ValueError("Encounter exceeded the model limits. Check costs, action times and encounter length.")
             simulations.append(row)
         return simulations
@@ -419,7 +443,11 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
         warnings.append("Incinerate lost attack time while waiting for fuel. Only mana spent by the simulated "
                         "curse or Sigil of Power refuels it. Check the player's other mana spenders before comparing kill times.")
     alternatives = {}
+    if inputs["bite_after_stabs"] and not any(r["poison"]["bite"]["uses"] for r in rows):
+        warnings.append("No Viper's Bite finished. Check attack windows, resource costs and poison expiry.")
     if compare:
+        if inputs["bite_after_stabs"]:
+            alternatives["without_bite"] = _summary(runs({**inputs, "bite_after_stabs": 0, "bite_conversion": "all"}))
         for name, key, present in (
             ("without_flasks", "use_flasks", profile.get("mana_flask") or profile.get("life_flask")),
             ("without_curse", "use_curse", profile.get("curse")),

@@ -572,7 +572,7 @@ def _flask(reading: dict[str, Any], assumptions: list[str], warnings: list[str])
             "per_kill": 0.0, "per_second": per_second}
 
 
-def measure_profile(client: Any, build_id: str, *, enemy: str) -> dict[str, Any]:
+def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool = False) -> dict[str, Any]:
     """Measure a realistic-fight profile of ``build_id``'s main skill against ``enemy`` (Normal, Boss, Pinnacle or Uber).
 
     Returns {"profile", "assumptions", "warnings", "enemy", "enemy_setting", "flasks", "measured", "method"}. Raises
@@ -585,7 +585,7 @@ def measure_profile(client: Any, build_id: str, *, enemy: str) -> dict[str, Any]
     clone = client.call("clone_build", source_build_id=build_id)["build_id"]
     failed = True
     try:
-        result = _measure(client, clone, enemy)
+        result = _measure(client, clone, enemy, with_bite=with_bite)
         failed = False
         return result
     finally:
@@ -685,13 +685,83 @@ def _measure_sigil(client, work, group, stats, split, base, cursed, curse_row):
                    "maximum_mana": mana, "group": group["index"]}
 
 
-def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
+def _bite_group(groups: dict, main_group: int) -> int:
+    """Require one enabled Bite skill on the same active weapons as Viper Strike."""
+    matches = []
+    for index, group in groups.items():
+        if not group.get("enabled", True):
+            continue
+        active = [g for g in group["gems"] if g.get("enabled", True) and not g.get("support")]
+        if any(g.get("name") == "Viper's Bite" for g in active):
+            if len(active) != 1 or group.get("added_by_pob2") or index == main_group:
+                raise ValueError("Viper's Bite must be in a separate group as its only active gem.")
+            matches.append(index)
+    if len(matches) != 1:
+        raise ValueError("The requested rotation needs exactly one enabled Viper's Bite group.")
+    index = matches[0]
+    # effective_weapon_set describes the active character set, even on groups restricted to the other set.
+    def weapon_for(group):
+        return group.get("weapon_set") or group.get("effective_weapon_set")
+
+    weapon = weapon_for(groups[main_group])
+    if weapon not in (1, 2) or weapon_for(groups[index]) != weapon:
+        raise ValueError("Viper's Bite and Viper Strike must use the same measured weapon set.")
+    return index
+
+
+def _bite_parts(rows: list[dict], group: int, hand_count: int, warnings: list[str]) -> dict:
+    """Use only the initial Strike. PoB2 also shows Serpent damage even without a threshold check."""
+    strikes = [row for row in rows if row.get("stat_set_label") == "Strike"]
+    if len(strikes) != 1:
+        raise ValueError("Missing or ambiguous Viper's Bite Strike stat set.")
+    row = strikes[0]
+    data = row.get("bite") or {}
+    hands = data.get("hands") or []
+    if (not row.get("matches") or row.get("group") != group or row.get("measured_skill") != "Viper's Bite"
+            or len(hands) != hand_count or hand_count not in (1, 2)):
+        raise ValueError("PoB2 did not verify Viper's Bite and its striking hands.")
+    if data.get("impales"):
+        raise ValueError("Viper's Bite has an applied Impale support. The conversion rotation cannot track Impale.")
+    if (data.get("usage_limits") or any(row.get(k) for k in (
+            "triggered", "minion", "mine", "trap", "totem", "channelled", "cooldown", "es_cost", "impale_dps"))
+            or row.get("time_hitting") != 1 or any((row.get("charges") or {}).get(k) != 0 for k in _KEPT_CHARGES)):
+        raise ValueError("Viper's Bite requires an unrestricted, uncharged melee attack.")
+
+    def read(source, key):
+        value = _num(source.get(key))
+        if value is None or value < 0:
+            raise ValueError(f"Missing or invalid Viper's Bite measurement for {key}.")
+        return value
+
+    action = read(row, "action_time")
+    if _changed(action * read(data, "rate"), 1) or _changed(action * read(row, "uses_per_second"), 1):
+        raise ValueError("Viper's Bite attack time disagrees with its use rate.")
+    attacks = []
+    for hand in hands:
+        if read(hand, "poison_hit") or read(hand, "poison_crit"):
+            raise ValueError("The Viper's Bite strike itself can inflict poison. Only conversion is modelled.")
+        attacks.append(dict(hit=read(hand, "hit"), hit_chance=read(hand, "hit_chance") / 100,
+                            mana_on_hit=read(hand, "mana_on_hit"), life_on_hit=read(hand, "life_on_hit")))
+    hit = sum(h["hit"] * h["hit_chance"] for h in attacks)
+    if not hit or _changed(hit, _per_use(row)):
+        raise ValueError("Viper's Bite hand damage disagrees with PoB2's Strike damage per use.")
+    if read(row, "dot_dps") > _SMALL_PART * read(row, "hit_dps"):
+        raise ValueError("Viper's Bite Strike has additional damage over time outside the conversion model.")
+    if row["dot_dps"]:
+        warnings.append("Viper's Bite omits secondary damage over time below 1% of Strike hit DPS.")
+    return dict(action_seconds=action, mana_cost=read(row, "mana_cost"), life_cost=read(row, "life_cost"),
+                mana_leech=read(data, "mana_leech"), life_leech=read(data, "life_leech"), hands=attacks)
+
+
+def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False) -> dict[str, Any]:
     setting = ENEMY_SETTINGS[enemy]
     assumptions: list[str] = []
     warnings: list[str] = []
     config: dict[str, Any] = {"enemyIsBoss": setting}
     before = client.call("get_stats", build_id=work)["stats"]
     skill = (before.get("offense") or {}).get("main_skill_name") or ""
+    if with_bite and skill != "Viper Strike":
+        raise ValueError("bite_after_stabs requires Viper Strike as the main skill.")
     if _sigil_group(before):
         config["sigilOfPowerStages"] = 0
     inputs, custom = _config_inputs(client.call("export_build", build_id=work)["xml"])
@@ -751,6 +821,7 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
     main_group = first.get("main_group")
 
     groups = {g.get("index"): g for g in stats.get("skills") or []}
+    bite_group = _bite_group(groups, main_group) if with_bite else None
     curse_rows = [r for r in rows if r.get("role") == "curse"]
     manual = [r for r in curse_rows if not (groups.get(r.get("group")) or {}).get("spirit_reserved")]
     for r in curse_rows:
@@ -793,9 +864,11 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
         elif deltas:
             raise ValueError(f"{name} changes {skill} ({'; '.join(deltas)}) but is used by hand or by a condition the profile "
                              "cannot keep track of. Disable it on a copy if it is not kept up, or measure it as its own scenario.")
-        elif group != sigil_group and not any(g.get("support") for g in (group.get("gems") or [])[:1]):
+        elif index != bite_group and group != sigil_group and not any(g.get("support") for g in (group.get("gems") or [])[:1]):
             left_out.append(name)
-    if left_out:
+    if left_out and with_bite:
+        assumptions.append("No direct damage is included from " + ", ".join(left_out) + ".")
+    elif left_out:
         assumptions.append("Only the main skill deals damage in the profile; " + ", ".join(left_out)
                            + (" adds" if len(left_out) == 1 else " add") + " no damage to it.")
 
@@ -816,6 +889,14 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
             raise ValueError("Timed Viper Strike currently needs a direct stab without a hand-cast curse or Sigil.")
         hits = _stab_readings(client, work)
         parts = _stab_parts(main_rows[0], hits, warnings)
+        if with_bite:
+            # _stab_readings leaves the disposable copy on a poisoned enemy at zero recent applications.
+            probe = client.call("skill_windows", build_id=work, group=bite_group, main_only=True, bite=True)
+            parts["poison"]["bite"] = _bite_parts(probe.get("rows") or [], bite_group, len(parts["poison"]["hands"]), warnings)
+            assumptions.append("Viper's Bite hit and leech use PoB2's poisoned target with two stacks and "
+                               "zero recent applications throughout the rotation.")
+            warnings.append("Viper's Bite includes the Strike and poison conversion. Serpent hits and their "
+                            "poisons are omitted because the enemy's ailment threshold and contact are unknown.")
         durations = _recent_poison_durations(client, work, hits, stats)
         if durations:
             parts["poison"]["durations_by_recent_count"] = durations
@@ -824,8 +905,9 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
                                "in the previous four seconds. This replaces any saved recent count.")
         assumptions.append("Viper Strike starts against a clean target. The poisoned-target pass uses PoB2's "
                            "two-stack setting to turn off opening bonuses. Further stack-dependent modifiers are unmodelled.")
+        omitted = "Plague Bearer releases" if with_bite else "other attacks"
         warnings.append("Viper Strike covers close-range stabs only. Virulent Burst, stealth, ambush and "
-                        "other attacks are omitted. Check the actual rotation before using this forecast.")
+                        f"{omitted} are omitted. Check the actual rotation before using this forecast.")
     else:
         parts = split(rows, warnings)
     cursed = None
@@ -1030,6 +1112,8 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
         "enemy_setting": setting,
         "flasks": flasks_read,
         "measured": {
+            **({"bite": {"skill": "Viper's Bite", "group": bite_group, "stat_set_label": "Strike"}}
+               if with_bite else {}),
             **({"sigil": sigil_data} if sigil_data else {}),
             "hit": {k: parts["hit_row"].get(k) for k in ("skill", "stat_set_index", "stat_set_label", "hit_dps", "uses_per_second")},
             "debuff": {k: parts["dot_row"].get(k) for k in ("stat_set_index", "stat_set_label", "dot_dps", "duration")} if parts["dot_row"] else None,

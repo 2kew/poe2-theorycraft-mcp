@@ -1353,8 +1353,10 @@ def simulate_encounter(
     For pinnacle, uber=true uses PoB2 Uber defenses. Boss and pinnacle can specify phases, a list of
     2-8 objects with life and optional pause_after in seconds. Phase life must sum to target_life.
     Incinerate accepts start_fuel_seconds. Assume full fuel only when the player can prepare it.
-    Viper Strike models direct close-range stabs and timed poisons. Ambush, distance-triggered
-    Virulent Burst and other skills are omitted. Check prediction.poison before comparing with play.
+    Viper Strike models close-range stabs. Set bite_after_stabs to a positive integer to use a linked
+    Viper's Bite after that many presses. bite_conversion selects all live regular poisons ("all")
+    or just the damaging stacks ("strongest"). Both are hypotheses. Serpent hits, Ambush, Virulent
+    Burst and Plague Bearer releases are omitted. Compare prediction.bite with alternatives.without_bite.
     For Sigil of Power set sigil_position to return (default) or leave after movement. If the skill
     uses another weapon set supply sigil_swap_seconds for both swaps combined or set use_sigil=false.
     flask_overrides accepts mana_flask or life_flask with charges, capacity, cost, recovery, seconds, per_kill

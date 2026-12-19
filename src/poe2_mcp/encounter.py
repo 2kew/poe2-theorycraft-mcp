@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
-    "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "ES_RECHARGE_ASSUMPTIONS", "POISON_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
+    "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "ES_RECHARGE_ASSUMPTIONS", "POISON_ASSUMPTIONS", "BITE_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
     "MODEL",
 ]
 
@@ -49,6 +49,8 @@ MAX_POISON_ENTRIES = 512  # hard bound on stored, still-relevant poisons
 POISON_RECENT_WINDOW = 4.0  # seconds of the player's poison history that set a new poison's duration
 POISON_RECENT_CAP = 10  # recent applications counted at most (durations table has entries 0..10)
 POISON_DURATION_MIN, POISON_DURATION_MAX = 0.01, 3600.0  # same bounds as encounter_runner's Interval
+MAX_BITE_AFTER_STABS = 10_000  # bite_after_stabs above this is refused
+BITE_CONVERSIONS = ("all", "strongest")
 
 KINDS = ("mapping", "rare", "boss", "pinnacle", "emergency")
 NO_ADD_KINDS = frozenset({"boss", "pinnacle"})  # single target fights: no kill charges from adds
@@ -82,7 +84,10 @@ _REASON_BUCKET = {
     "dodge": "dodge_wait",
     "no_damage": "stalled",
 }
-_ACTION_BUCKET = {"main": "main_action", "builder": "builder_action", "curse": "curse_cast", "sigil": "sigil_cast"}
+# Viper's Bite presses use builder_action: poison profiles cannot have a combo builder, so the bucket is free and
+# TIME_FIELDS stay unchanged.
+_ACTION_BUCKET = {"main": "main_action", "builder": "builder_action", "curse": "curse_cast", "sigil": "sigil_cast",
+                  "bite": "builder_action"}
 SIGIL_POSITIONS = ("return", "leave")
 
 _ES_NO_RECHARGE = "Energy shield does not recharge. "
@@ -234,6 +239,30 @@ POISON_RECENT_ASSUMPTIONS = (
     "discards a weaker one that outlasts it.",
 )
 
+BITE_ASSUMPTIONS = (
+    "Viper's Bite (opt-in with bite_after_stabs): after that many completed Viper Strike presses on the current "
+    "target, one Bite is used when at least one regular poison will still be unexpired when the Bite lands; "
+    "otherwise, or while the Bite cannot start (resources, window, planned dodge), presses continue and the Bite is "
+    "offered again. Each Bite is its own action with its own duration, costs, leech and on-hit recovery, and resets "
+    "the press count whether or not it lands. Its time is reported in builder_action_seconds (poison profiles have no "
+    "builder) and in poison.bite.action_seconds; it is not a main use.",
+    "Bite hands roll to land like Viper Strike hands, from their own seeded stream; the Bite strike itself inflicts no "
+    "poison. Leech is the average per press divided by the chance of at least one damaging hand and paid only on such "
+    "presses. If no hand lands nothing is converted. If any hand lands, conversion happens once at impact: 'all' "
+    "converts every unexpired regular poison, including weaker ones outside the limit; 'strongest' converts only "
+    "the limit strongest (ties to the later expiry) and the rest stay regular.",
+    "Each converted poison becomes a Necrotic Poison with its rolled dps, refreshed to its own original full duration "
+    "from the Bite's impact. Necrotic Poisons all deal damage, without limit, and do not count toward or occupy the "
+    "regular limit; existing Necrotic Poisons are never converted or refreshed again. Conversion is not a new "
+    "application: it adds nothing to the recent-application history, applications or dot_applications. A target "
+    "with only Necrotic Poison counts as poisoned, so the next Viper Strike poison uses repeat_dps.",
+    "While Bite is enabled weaker regular poisons are kept (not discarded) so a later Bite can convert them; at most "
+    "512 regular and 512 Necrotic entries are stored, dropping the weakest past that (capped counters). Kills and "
+    "phase breaks end both kinds of poison and reset the press count.",
+    "Not modelled: the Serpent (heavily poisoned threshold, its two hits and extra Necrotic Poison), stealth, ambush "
+    "or other burst, and Bite's lunge distance.",
+)
+
 
 def _num(d: dict[str, Any], key: str, default: float = 0.0) -> float:
     v = d.get(key)
@@ -300,7 +329,7 @@ def _flow(
 
 @dataclass
 class _Action:
-    kind: str  # "main", "builder" or "curse"
+    kind: str  # "main", "builder", "curse", "sigil" or "bite"
     seconds: float
     mana_cost: float
     life_cost: float
@@ -514,6 +543,24 @@ class _Encounter:
             self.poison = {"seconds": max(0.0, _num(po, "seconds")), "limit": limit, "hands": hands,
                            "durations": durations}
             self.poison_damage_chance = 1 - math.prod(1 - h["hit_chance"] for h in hands if h["hit"] > 0)
+        self.bite: dict[str, Any] | None = None
+        self.bite_after, self.bite_mode = self._bite_scenario(scenario)
+        if self.bite_after:
+            if not self.poison or not isinstance(p["poison"].get("bite"), dict):
+                raise ValueError("bite_after_stabs needs a Viper Strike poison profile with a poison.bite object")
+            self.bite = self._bite_spec(p["poison"]["bite"])
+            self.bite_action = _Action("bite", self.bite["action_seconds"], self.bite["mana_cost"],
+                                       self.bite["life_cost"])
+        # Necrotic Poison: min-heap of (expiry, sequence, dps); all of them deal damage.
+        self.necrotic: list[tuple[float, int, float]] = []
+        self.necrotic_rate = 0.0
+        self.necrotic_seq = 0
+        self.bite_stabs = 0  # completed presses on the current target since its last Bite
+        self.bite_uses = self.bite_started = self.bite_cancelled = self.bite_misses = 0
+        self.bite_converting = self.bite_conversions = self.bite_hand_attempts = self.bite_hand_hits = 0
+        self.bite_peak_necrotic = self.bite_capped = 0
+        self.bite_hit_damage = self.bite_seconds = self.necrotic_damage = 0.0
+        self.bite_mana_leech = self.bite_life_leech = 0.0
         # Poison state: entries in expiry order (ties in application order), each [dps, until, beaten].
         self.poisons: list[list[float]] = []
         self.poison_live: list[float] = []  # min-heap: expiry of every unexpired poison, discarded ones included
@@ -606,6 +653,7 @@ class _Encounter:
         self.rng_poison_hit = random.Random(f"poe2-encounter:{self.seed}:poison_hit")
         self.rng_poison_chance = random.Random(f"poe2-encounter:{self.seed}:poison_chance")
         self.rng_poison_roll = random.Random(f"poe2-encounter:{self.seed}:poison_roll")
+        self.rng_bite_hit = random.Random(f"poe2-encounter:{self.seed}:bite_hit")
 
         self.curse_usable = bool(self.curse and self.use_curse and self.curse["seconds"] > 0)
         self.sigil_usable = bool(
@@ -684,6 +732,52 @@ class _Encounter:
             return MIN_ACTION_SECONDS
         return value
 
+    @staticmethod
+    def _bite_scenario(s: dict[str, Any]) -> tuple[int, str]:
+        """(bite_after_stabs, conversion mode); 0 means Viper's Bite is off."""
+        n = s.get("bite_after_stabs")
+        if n is None:
+            n = 0
+        if isinstance(n, bool) or not isinstance(n, numbers.Integral) or not 0 <= n <= MAX_BITE_AFTER_STABS:
+            raise ValueError(f"bite_after_stabs must be a whole number from 0 (off) to {MAX_BITE_AFTER_STABS}")
+        mode = s.get("bite_conversion")
+        mode = "all" if mode is None else mode
+        if mode not in BITE_CONVERSIONS:
+            raise ValueError("bite_conversion must be 'all' or 'strongest'")
+        if not n and mode != "all":
+            raise ValueError("Set bite_after_stabs to a positive count to compare conversion rules.")
+        return int(n), mode
+
+    def _bite_spec(self, b: dict[str, Any]) -> dict[str, Any]:
+        def real(d: dict[str, Any], key: str, lo: float, hi: float, required: bool = False) -> float:
+            v = d.get(key)
+            if v is None and not required:
+                return 0.0
+            if isinstance(v, bool) or not isinstance(v, numbers.Real) or not (lo <= v <= hi):
+                raise ValueError(f"poison.bite.{key} must be a finite number from {lo:g} to {hi:g}")
+            return float(v)
+
+        hands_in = b.get("hands")
+        if not isinstance(hands_in, list) or not 1 <= len(hands_in) <= 2 or not all(isinstance(h, dict) for h in hands_in):
+            raise ValueError("poison.bite.hands must list one or two hands")
+        hands = [{
+            "hit": real(h, "hit", 0, 1e15),
+            "hit_chance": real(h, "hit_chance", 0, 1, required=True),
+            "mana_on_hit": real(h, "mana_on_hit", 0, 1e15),
+            "life_on_hit": real(h, "life_on_hit", 0, 1e15),
+        } for h in hands_in]
+        spec = {
+            "action_seconds": self._duration(real(b, "action_seconds", 0, 3600, required=True),
+                                             "poison.bite.action_seconds"),
+            "mana_cost": real(b, "mana_cost", 0, 1e15),
+            "life_cost": real(b, "life_cost", 0, 1e15),
+            "mana_leech": real(b, "mana_leech", 0, 1e15),
+            "life_leech": real(b, "life_leech", 0, 1e15),
+            "hands": hands,
+        }
+        spec["damage_chance"] = 1 - math.prod(1 - h["hit_chance"] for h in hands if h["hit"] > 0)
+        return spec
+
     def _trace(self, event: str, **data: Any) -> None:
         if len(self.trace) >= self.trace_limit:
             if self.trace_limit:
@@ -754,7 +848,7 @@ class _Encounter:
 
     def _curse_dot(self) -> float:
         if self.poison:
-            return self.poison_rate
+            return self.poison_rate + self.necrotic_rate
         if self._compounding():
             live = [ig["count"] * self._step_value(ig["step"], "dot_dps") * ig.get("mult", 1.0)
                     for ig in self.ignites if ig["until"] > self.t + EPS]
@@ -944,6 +1038,8 @@ class _Encounter:
                 self.dot_damage += eff
                 if self.poison:
                     self.poison_damage += eff
+                    if self.necrotic_rate > 0:
+                        self.necrotic_damage += eff * self.necrotic_rate / dps
         if self.curse_active:
             self.curse_uptime += dt
         if self.sigil_active and self.sigil_in:
@@ -985,6 +1081,8 @@ class _Encounter:
             cands.append(self.poisons[0][1])
         if self.poison_live:
             cands.append(self.poison_live[0])
+        if self.necrotic:
+            cands.append(self.necrotic[0][0])
         return min((c for c in cands if c > t + EPS), default=math.inf)
 
     def _next_crossing(self) -> float:
@@ -1066,6 +1164,11 @@ class _Encounter:
             if self.poisons and self.poisons[0][1] <= t + EPS:
                 while self.poisons and self.poisons[0][1] <= t + EPS:
                     self.poisons.pop(0)
+                self._poison_rate()
+                n += 1
+            if self.necrotic and self.necrotic[0][0] <= t + EPS:
+                while self.necrotic and self.necrotic[0][0] <= t + EPS:
+                    heapq.heappop(self.necrotic)
                 self._poison_rate()
                 n += 1
             if -math.inf < self.dot_until <= t + EPS:
@@ -1284,6 +1387,8 @@ class _Encounter:
         hit = self.curse["hit"] if cursed else self.hit
         dot = self.curse["dot_dps"] if cursed else self.dot_dps
         if hit > 0 or (dot > 0 and self.dot_seconds > 0) or self.combo_reachable or self.poison_reachable:
+            if self.bite and self.bite_stabs >= self.bite_after and self._bite_worth(t + self.bite_action.seconds):
+                out.append(self.bite_action)
             out.append(self.main_action)
             if self.sigil_usable and not (self.sigil_active and self.sigil_in):
                 out.insert(0, self.sigil_action)  # before the curse
@@ -1355,6 +1460,8 @@ class _Encounter:
         self.min_mana = min(self.min_mana, self.mana)
         self.min_life = min(self.min_life, self.life)
         self._sigil_spend(paid)
+        if act.kind == "bite":
+            self.bite_started += 1
         if act.kind == "sigil" and self.sigil["cooldown"] > 0:
             start = self.sigil_recharges[-1] if self.sigil_recharges else self.t
             self.sigil_recharges.append(start + self.sigil["cooldown"])
@@ -1387,11 +1494,16 @@ class _Encounter:
                     return
                 self._compound(count)
                 count += 1
+        start = self.t
         status = self._timed(finish, _ACTION_BUCKET[act.kind], stop_on_event=False)
+        if act.kind == "bite":
+            self.bite_seconds += self.t - start
         if status == "reached":
             self._complete(act)
         elif status == "kill":
             self.cancelled += 1
+            if act.kind == "bite":
+                self.bite_cancelled += 1
             self._trace("cancelled", action=act.kind)
 
     def _complete(self, act: _Action) -> None:
@@ -1427,6 +1539,9 @@ class _Encounter:
                 self.builder_whiffs += 1
             self._trace("builder", charges=self.charges)
             return
+        if act.kind == "bite":
+            self._bite_press(act)
+            return
         self.main_uses += 1
         if self.poison:
             self._poison_press(act)
@@ -1461,10 +1576,13 @@ class _Encounter:
     # ----- poison --------------------------------------------------------
 
     def _poison_clear(self) -> None:
-        """Clear the target's poisons; the player's application history is kept."""
+        """Clear the target's poisons, Necrotic ones included; the player's application history is kept."""
         self.poisons = []
         self.poison_live.clear()
         self.poison_rate = 0.0
+        self.necrotic = []
+        self.necrotic_rate = 0.0
+        self.bite_stabs = 0
 
     def _poison_max_seconds(self) -> float:
         d = self.poison["durations"]
@@ -1480,9 +1598,16 @@ class _Encounter:
         dps = [e[0] for e in self.poisons]
         self.poison_rate = sum(dps) if len(dps) <= limit else sum(heapq.nlargest(limit, dps))
         self.dot_until = self.poisons[-1][1] if self.poisons else -math.inf
+        if self.necrotic:
+            self.necrotic_rate = sum(e[2] for e in self.necrotic)
+            self.dot_until = max(self.dot_until, max(e[0] for e in self.necrotic))
+        else:
+            self.necrotic_rate = 0.0
 
     def _poison_press(self, act: _Action) -> None:
         """One completed press: every hand rolls to land, then to poison, each roll drawn once."""
+        if self.bite:
+            self.bite_stabs += 1  # a kill or phase break from this press resets it
         rolls = []
         for hand in self.poison["hands"]:
             landed = _roll(self.rng_poison_hit, hand["hit_chance"])
@@ -1517,7 +1642,7 @@ class _Encounter:
         durations = self.poison["durations"]
         recent = self._poison_recent_count()
         seconds = durations[recent] if durations is not None else self.poison["seconds"]
-        first = not self.poison_live
+        first = not self.poison_live and not self.necrotic
         dps = hand["first_dps"] if first else hand["repeat_dps"]
         r = hand["roll"]
         if r is not None:
@@ -1544,23 +1669,98 @@ class _Encounter:
             # outranked for the whole of its remaining life.
             if dps >= e[0] and until >= e[1]:
                 e[2] += 1
-                if e[2] >= limit:  # outlasted by limit stronger poisons: it can never deal damage again
+                # Outlasted by limit stronger poisons: it can never deal damage again (unless a Bite converts
+                # its betters, so with Bite enabled it is kept for conversion).
+                if e[2] >= limit and not self.bite:
                     self.poison_discarded += 1
                     continue
             kept.append(e)
             if e[1] <= until:
                 pos = len(kept)
-        if len(kept) + 1 > MAX_POISON_ENTRIES:
+        kept.insert(pos, [dps, until, 0, seconds])  # [dps, expiry, times beaten, full duration]
+        if len(kept) > MAX_POISON_ENTRIES:
             weakest = min(range(len(kept)), key=lambda i: kept[i][0])
             kept.pop(weakest)
-            if weakest < pos:
-                pos -= 1
             self.poison_capped += 1
-        kept.insert(pos, [dps, until, 0])
         self.poisons = kept
         self._poison_rate()
         self.poison_peak = max(self.poison_peak, min(len(self.poisons), limit))
         self.poison_peak_live = max(self.poison_peak_live, len(self.poison_live))
+
+    # ----- Viper's Bite ---------------------------------------------------
+
+    def _bite_worth(self, lands: float) -> bool:
+        """A Bite is worth starting only if some regular poison is still unexpired when it lands."""
+        return bool(self.poisons) and self.poisons[-1][1] > lands + EPS
+
+    def _bite_press(self, act: _Action) -> None:
+        """One completed Bite: hands roll to land; any landed hand converts regular poison to Necrotic Poison."""
+        b = self.bite
+        self.bite_uses += 1
+        self.bite_stabs = 0
+        landed = [h for h in b["hands"] if _roll(self.rng_bite_hit, h["hit_chance"])]
+        self.bite_hand_attempts += len(b["hands"])
+        self.bite_hand_hits += len(landed)
+        hit = sum(h["hit"] for h in landed)
+        converted = 0
+        if not landed:
+            self.bite_misses += 1
+        else:
+            mana = sum(h["mana_on_hit"] for h in landed)
+            life = sum(h["life_on_hit"] for h in landed)
+            self.mana_leech_gained += self._gain("mana", mana)
+            self.life_leech_gained += self._gain("life", life)
+            if hit > 0 and b["damage_chance"] > 0:
+                seconds = act.seconds / b["damage_chance"]
+                if b["mana_leech"] > 0:
+                    g = self._gain("mana", b["mana_leech"] * seconds)
+                    self.mana_leech_gained += g
+                    self.bite_mana_leech += g
+                if b["life_leech"] > 0:
+                    g = self._gain("life", b["life_leech"] * seconds)
+                    self.life_leech_gained += g
+                    self.bite_life_leech += g
+        if hit > 0:
+            self.bite_hit_damage += self._damage_target(hit, "hit")
+        if landed and self.engaged:
+            converted = self._bite_convert()
+        self._trace("bite", damage=hit, landed=len(landed), converted=converted, necrotic=len(self.necrotic),
+                    poisons=len(self.poisons))
+
+    def _bite_convert(self) -> int:
+        t = self.t
+        live = [e for e in self.poisons if e[1] > t + EPS]
+        if not live:
+            return 0
+        if self.bite_mode == "all":
+            chosen, rest = live, []
+            self.poison_live.clear()  # every unexpired regular poison is converted
+        else:
+            limit = self.poison["limit"]
+            order = sorted(range(len(live)), key=lambda i: (live[i][0], live[i][1]), reverse=True)
+            pick = set(order[:limit])
+            chosen = [live[i] for i in sorted(pick)]
+            rest = [live[i] for i in range(len(live)) if i not in pick]
+            for e in chosen:
+                try:
+                    self.poison_live.remove(e[1])
+                except ValueError:
+                    pass
+            heapq.heapify(self.poison_live)
+        self.poisons = rest
+        for e in chosen:
+            self.necrotic_seq += 1
+            heapq.heappush(self.necrotic, (t + e[3], self.necrotic_seq, e[0]))
+            if len(self.necrotic) > MAX_POISON_ENTRIES:
+                weakest = min(range(len(self.necrotic)), key=lambda i: (self.necrotic[i][2], self.necrotic[i][0]))
+                self.necrotic.pop(weakest)
+                heapq.heapify(self.necrotic)
+                self.bite_capped += 1
+        self.bite_converting += 1
+        self.bite_conversions += len(chosen)
+        self.bite_peak_necrotic = max(self.bite_peak_necrotic, len(self.necrotic))
+        self._poison_rate()
+        return len(chosen)
 
     def _compound(self, count: int) -> None:
         """Replace this use's Ignite with one compounded from every application so far in the channel."""
@@ -1765,7 +1965,8 @@ class _Encounter:
             + (list(PHASE_ASSUMPTIONS) if self.phases else [])
             + (list(SIGIL_ASSUMPTIONS) if self.sigil else [])
             + (list(POISON_ASSUMPTIONS) if self.poison else [])
-            + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else []),
+            + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else [])
+            + (list(BITE_ASSUMPTIONS) if self.bite else []),
         }
         if self.es_recharge is not None:
             out["energy_shield_recharged"] = r6(self.es_recharged)
@@ -1815,6 +2016,39 @@ class _Encounter:
                     if self.poison_applications else None,
                     "recent_count_at_end": self._poison_recent_count(),
                 })
+            if self.bite:
+                b = self.bite
+                out["poison"]["bite"] = {
+                    "enabled": True,
+                    "after_stabs": self.bite_after,
+                    "mode": self.bite_mode,
+                    "action_seconds_each": r6(b["action_seconds"]),
+                    "mana_cost": r6(b["mana_cost"]),
+                    "life_cost": r6(b["life_cost"]),
+                    "hands": len(b["hands"]),
+                    "uses": self.bite_uses,
+                    "uses_started": self.bite_started,
+                    "cancelled": self.bite_cancelled,
+                    "misses": self.bite_misses,
+                    "hand_attempts": self.bite_hand_attempts,
+                    "hand_hits": self.bite_hand_hits,
+                    "converting_uses": self.bite_converting,
+                    "conversions": self.bite_conversions,
+                    "hit_damage": r6(self.bite_hit_damage),
+                    "necrotic_damage": r6(self.necrotic_damage),
+                    "regular_poison_damage": r6(self.poison_damage - self.necrotic_damage),
+                    "peak_necrotic": self.bite_peak_necrotic,
+                    "necrotic_at_end": len(self.necrotic),
+                    "necrotic_dps_at_end": r6(self.necrotic_rate),
+                    "capped_necrotic": self.bite_capped,
+                    "mana_leech_gained": r6(self.bite_mana_leech),
+                    "life_leech_gained": r6(self.bite_life_leech),
+                    "action_seconds": r6(self.bite_seconds),
+                    "time_bucket": "builder_action_seconds",
+                    "stabs_since_bite": self.bite_stabs,
+                    "serpent_modelled": False,
+                    "omitted": ["serpent", "stealth_or_ambush_burst", "lunge_distance"],
+                }
         if self.sigil:
             out["sigil"] = {
                 "used": self.sigil_usable,

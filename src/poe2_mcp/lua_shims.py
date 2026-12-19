@@ -2874,6 +2874,22 @@ function tc_skill_windows(payload_json)
 				local flags = (skill and skill.skillFlags) or {}
 				local types = (skill and skill.skillTypes) or {}
 				local sdata = (skill and skill.skillData) or {}
+				local bite
+				if args.bite and ge.id == "VipersBitePlayer" and label == "Strike" then
+					-- Read the Strike before switching to Serpent. LeechRateTotal excludes flat
+					-- gains, which the simulator awards separately for each landed hand.
+					bite = _tc_stab_pass(out, skill, build.calcsTab.mainEnv.enemyDB)
+					bite.usage_limits = _tc_collect_stats_table().offense.usage_limits
+					for _, effect in ipairs(skill.effectList or {}) do
+						local support = effect.grantedEffect
+						local set = support and support.support and support.statSets and support.statSets[1]
+						for _, stat in ipairs(set and set.constantStats or {}) do
+							if stat[1] == "inflict_impale_X_times_on_hit" and _tc_num(stat[2]) > 0 then
+								bite.impales = true
+							end
+						end
+					end
+				end
 				table.insert(rows, {
 					triggered = (flags.triggered or sdata.triggered) and true or false,
 					minion = (flags.minion or out.Minion ~= nil) and true or false,
@@ -2922,6 +2938,7 @@ function tc_skill_windows(payload_json)
 					ignite_can_stack = flags.igniteCanStack and true or false,
 					ignite_duration = _tc_num(out.IgniteDuration) > 0 and _tc_num(out.IgniteDuration) or nil,
 					burning_dps = _tc_num(out.TotalDot),
+					bite = bite,
 					channel_fuel = _tc_channel_fuel(skill, t.ss, build.calcsTab.mainEnv.useAltGemQualityStats),
 					sigil_data = _tc_sigil_data(skill, t.ss, build.calcsTab.mainEnv.useAltGemQualityStats, out),
 				})

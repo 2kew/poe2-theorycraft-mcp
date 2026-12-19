@@ -65,6 +65,14 @@ With Escalating Toxins the simulator starts with no recent applications, overrid
 
 Direct callers supplying `poison.durations_by_recent_count` must pass eleven durations between 0.01 and 3,600 seconds, with the first entry equal to `poison.seconds`. Omit the table for fixed durations.
 
+#### Optional Viper’s Bite
+
+Set `"bite_after_stabs": 3` in the scenario to try a separately equipped [Viper’s Bite](https://poe2db.tw/us/Vipers_Bite) after three completed Viper Strike presses. Zero (the default) keeps the original stab rotation. A positive count from 1 to 10,000 requires a single enabled Bite group on the same weapons. The simulator reads the Strike stat set from PoB2 on a disposable copy, pays for its own attack time and costs, and checks hit chance for each hand. It rejects a Strike that itself inflicts poison or requires a conditional use such as a combo finisher.
+
+The [Necrotic Poison rule](https://poe2db.tw/us/Necrotic_Poison) removes the ordinary stack limit for converted poisons. Use `"bite_conversion": "all"` (default) to convert every unexpired regular application on a landed Bite, including weaker applications outside the damage cap. Use `"strongest"` to convert only those currently dealing damage. The two interpretations test how much this unresolved detail matters. Converted poisons retain their damage roll, regain their original duration and expire independently. Neither rule refreshes older Necrotic Poisons or counts conversion as a new application for Escalating Toxins.
+
+Inspect `prediction.bite` for mean completed uses, missed attacks, converted stacks, peak Necrotic stacks and damage from those stacks. Necrotic damage is part of the poison total. In the example, Bite time appears in `builder_action_seconds` and direct stabs in `main_action_seconds`. Bite keeps weaker applications available for conversion. Forecasts reject trials that exceed the storage limit of 512 regular or 512 Necrotic Poison entries at once. With comparisons enabled, `alternatives.without_bite` repeats the encounter with direct stabs alone. The simulation omits the serpent’s two hits and extra poisons because it cannot establish the target’s ailment threshold and whether both effects connect. Plague Bearer releases are also excluded. A fitted attack count or stack rule from a known recording is development evidence only.
+
 Distance, Virulent Burst, Stealth, Ambush and other skills’ poisons are outside this model. Avoid using direct stabs to predict a rotation that relies on those effects. Treat the forecasts as simulations until an independent recording matches the build, encounter and actions.
 
 ### Sigil of Power
