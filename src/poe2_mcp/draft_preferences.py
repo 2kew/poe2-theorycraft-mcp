@@ -73,6 +73,18 @@ def resolve_playstyle(playstyle: str | None) -> str:
     raise ValueError("playstyle is one of: clear (packs, area damage), boss (single target), balanced, or empty.")
 
 
+def setup_requirement(description: str) -> str:
+    """Identify gates on the modeled damage component, not optional on-hit bonuses."""
+    text = (description or "").casefold()
+    if "would hit you" in text and "retaliate" in text:
+        return ("Requires an incoming hit. Compare damage per retaliation and count actual triggers "
+                "before estimating boss DPS. Bring an attack you can initiate.")
+    if "extract impales" in text:
+        return ("Extraction needs Impales already on the target. Identify a source, include its setup time "
+                "and measure orbiting blades separately.")
+    return ""
+
+
 def clears_packs(row: dict[str, Any]) -> bool:
     if row.get("skill") == "Cobra Lash":
         return bool(row.get("stealth_source"))
@@ -83,7 +95,9 @@ def order_for_playstyle(rows: list[dict[str, Any]], playstyle: str) -> list[dict
     """For 'clear', skills that hit packs come first, each group still in measured order. Other styles keep the measured order."""
     if playstyle != "clear":
         return rows
-    return sorted(rows, key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), not clears_packs(r), "area" not in (r.get("tags") or []) and not r.get("minions")))
+    return sorted(rows, key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")),
+                                      bool(r.get("setup_requirement")), not clears_packs(r),
+                                      "area" not in (r.get("tags") or []) and not r.get("minions")))
 
 
 def family(row: dict[str, Any]) -> str:

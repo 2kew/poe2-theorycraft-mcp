@@ -979,14 +979,17 @@ def scan_unusual_modifiers(query: str = "", changed_only: bool = False, limit: i
 def test_interaction(build_id: str, factor_a: dict[str, Any] | None = None, factor_b: dict[str, Any] | None = None) -> dict[str, Any]:
     """Measure baseline, A, B, and both on temporary copies of one PoB2 build. Omit both factors for accepted shapes.
 
-    Use the actual proposed factors. Check sustainable uplift and the interaction above independent gains.
+    Use the actual proposed factors. Read comparison first for the gain over the best simpler setup, hit limit
+    losses against baseline, and unmet requirements. Check sustainable uplift and independent gains separately.
     A missing modeled effect needs a falsifiable in-game test. Never treat missing output as proof of failure.
     """
+    from poe2_mcp.discovery import comparison
     from poe2_mcp.discovery_experiment import factor_schema, run_experiment
 
     if factor_a is None or factor_b is None:
         return {"ok": False, "required": ["factor_a", "factor_b"], "factor_schema": factor_schema()}
-    return run_experiment(get_pob_client(), build_id, factor_a, factor_b)
+    result = run_experiment(get_pob_client(), build_id, factor_a, factor_b)
+    return {"comparison": comparison(result), **result}
 
 
 @mcp.tool()

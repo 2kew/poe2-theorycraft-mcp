@@ -114,7 +114,7 @@ def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, An
             "cannot choose yet. Draft the stage with another minion gem (rank_main_skills); the player can add the bound monster in PoB2 afterwards."
         )
     row = conn.execute(
-        "SELECT name, weapon_types, gem_type, availability, tags_json FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' ORDER BY unique_triggered, availability = 'retired_or_unavailable' LIMIT 1",
+        "SELECT name, weapon_types, gem_type, availability, tags_json, description FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' ORDER BY unique_triggered, availability = 'retired_or_unavailable' LIMIT 1",
         (name.strip().lower(),),
     ).fetchone()
     asked = name
@@ -143,7 +143,7 @@ def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, An
             f"(rank_main_skills lists the strongest at level {level}) and switch to {row['name']} in a later one."
         )
     return {"name": row["name"], "weapon_types": _weapons_of(row["weapon_types"], row["tags_json"], row["gem_type"]), "minion": row["gem_type"] == "Minion",
-            "attack": row["gem_type"] == "Attack"}  # fmt: skip
+            "attack": row["gem_type"] == "Attack", "setup_requirement": draft_preferences.setup_requirement(row["description"])}  # fmt: skip
 
 
 def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], weapon_type: str | None, level: int, price: str, stage: str) -> str | None:
@@ -824,6 +824,8 @@ def rank_main_skills(
                          **({"needs_setup": True} if _NEEDS_SETUP_RE.search(str(gem["description"])) or {"payoff", "combo"} & set(tags) else {}),
                          **({"held_down": True} if held else {}), **({"every_hit_counted": True} if hits > 1.5 else {}), **({"attributes_missing": short} if short else {}),
                          **({"minions": True} if minion else {}), **({"needs_resource": need} if (need := _needs_resource(str(gem["stats_text"] or ""))) else {})})
+            if gate := draft_preferences.setup_requirement(gem["description"]):
+                rows[-1].update(needs_setup=True, setup_requirement=gate)
     finally:
         client.call("delete_session", build_id=build_id)
     rows.sort(key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), -r["damage"]))  # what the character cannot use yet comes last
@@ -1143,6 +1145,8 @@ def draft_stage(
             "bossing lists (each step already names its stage) and make their wording fit the build. Fill in what is marked `<replace:`."
         ),
     }
+    if skill.get("setup_requirement"):
+        out["setup_requirement"] = skill["setup_requirement"]
     if safer:
         out["defensive_swap"] = safer["comparison"]
     if notes:

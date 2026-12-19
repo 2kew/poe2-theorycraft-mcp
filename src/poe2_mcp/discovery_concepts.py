@@ -1329,7 +1329,8 @@ def _baseline(ctx: _Context, prof: dict[str, Any]) -> _Cand:
     for flag, text in (("attributes_missing", "Attributes or Spirit short at this level: {v}"), ("needs_resource", "Needs {v} built by another skill"),
                        ("needs_setup", "Needs setup (a corpse, frozen enemy or built-up Combo) before it is at full power"), ("held_down", "Held down: PoB2's number is too high")):  # fmt: skip
         if row.get(flag):
-            reqs.append(text.format(v=row[flag]))
+            reqs.append(row["setup_requirement"] if flag == "needs_setup" and row.get("setup_requirement")
+                        else text.format(v=row[flag]))
     for k in granted[:1]:
         reqs.extend(_requirements_for(ctx, k))
     c = _make(ctx, prof, "baseline", list(granted[:1]), ev, title=f"Baseline: {prof['name']}" + (f" ({ctx.weapon})" if ctx.weapon else ""),
@@ -1414,7 +1415,8 @@ def generate_concepts(
         usable = [r for r in rows if matches_weapon(r)]
         if not usable:
             raise ValueError("No ranked skill matches the request" + (f" with a {weapon}" if weapon else "") + ": run rank_main_skills for it first.")
-        first = next((r for r in usable if not (r.get("attributes_missing") or r.get("needs_resource"))), usable[0])
+        first = next((r for r in usable if not (r.get("attributes_missing") or r.get("needs_resource")
+                                                or r.get("setup_requirement"))), usable[0])
         skills = [(str(first["skill"]), first)]
         seen_fam = {draft_preferences.family(first)}
         for r in usable:

@@ -391,6 +391,134 @@ def test_support_already_socketed_or_full_group_is_blocking() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Feasibility: point budgets, attributes and Spirit of every measured variant
+# ---------------------------------------------------------------------------
+
+HEAVY_BLADE = {"kind": "passives", "nodes": ["Heavy Blade"]}
+BEHEMOTH = {"kind": "passives", "nodes": ["Behemoth"]}
+
+
+def patched(worker: FakeWorker, edit: Callable[[str, dict[str, Any], dict[str, Any]], None]) -> FakeWorker:
+    """Let ``edit(action, stats, response)`` change what the worker reports, in the real field shape."""
+    call = worker.call
+
+    def wrapped(action: str, **kw: Any) -> dict[str, Any]:
+        res = call(action, **kw)
+        if isinstance(res.get("stats"), dict):
+            edit(action, res["stats"], res)
+        return res
+
+    worker.call = wrapped  # type: ignore[method-assign]
+    return worker
+
+
+def test_combination_over_the_point_budget_is_blocked_while_each_factor_alone_is_legal() -> None:
+    # Level 30: at most 53 points with every quest (29 + 24). Three sets could share 48 more.
+    worker = FakeWorker(lambda s: 100 * (1.3 if len(s["passives"]) == 1 else 1.8 if s["passives"] else 1))
+    worker.sessions["src"]["level"] = 30
+
+    def points(action: str, stats: dict[str, Any], res: dict[str, Any]) -> None:
+        stats["character"]["passive_points_used"] = 52 * len(stats["character"]["allocated_node_ids"])
+
+    res = de.run_experiment(patched(worker, points), "src", HEAVY_BLADE, BEHEMOTH)
+    v, feas = res["variants"], res["feasibility"]
+    assert res["status"] == "partial" and res["interaction"] is None
+    assert v["baseline"]["measurement"] == v["a"]["measurement"] == v["b"]["measurement"] == "comparable"
+    assert feas["a"]["passive_points"]["status"] == "possible_with_quests_ahead_of_level" and feas["a"]["timing"] and not feas["a"]["issues"]
+    assert set(res["uplift_over_baseline"]) == {"a", "b"} and "measurement" not in res["uplift_over_baseline"]["a"]
+    both = v["both"]
+    assert both["measurement"] == "diagnostic_only" and both["raw_dps"] == 180.0  # the number is kept for diagnosis
+    assert feas["both"]["passive_points"] == {
+        "used": 104, "most_possible": 53, "usual_by_level": 39, "extra_from_items_and_passives": 0,
+        "weapon_set_nodes_seen": 0, "weapon_set_sharing_allowance": 48, "status": "impossible",
+    }  # fmt: skip
+    assert feas["both"]["codes"] == ["passive_points_impossible"] and feas["both"]["new_vs_baseline"] == ["passive_points_impossible"]
+    assert any("Impossible point totals" in m and "Remove at least 3 passive points" in m for m in both["blocking"])
+    assert v["both_reversed"]["measurement"] == "diagnostic_only"
+    assert worker.clean() and res["cleanup"]["not_deleted"] == []
+
+
+@pytest.mark.parametrize(("seen_per_set", "measurement"), [(0, "bare_prototype"), (5, "comparable")])
+def test_weapon_set_spending_is_not_blocked(seen_per_set: int, measurement: str) -> None:
+    worker = FakeWorker(mult)
+    worker.sessions["src"]["level"] = 30
+
+    def weapon_sets(action: str, stats: dict[str, Any], res: dict[str, Any]) -> None:
+        stats["character"]["passive_points_used"] = 58  # 5 over the 53 a level 30 character has, unless shared by weapon sets
+        if action == "audit_unparsed_mods":
+            res["passives"] = [{"node_id": 900 + 10 * ws + i, "node_name": f"n{ws}{i}", "weapon_set": ws, "line": "x", "status": "unparsed"}
+                               for ws in (1, 2) for i in range(seen_per_set)]  # fmt: skip
+
+    res = de.run_experiment(patched(worker, weapon_sets), "src", SUPPORT, ONSLAUGHT)
+    assert res["status"] == "measured" and res["interaction"] is not None
+    assert {v["measurement"] for v in res["variants"].values()} == {measurement}
+    pp = res["feasibility"]["baseline"]["passive_points"]
+    assert pp["weapon_set_nodes_seen"] == 2 * seen_per_set
+    if measurement == "bare_prototype":
+        assert pp["status"] == "only_with_weapon_set_sharing" and "weapon-set passives" in res["feasibility"]["a"]["issues"][0]
+        assert res["uplift_over_baseline"]["a"]["measurement"] == "bare_prototype" and res["interaction"]["measurement"] == "bare_prototype"
+        assert res["feasibility"]["a"]["new_vs_baseline"] == []
+    else:
+        assert pp["status"] != "impossible" and "measurement" not in res["interaction"]
+
+
+def test_more_than_eight_ascendancy_points_blocks_the_variant_and_says_how_to_fix_it() -> None:
+    worker = FakeWorker(lambda s: 100 * (1.4 if s["passives"] else 1) * (1.2 if s["config"].get("buffOnslaught") else 1))
+
+    def asc(action: str, stats: dict[str, Any], res: dict[str, Any]) -> None:
+        stats["character"]["ascendancy_points_used"] = 9 if stats["character"]["allocated_node_ids"] else 6
+
+    res = de.run_experiment(patched(worker, asc), "src", HEAVY_BLADE, ONSLAUGHT)
+    v, feas = res["variants"], res["feasibility"]
+    assert res["status"] == "partial" and res["interaction"] is None and set(res["uplift_over_baseline"]) == {"b"}
+    assert v["a"]["measurement"] == "diagnostic_only" and v["a"]["raw_dps"] == 140.0
+    assert feas["a"]["ascendancy_points"] == {"used": 9, "most_possible": 8, "usual_by_level": 6, "status": "impossible"}
+    assert any("Remove 1 ascendancy passives" in m for m in v["a"]["blocking"])
+    assert feas["baseline"]["ascendancy_points"]["status"] == "ok" and v["b"]["measurement"] == "comparable"
+    assert worker.clean()
+
+
+def test_ascendancy_points_ahead_of_level_are_timing_not_a_block() -> None:
+    worker = FakeWorker(mult)
+    worker.sessions["src"]["level"] = 30
+    res = de.run_experiment(patched(worker, lambda a, st, r: st["character"].update(ascendancy_points_used=6)), "src", SUPPORT, ONSLAUGHT)
+    asc = res["feasibility"]["baseline"]["ascendancy_points"]
+    assert res["status"] == "measured" and asc["status"] == "possible_with_trials_ahead_of_level" and asc["usual_by_level"] == 2
+    assert res["variants"]["baseline"]["measurement"] == "comparable" and res["feasibility"]["baseline"]["timing"]
+
+
+def test_unmet_attributes_and_negative_spirit_leave_a_marked_bare_prototype() -> None:
+    worker = FakeWorker(lambda s: mult(s) * (1.25 if s["items"] else 1))
+
+    def gear(action: str, stats: dict[str, Any], res: dict[str, Any]) -> None:
+        stats["attributes"] = {"str": 100, "dex": 40, "int": 20, "req_str": 150 if stats["equipment"] else 90, "req_dex": 0, "req_int": 0}
+        stats["defense"]["spirit_unreserved"] = -30 if stats["equipment"] else 10
+
+    res = de.run_experiment(patched(worker, gear), "src", SUPPORT, UNIQUE)
+    v, feas = res["variants"], res["feasibility"]
+    assert res["status"] == "measured" and res["interaction"]["measurement"] == "bare_prototype"
+    assert res["interaction"]["bare_prototype_variants"] == ["b", "both"]
+    assert v["baseline"]["measurement"] == v["a"]["measurement"] == "comparable"
+    assert v["b"]["measurement"] == "bare_prototype" and not v["b"]["blocking"]
+    assert feas["b"]["unmet_attributes"] == {"str": 50.0} and feas["b"]["spirit_unreserved"] == -30
+    assert feas["b"]["codes"] == ["unmet_strength", "negative_spirit"] == feas["b"]["new_vs_baseline"]
+    assert any("Unmet Strength: 100 of the 150" in i for i in feas["b"]["issues"])
+    assert any("Free 30 Spirit" in c for c in feas["b"]["corrections"])
+    up = res["uplift_over_baseline"]
+    assert up["b"]["measurement"] == "bare_prototype" and up["b"]["raw"]["pct"] == 25.0 and "measurement" not in up["a"]
+    assert any("Bare prototype measurement" in c for c in res["caveats"])
+
+
+def test_an_impossible_baseline_invalidates_the_experiment_but_keeps_every_number() -> None:
+    worker = FakeWorker(mult)
+    res = de.run_experiment(patched(worker, lambda a, st, r: st["character"].update(passive_points_used=200)), "src", SUPPORT, ONSLAUGHT)
+    assert res["status"] == "invalid" and res["uplift_over_baseline"] == {} and res["interaction"] is None
+    assert all(v["measurement"] == "diagnostic_only" and v["raw_dps"] > 0 for v in res["variants"].values())
+    assert res["feasibility"]["baseline"]["passive_points"]["status"] == "impossible"
+    assert worker.clean() and res["cleanup"]["clones_deleted"] == 5
+
+
+# ---------------------------------------------------------------------------
 # One real PoB2 experiment
 # ---------------------------------------------------------------------------
 
@@ -417,6 +545,15 @@ def test_real_pob2_experiment_support_and_onslaught() -> None:
         assert res["interaction"]["raw"]["label"] in {"independent_multipliers", "additive", "more_than_independent", "less_than_either_expectation", "between_additive_and_multiplicative"}
         assert res["order_check"]["consistent"] is True
         assert base["sustained_dps"] is not None and base["grade"]["grade"]
+        # The feasibility summary reads the worker's real fields.
+        feas = res["feasibility"]["baseline"]
+        assert feas["passive_points"]["used"] == before["character"]["passive_points_used"]
+        assert feas["ascendancy_points"]["used"] == before["character"]["ascendancy_points_used"]
+        assert {"str", "dex", "int", "req_str", "req_dex", "req_int"} <= set(before["attributes"])
+        short = {k: before["attributes"][f"req_{k}"] - before["attributes"][k] for k in ("str", "dex", "int")}
+        assert feas["unmet_attributes"] == {k: pytest.approx(v) for k, v in short.items() if v > 0}
+        assert feas["spirit_unreserved"] == before["defense"]["spirit_unreserved"]
+        assert base["measurement"] == ("bare_prototype" if feas["issues"] else "comparable")
         assert res["cleanup"] == {"clones_created": 5, "clones_deleted": 5, "not_deleted": []}
         assert client.call("list_sessions")["build_ids"] == [bid]
         after = client.call("get_stats", build_id=bid)["stats"]

@@ -2485,6 +2485,12 @@ function tc_audit_unparsed_mods()
 		})
 	end
 
+	-- Match PoB's EstimatePlayerProgress, including free nodes and all three weapon sets.
+	-- The issue list below contains only lines that the parser could not fully explain.
+	local used, ascUsed, secondaryUsed, _, set1, set2, set3 = build.spec:CountAllocNodes()
+	local output = build.calcsTab.mainOutput or {}
+	-- The UI also displays set 3 when selected in a saved build. Check the actual unlock.
+	local modDB = build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB
 	return _tc_ok({
 		passives = passive_issues,
 		items = item_issues,
@@ -2498,6 +2504,13 @@ function tc_audit_unparsed_mods()
 			return on
 		end)(),
 		build_context = {
+			passive_allocation = {
+				used = used, ascendancy = ascUsed, secondary_ascendancy = secondaryUsed,
+				weapon_sets = { set1, set2, set3 },
+				third_set_unlocked = modDB and not not modDB:Flag(nil, "AdditionalWeaponSet"),
+				extra = output.ExtraPoints or 0,
+				weapon_set_limit = (build.maxWeaponSets or 0) + (output.PassivePointsToWeaponSetPoints or 0),
+			},
 			allocated_nodes = alloc_node_names,
 			equipped_items = equipped_items,
 			socketed_gems = socketed_gems,

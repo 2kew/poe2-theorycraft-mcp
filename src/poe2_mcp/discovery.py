@@ -95,11 +95,64 @@ def _shortlist(concepts: list[dict], ids: list[str], count: int) -> list[dict]:
     return chosen
 
 
+def _hit_losses(base, changed):
+    """Compare actual hit limits, retaining missing data as unknown."""
+    limits = changed.get("hit_limits", {})
+    return {kind: {"from": before, "to": after, "loss_pct": round(100 * (before - after) / before, 1)}
+            for kind, before in base.get("hit_limits", {}).items()
+            if before and before > 0 and (after := limits.get(kind)) is not None and 0 <= after < before}
+
+
+def comparison(found):
+    """Show what equipping both changes buys over the best simpler alternative."""
+    variants = found.get("variants", {})
+    issues = {key: notes for key, v in variants.items()
+              if (notes := v.get("blocking") or v.get("feasibility", {}).get("issues"))}
+    out = {"issues": issues} if issues else {}
+    if (found.get("status") != "measured" or not found.get("interaction")
+            or not {"baseline", "a", "b", "both"} <= variants.keys()):
+        return {**out, "outcome": "inconclusive"}
+
+    base, pair = variants["baseline"], variants["both"]
+    if issues:
+        out["measurement"] = "bare_prototype"
+    out["hit_losses_vs_baseline"] = _hit_losses(base, pair)
+    for metric in ("raw", "sustained"):
+        field = metric + "_dps"
+        simpler = ("baseline", "a", "b")
+        if any(variants[k].get(field) is None for k in (*simpler, "both")):
+            continue
+        best = max(simpler, key=lambda k: variants[k][field])
+        before = variants[best][field]
+        delta = round(pair[field] - before, 1)  # The worker exposes tenths of a DPS point.
+        reading = found["interaction"].get(metric)
+        if not reading or reading.get("withheld"):
+            continue
+        tolerance = max(0.1, reading.get("tolerance", 0))
+        out[metric] = {
+            "best_simpler_arm": best, "simpler_dps": before, "both_dps": pair[field],
+            "hit_losses_vs_simpler": _hit_losses(variants[best], pair),
+            "extra_dps": delta,
+            "extra_pct": round(delta / before * 100, 2) if before > 0 else None,
+            "beats_simpler": delta > tolerance,
+        }
+    if "sustained" not in out:
+        out["outcome"] = "sustain_unknown"
+    elif not out["sustained"]["beats_simpler"]:
+        out["outcome"] = "no_sustained_advantage"
+    elif found["interaction"]["sustained"].get("label") == "more_than_independent":
+        out["outcome"] = "above_independent_expectation"
+    else:
+        out["outcome"] = "sustained_gain"
+    return out
+
+
 def _pair_test(client, conn, build, factors):
     """Keep the complete experiment available via test_interaction, but return a compact search result."""
     found = run_experiment(client, build, *factors, conn=conn)
     interaction = found.get("interaction") or {}
-    measured = {"status": found.get("status", "invalid"), "factors": factors}
+    summary = comparison(found)
+    measured = {"status": found.get("status", "invalid"), "factors": factors, "comparison": summary}
     if interaction:
         measured["arms"] = {key: {k: v[k] for k in ("raw_dps", "sustained_dps")} for key, v in
                             found["variants"].items() if key in ("baseline", "a", "b", "both")}
@@ -109,14 +162,17 @@ def _pair_test(client, conn, build, factors):
             measured["best_sustained_arm"] = best
             measured["best_sustained_factors"] = [f for i, f in zip(("a", "b"), factors) if best in (i, "both")]
         for metric in ("raw", "sustained"):
-            reading = interaction[metric]
+            reading = interaction.get(metric) or {}
             measured[metric] = {k: reading[k] for k in ("label", "excess_vs_multiplicative_pct_of_baseline",
                                                         "withheld") if k in reading}
     else:
-        measured["reason"] = (found.get("caveats") or [found.get("error")])[0]
+        blockers = [note for v in found.get("variants", {}).values() for note in v.get("blocking", [])]
+        measured["reason"] = (blockers or found.get("caveats") or [found.get("message") or found.get("error")])[0]
     if found.get("cleanup", {}).get("not_deleted"):
         measured["cleanup_warning"] = True
     risks = [note for note in found.get("caveats", []) if "more than" in note or "warnings" in note or "ignores" in note]
+    if summary.get("issues"):
+        risks.insert(0, "Resolve setup requirements before relying on the comparison.")
     if risks:
         measured["cautions"] = risks[:2]
     return measured
@@ -148,6 +204,8 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
         index = drafting._index_of(client, build, skill)
         result = {"id": concept["id"], "skill": skill, "base": next(iter(bases), None),
                   "baseline": _readings(stats, level), "interaction": "untested"}
+        if row.get("setup_requirement"):
+            result["setup_requirement"] = row["setup_requirement"]
         eligible = _support_candidates(conn, skill, level)
         factors = _factors(concept, eligible, ascendancy)
         result["setup_factors"] = list(factors)
@@ -197,7 +255,8 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
             fitted = optimizer.optimize_supports(client, conn, build, group_index=index, top_n=3, max_candidates=40,
                                                  fill_slots=2 - len(pinned), progression_profile=profile,
                                                  exclude_supports=drafting._FLASK_SUPPORTS) if len(pinned) < 2 else {}
-            links = pinned + [r["name"] for r in fitted.get("recommended_added_links") or []]
+            picks = [r["name"] for r in fitted.get("recommended_added_links") or []]
+            links = pinned + picks
             result["links"] = links
             result["candidates_tested"] = fitted.get("candidates_tested", 0)
             if len(links) == 2:
@@ -205,7 +264,7 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
                     drafting._set_skill(client, build, index, [skill], level)
                 result["link_test"] = _pair_test(client, conn, build, [{"kind": "support", "name": s} for s in links])
             final = drafting._set_skill(client, build, index, [skill, *links], level)
-            discovery_setup.verify(final, setup, skill)
+            discovery_setup.verify(final, setup + [{"kind": "support", "name": s} for s in picks], skill)
             result["linked"] = _readings(final, level)
             result["interaction"] = "setup retained, verify conditions and repeat on full gear"
         return result
@@ -224,6 +283,18 @@ def _quality(probe):
     return reading.get("dps", 0) if v is None else v
 
 
+def _same_draft(a, b):
+    if a["skill"] != b["skill"]:
+        return False
+    left, right = a["setup_factors"], b["setup_factors"]
+    if left == right:
+        return True
+    # Two supports reach this point only after the experiment verified both orders.
+    # Preserve ordering for gear and passive paths, which can alter the retained setup.
+    return (len(left) == 2 and all(f["kind"] == "support" for f in left)
+            and left == right[::-1])
+
+
 def _finalists(concepts, probes, limit):
     """Retain a benchmark and spend the other slots on different lines of play."""
     viable = {p["id"]: p for p in probes if "baseline" in p and not p.get("hypothesis_only") and not p.get("blocked_support")}
@@ -231,10 +302,17 @@ def _finalists(concepts, probes, limit):
     if not options or not limit:
         return []
     best = max((_quality(p) for p in viable.values()), default=0) or 1
-    selected = [options.pop(0)]
+    # Only the original control has a reserved slot. Rank substitutes normally if it failed.
+    selected = [options.pop(0)] if options[0]["id"] == concepts[0]["id"] else []
     while options and len(selected) < limit:
         def score(c):
-            return (c["family"] not in {s["family"] for s in selected},
+            probe = viable[c["id"]]
+            comparison = probe.get("factor_test", {}).get("comparison", {})
+            # A test support added as a benchmark is not part of the proposed build.
+            redundant = not probe.get("comparison_support") and comparison.get("outcome") == "no_sustained_advantage"
+            return (not probe.get("setup_requirement"),
+                    not redundant,
+                    c["family"] not in {s["family"] for s in selected},
                     c["skill"] not in {s["skill"] for s in selected},
                     _quality(viable[c["id"]]) / best +
                     viable[c["id"]].get("research_priority", {}).get("score", c["discovery_score"]) / 100)
@@ -290,7 +368,9 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
             if not optimize:
                 trial = measured.get("factor_test", {})
                 extra = (trial.get("sustained") or {}).get("excess_vs_multiplicative_pct_of_baseline")
-                if measured.get("travel_warning") or trial.get("cautions") or measured.get("comparison_support"):
+                if (measured.get("travel_warning") or trial.get("cautions") or measured.get("comparison_support")
+                        or measured.get("setup_requirement") or measured.get("conditions_to_verify")
+                        or trial.get("comparison", {}).get("outcome") == "no_sustained_advantage"):
                     extra = None
                 measured["research_priority"] = {
                     "potential": c["discovery_score"], "measured_excess_pct": extra,
@@ -303,33 +383,45 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
                     "next": "Could not measure this setup. Check the skill, weapon and supports in draft_stage."}
 
     probes = [measure(c) for c in candidates]
-    finalists = _finalists(candidates, probes, winners)
+    # Rank the reserves too, but run the expensive pass only until we fill the requested slots.
+    finalists = _finalists(candidates, probes, len(candidates))
     optimized = []
     for c in finalists:
-        result = measure(c, True)
+        if len(optimized) >= winners:
+            break
         probe = next(p for p in probes if p["id"] == c["id"])
+        # Other draft inputs are fixed by this request and its single ranked weapon per skill.
+        if any(_same_draft(r, probe) for r in optimized):
+            probe["next"] = "A finalist already uses this draft. See its measurements."
+            continue
+        result = measure(c, True)
         if result.get("error") or result.get("hypothesis_only"):
             probe["hypothesis_only"] = True
             probe["next"] = "Setup could not be retained. Check the point budget, gear and support eligibility."
             continue
-        if "factor_test" in probe:
-            result["factor_test"] = probe["factor_test"]
+        for key in ("factor_test", "travel_warning", "comparison_support"):
+            if key in probe:
+                result[key] = probe[key]
         result["requirements"] = c.get("requirements", [])
         measured_weapon = drafting.ranked_weapon_class(indexed[result["skill"]]["weapon"])
         if measured_weapon == "any":
             measured_weapon = constraints["weapon_type"]
-        optimized.append(result)
         result["draft_args"] = {k: v for k, v in dict(class_name=class_name, level=level, main_skill=result["skill"],
                                                        weapon_type=measured_weapon, ascendancy=ascendancy,
                                                        price="cheap", discovery_factors=result["setup_factors"],
                                                        stage_type="campaign_early" if level <= 33 else
                                                        "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame").items() if v}
+        optimized.append(result)
     # Put actionable results first even when a client truncates a long discovery response.
     plan.pop("concepts")
     response = {**common, "finalists": optimized, "prototypes": probes, **plan, "mode": mode, "prior_research": prior,
                 "prototype_ids": [c["id"] for c in candidates],
                 "scope": "Bare characters with a typical weapon. Costs and stats will change with a full tree and gear. Linked DPS tests only those links. Treat all other interactions and pack coverage as hypotheses.",
                 "next": "Use draft_args to compare finalists, adding the chosen ascendancy. Keep discovery_factors, check the actual links, then run test_interaction. Grade survival and sustain separately from discovery potential."}
+    if len(optimized) < winners:
+        response["finalist_shortfall"] = winners - len(optimized)
+        response["next"] = ("Inspect prototype blockers. Test missing setups manually before recommending them. "
+                            + (response["next"] if optimized else "No full draft was selected."))
     if mode == "discovery" and candidates:
         row = indexed[candidates[0]["skill"]]
         axis = next((tag for tag in ("minion", "projectile", "ailment") if tag in row["tags"]), "crit")

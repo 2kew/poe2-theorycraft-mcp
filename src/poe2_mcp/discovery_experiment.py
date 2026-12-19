@@ -11,10 +11,11 @@ The interaction is reported only when all four variants measured cleanly on the 
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, feel_audit, guide_preflight, optimizer, profiles, progression_validation
+from poe2_mcp import damage_coverage, db, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation
 
 # The only worker actions an experiment may use. Mutating ones may only touch clones this experiment created.
 _READ_ACTIONS = frozenset({"get_stats", "audit_unparsed_mods", "config_options"})
@@ -334,12 +335,7 @@ def _apply(guard: _Guard, bid: str, factor: dict[str, Any], conn: sqlite3.Connec
         done["points_spent"] = spent
         if not any(spent.values()):
             done["blocking"].append("No passive point was spent: the passives are already allocated or cannot be reached.")
-        level = int(after.get("level") or 0)
-        used = int(after.get("passive_points_used") or 0)
-        if level and used > (most := progression_validation.most_passive_points(level)):
-            done["caveats"].append(f"{used} passives are allocated, more than the {most} a level {level} character can have.")
-        if int(after.get("ascendancy_points_used") or 0) > optimizer.MAX_ASCENDANCY_POINTS:
-            done["caveats"].append(f"More than {optimizer.MAX_ASCENDANCY_POINTS} ascendancy points are used.")
+        # Point budgets are checked on every measured variant as a whole (see _feasibility), not per factor.
     elif kind == "config":
         guard.call("set_config", build_id=bid, config=dict(factor["config"]))
         done["conditions_changed"] = sorted(factor["config"])
@@ -370,6 +366,182 @@ def _issue_keys(audit: dict[str, Any]) -> set[tuple[str, str, str, str]]:
         for line in block.get("unparsed_lines") or []:
             keys.add(("custom", str(block.get("title") or ""), str(line.get("line") if isinstance(line, dict) else line), "unparsed"))
     return keys
+
+
+_ATTRIBUTE_NAMES = {"str": "Strength", "dex": "Dexterity", "int": "Intelligence"}
+_TO_WEAPON_SET_RE = re.compile(r"(\d+) Passive Skill Points? become Weapon Set Skill Points?", re.I)
+
+
+def _legacy_point_modifiers(stats: dict[str, Any], conn: sqlite3.Connection) -> tuple[int, int]:
+    """Estimate extra points and conversions separately when the native count is unavailable."""
+    ids = sorted({int(n) for n in (stats.get("character") or {}).get("allocated_node_ids") or []})
+    extra = converted = 0
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        rows = conn.execute(f"SELECT stats_text FROM passives WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+        for (text,) in rows:
+            extra += max(map(int, progression_validation._EXTRA_POINTS_RE.findall(text or "")), default=0)
+            converted += max(map(int, _TO_WEAPON_SET_RE.findall(text or "")), default=0)
+    for item in (stats.get("equipment") or {}).values():
+        if isinstance(item, dict):
+            for line in item.get("mods") or []:
+                extra += sum(map(int, progression_validation._EXTRA_POINTS_RE.findall(str(line))))
+                converted += sum(map(int, _TO_WEAPON_SET_RE.findall(str(line))))
+    return extra, converted
+
+
+def _feasibility(stats: dict[str, Any], audit: dict[str, Any], conn: sqlite3.Connection) -> tuple[dict[str, Any], list[str]]:
+    """What the game would not allow in this variant, from the worker's own fields. Returns (summary, impossible).
+
+    ``impossible`` lists point totals no character can have: such a variant is not compared. Everything else in
+    ``issues`` (unmet attributes, negative Spirit, totals only weapon-set sharing can explain) leaves a bare prototype
+    measurement. ``timing`` holds totals that are possible at this level but more than a character usually has by then.
+    """
+    char, dfn, attrs = stats.get("character") or {}, stats.get("defense") or {}, stats.get("attributes") or {}
+    issues: list[str] = []
+    impossible: list[str] = []
+    timing: list[str] = []
+    corrections: list[str] = []
+    codes: list[str] = []
+    level = int(char.get("level") or 0)
+
+    counts = (audit.get("build_context") or {}).get("passive_allocation") or {}
+    passive: dict[str, Any] | None = None
+    if level >= 1 and char.get("passive_points_used") is not None:
+        used = int(counts.get("used", char["passive_points_used"]))
+        extra, converted = (int(counts["extra"]), 0) if counts else _legacy_point_modifiers(stats, conn)
+        cap = progression_validation.most_passive_points(level) + extra
+        usual = progression_validation.usual_passive_points(level) + extra
+        quest_total = progression_validation.most_passive_points(level) - (level - 1)
+        if counts:
+            # The active worker uses PoB's complete tree, including nodes with no audit warnings.
+            sizes = counts["weapon_sets"]
+            shared_seen = allowance = sum(sizes) - max(sizes)
+            set_limit = counts["weapon_set_limit"]
+            if sizes[2] > 0 and not counts.get("third_set_unlocked"):
+                if counts.get("third_set_unlocked") is False:
+                    msg = "Points are allocated to weapon set 3 without the additional weapon set unlock."
+                    codes.append("third_weapon_set_locked")
+                    impossible.append(msg)
+                else:
+                    msg = "The worker could not verify the unlock for weapon set 3."
+                    codes.append("third_weapon_set_unverified")
+                issues.append(msg)
+                corrections.append("Unlock the additional weapon set or remove the points allocated to set 3.")
+            if max(sizes) > set_limit:
+                codes.append("weapon_set_points_impossible")
+                msg = f"The fullest weapon set uses {max(sizes)} points, exceeding its limit of {set_limit}."
+                fix = f"Reduce each weapon set to at most {set_limit} points."
+                impossible.append(f"{msg} {fix}")
+                issues.append(msg)
+                corrections.append(fix)
+        else:
+            # A legacy worker may expose only a subset of allocated nodes in its modifier audit.
+            sets: dict[int, set[int]] = {}
+            for row in audit.get("passives") or []:
+                if int(row.get("weapon_set") or 0) > 0 and row.get("node_id") is not None:
+                    sets.setdefault(int(row["weapon_set"]), set()).add(int(row["node_id"]))
+            sizes = [len(nodes) for nodes in sets.values()] or [0]
+            shared_seen = sum(sizes) - max(sizes)
+            # Without full allocation data we cannot exclude a third set sharing the same pool.
+            legacy_limit = quest_total + converted
+            allowance = max(shared_seen, 2 * min(cap, legacy_limit))
+        over_any_reading = used - allowance - cap
+        over_seen = used - shared_seen - cap
+        passive = {
+            "used": used, "most_possible": cap, "usual_by_level": usual, "extra_from_items_and_passives": extra,
+            "weapon_set_nodes_seen": sum(sizes), "weapon_set_sharing_allowance": allowance,
+        }  # fmt: skip
+        if counts:
+            passive.update(points_charged=used - shared_seen, weapon_sets=sizes, weapon_set_limit=set_limit,
+                           third_set_unlocked=counts.get("third_set_unlocked"))
+        if over_any_reading > 0:
+            passive["status"] = "impossible"
+            codes.append("passive_points_impossible")
+            msg = (f"After weapon-set sharing, {used - allowance} passive points are required. "
+                   f"A level {level} character can have at most {cap} ({level - 1} from levels, "
+                   f"{quest_total} from quests, {extra} from items and passives).")
+            fix = f"Remove at least {over_any_reading} passive points, or raise the character level, before comparing this variant."
+            impossible.append(f"{msg} {fix}")
+            issues.append(msg)
+            corrections.append(fix)
+        elif over_seen > 0:
+            passive["status"] = "only_with_weapon_set_sharing"
+            codes.append("passive_points_need_weapon_sets")
+            issues.append(f"{used} passive points are allocated, {over_seen} more than the {cap} a level {level} character can have, "
+                          "unless weapon-set passives share enough points. Full weapon-set data is unavailable.")
+            corrections.append(f"Verify at least {over_seen} shared points and any third set unlock, or reduce spending.")
+        elif used - shared_seen > usual:
+            passive["status"] = "possible_with_quests_ahead_of_level"
+            timing.append(f"{used - shared_seen} passive points are spent; a level {level} character usually has about {usual} "
+                          f"(at most {cap} with every campaign quest done).")
+        else:
+            passive["status"] = "ok"
+        if impossible:
+            passive["status"] = "impossible"
+        elif "third_weapon_set_unverified" in codes:
+            passive["status"] = "third_weapon_set_unverified"
+
+    asc_info: dict[str, Any] | None = None
+    if char.get("ascendancy_points_used") is not None:
+        asc = int(counts.get("ascendancy", char["ascendancy_points_used"]))
+        usual_asc = gearing._ascendancy_points(level) if level else None
+        asc_info = {"used": asc, "most_possible": optimizer.MAX_ASCENDANCY_POINTS, "usual_by_level": usual_asc}
+        if asc > optimizer.MAX_ASCENDANCY_POINTS:
+            asc_info["status"] = "impossible"
+            codes.append("ascendancy_points_impossible")
+            msg = f"{asc} ascendancy points are allocated, but a character gets {optimizer.MAX_ASCENDANCY_POINTS} at most."
+            fix = f"Remove {asc - optimizer.MAX_ASCENDANCY_POINTS} ascendancy passives, including the small ones that connect them."
+            impossible.append(f"{msg} {fix}")
+            issues.append(msg)
+            corrections.append(fix)
+        elif usual_asc is not None and asc > usual_asc:
+            asc_info["status"] = "possible_with_trials_ahead_of_level"
+            timing.append(f"{asc} ascendancy points are spent; a level {level} character usually has {usual_asc} from the trials done by then.")
+        else:
+            asc_info["status"] = "ok"
+
+        if counts:
+            secondary = counts["secondary_ascendancy"]
+            asc_info["secondary_used"] = secondary
+            if secondary > optimizer.MAX_ASCENDANCY_POINTS:
+                codes.append("secondary_ascendancy_points_impossible")
+                asc_info["status"] = "impossible"
+                msg = f"{secondary} secondary ascendancy points are allocated."
+                fix = f"Reduce secondary ascendancy spending to {optimizer.MAX_ASCENDANCY_POINTS} points."
+                impossible.append(f"{msg} {fix}")
+                issues.append(msg)
+                corrections.append(fix)
+
+    unmet: dict[str, float] = {}
+    for key, name in _ATTRIBUTE_NAMES.items():
+        if attrs.get(f"req_{key}") is None or attrs.get(key) is None:
+            continue
+        have, need = float(attrs[key]), float(attrs[f"req_{key}"])
+        if need > have:
+            unmet[key] = need - have
+            codes.append(f"unmet_{name.lower()}")
+            issues.append(f"Unmet {name}: {have:g} of the {need:g} the gems or items need.")
+            corrections.append(f"Add {need - have:g} {name} (gear or attribute passives) or lower the gem or item that needs it.")
+
+    spirit = dfn.get("spirit_unreserved")
+    if spirit is not None and float(spirit) < 0:
+        codes.append("negative_spirit")
+        issues.append(f"Unreserved Spirit is {float(spirit):g}: more is reserved than the character has.")
+        corrections.append(f"Free {-float(spirit):g} Spirit (remove a reservation or add Spirit) before using this setup in game.")
+
+    summary = {
+        "issues": issues,
+        "impossible": impossible,
+        "timing": timing,
+        "corrections": corrections,
+        "codes": codes,
+        "passive_points": passive,
+        "ascendancy_points": asc_info,
+        "unmet_attributes": unmet,
+        "spirit_unreserved": spirit,
+    }
+    return summary, impossible
 
 
 def _measure(guard: _Guard, bid: str, metric: str | None, stage_type: str, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -422,6 +594,7 @@ def _measure(guard: _Guard, bid: str, metric: str | None, stage_type: str, conn:
         out["grade_error"] = f"{type(exc).__name__}: {exc}"
     coverage = damage_coverage.summarize(audit)
     out["damage_not_counted"] = sorted({g["mechanic"] for g in coverage.get("mechanics") or []})
+    out["feasibility"], out["_impossible"] = _feasibility(stats, audit, conn)
     return out
 
 
@@ -612,6 +785,12 @@ def _run(guard: _Guard, build_id: str, factors: dict[str, dict[str, Any]], stage
         if name == "baseline" and v["blocking"]:
             break
 
+    # A variant no character could have is measured for diagnosis only; it is never compared. Checked after every variant
+    # has measured, so an impossible baseline still leaves the other variants' numbers to look at.
+    for v in variants.values():
+        if v.get("_impossible"):
+            v["blocking"].append("Impossible point totals: " + " ".join(v["_impossible"]))
+
     base = variants["baseline"]
     caveats: list[str] = []
     comparability: dict[str, Any] = {}
@@ -641,6 +820,21 @@ def _run(guard: _Guard, build_id: str, factors: dict[str, dict[str, Any]], stage
             if extra := sorted(set(v["damage_not_counted"]) - set(base["damage_not_counted"])):
                 v["caveats"].append(f"PoB2 does not count {', '.join(extra)} brought by this change, so its DPS leaves that out.")
             comparability[name] = {"same_main_skill_and_conditions": not diffs, "conditions_changed_by_factor": sorted(changed_conditions)}
+
+    base_codes = set((base.get("feasibility") or {}).get("codes") or [])
+    for name, v in variants.items():
+        if (feas := v.get("feasibility")) is None:
+            continue
+        if name != "baseline":
+            feas["new_vs_baseline"] = [c for c in feas["codes"] if c not in base_codes]
+        if v["blocking"]:
+            v["measurement"] = "diagnostic_only"
+        elif feas["issues"]:
+            v["measurement"] = "bare_prototype"
+            v["caveats"].append("Bare prototype measurement: PoB2 calculated this setup, but the game would not allow it as it stands ("
+                                + " ".join(feas["issues"]) + ")")
+        else:
+            v["measurement"] = "comparable"
 
     measured = [n for n, v in variants.items() if not v["blocking"]]
     core = ["baseline", "a", "b", "both"]
@@ -672,6 +866,9 @@ def _run(guard: _Guard, build_id: str, factors: dict[str, dict[str, Any]], stage
             v = variants.get(name) or {}
             if v and not v["blocking"]:
                 uplift[name] = {"raw": _uplift(base["_raw"], v["_raw"]), "sustained": _uplift(base["_sustained"], v["_sustained"])}
+                if bare := [n for n in ("baseline", name) if variants[n].get("measurement") == "bare_prototype"]:
+                    uplift[name]["measurement"] = "bare_prototype"
+                    uplift[name]["bare_prototype_variants"] = bare
 
     interaction = None
     if status == "measured":
@@ -682,6 +879,11 @@ def _run(guard: _Guard, build_id: str, factors: dict[str, dict[str, Any]], stage
             _interaction(*sustained) if all(s is not None for s in sustained)
             else {"withheld": "PoB2 resources give no sustained figure for at least one variant (minions or damage over time)."}
         )
+        if bare := [n for n in core if variants[n].get("measurement") == "bare_prototype"]:
+            interaction["measurement"] = "bare_prototype"
+            interaction["bare_prototype_variants"] = bare
+            caveats.append(f"The interaction is a bare prototype measurement: {', '.join(bare)} would not be allowed in game as measured "
+                           "(see feasibility). It shows how PoB2 combines the factors, not a setup to play.")
     else:
         caveats.append("No interaction is reported: it needs all four variants measured on the same main skill and conditions. Nothing is extrapolated.")
 
@@ -703,6 +905,7 @@ def _run(guard: _Guard, build_id: str, factors: dict[str, dict[str, Any]], stage
         "metric": {"name": metric, "label": feel_audit._DPS_METRIC_LABELS.get(metric or "", metric)},
         "factors": {k: {kk: vv for kk, vv in f.items() if not kk.startswith("_")} for k, f in factors.items()},
         "variants": public,
+        "feasibility": {n: v["feasibility"] for n, v in variants.items() if "feasibility" in v},
         "comparability": comparability,
         "uplift_over_baseline": uplift,
         "interaction": interaction,

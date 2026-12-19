@@ -149,9 +149,11 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
             "A simulated link alone cannot prove a chain, coverage or uptime."
         )
         steps.insert(2, (
-            "Pass each finalist?s draft_args to draft_stage, keeping discovery_factors intact. Compare the best two at equal levels and prices. "
+            "Pass each finalist's draft_args to draft_stage, keeping discovery_factors intact. Compare the best two at equal levels and prices. "
             "Keep the player's constraints. Check pivotal effects with test_interaction or a controlled swap. "
-            "Compare ordinary and sustained damage, survival, cost and setup. Give the player one alternative and why it lost. "
+            "Check setup_requirement and comparison. Report the gain over the best simpler option and lost hit limits. "
+            "Check survival and cost. Count incoming hits or supplied resources before quoting conditional DPS. "
+            "Give the player one alternative and why it lost. "
             + ("Start a fresh progression for the winner." if leveling else "Build the winner from first maps.")
         ))
     return {
