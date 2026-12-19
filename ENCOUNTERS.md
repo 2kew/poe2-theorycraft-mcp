@@ -35,7 +35,7 @@ The presets are editable assumptions. Mapping treats each pack as one target wit
 
 ### A specific campaign target
 
-PoB2's presets assume a level that follows the character and endgame-style defences: the Boss preset gives 30% Fire, Cold and Lightning resistance. A real campaign enemy can differ a lot. A level 1 act boss, for example, has 3 armour and no elemental or Chaos resistance. For `boss`, `rare`, `mapping` and `emergency`, add `enemy_defences` with the enemy's `level` (required, 1 to 85) and any of `armour`, `evasion`, `fire_resist`, `cold_resist`, `lightning_resist` and `chaos_resist` you actually know. Values are whole numbers. Armour and evasion range from 0 to 10,000,000 and resistances from -100 to 75. A literal `0` is applied as zero. Pinnacle and uber fights keep PoB2's own presets.
+PoB2's presets assume a level that follows the character and endgame-style defences: the Boss preset gives 30% Fire, Cold and Lightning resistance. A real campaign enemy can differ a lot. The example below assumes a level 1 boss with 3 armour and zero elemental and Chaos resistance. For `boss`, `rare`, `mapping` and `emergency`, add `enemy_defences` with the enemy's `level` (required, 1 to 85) and any of `armour`, `evasion`, `fire_resist`, `cold_resist`, `lightning_resist` and `chaos_resist` you actually know. Values are whole numbers. Armour and evasion range from 0 to 10,000,000 and resistances from -100 to 75. A literal `0` is applied as zero. Pinnacle and uber fights keep PoB2's own presets.
 
 ```json
 {"kind": "boss", "target_life": 450, "enemy_defences": {"level": 1, "armour": 3, "fire_resist": 0, "cold_resist": 0, "lightning_resist": 0, "chaos_resist": 0}}
@@ -43,7 +43,7 @@ PoB2's presets assume a level that follows the character and endgame-style defen
 
 Leave out, or set to `null`, any value you do not know. An omitted evasion means unknown, not zero. It keeps PoB2's value for that level and category, and the forecast warns which values were assumed. A value saved on the build itself is kept and labelled `saved`. The settings apply only to the disposable measurement copy, so every stat set, curse, Sigil, Viper's Bite and comparison is measured against the same target. The build you passed in is never changed. The category stays PoB2's Boss or Normal, with its other effects such as reduced curse effect on bosses.
 
-The tool does not trust its own echo of these settings. It reads back the Configuration values PoB2 actually applied to the calculated enemy, before and after measuring. If a value is missing, differs, or has been doubled, nothing is forecast. `enemy_target` reports each field's `base`, its `source` (`scenario`, `saved` or `pob2_default`), PoB2's value `after_enemy_modifiers` (player curses or exposure included, penetration not) and any build `override`. Your penetration and resistance reduction are applied by PoB2 on top of the base you supply. Never lower the base yourself to account for them, or they count twice. These numbers are your description of the enemy, not datamined monster stats.
+The tool does not trust its own echo of these settings. It reads back the Configuration values PoB2 actually applied to the calculated enemy, before and after measuring. If a value is missing, differs, or has been doubled, nothing is forecast. `enemy_target` reports each field's `base`, its `source` (`scenario`, `saved` or `pob2_default`), PoB2's value `after_enemy_modifiers` (player curses or exposure included, penetration not) and any build `override`. This snapshot includes enabled hand-cast curses even when the scenario turns casting off. The simulation uses the uncursed damage until the curse takes effect. If a player or party member supplies their own resistance in place of the enemy’s, the forecast refuses the target. PoB2 applies your penetration and resistance reduction to the base you supply. Never lower the base yourself to account for them, or they count twice. These numbers are your description of the enemy, not datamined monster stats.
 
 ### Boss phases and Uber encounters
 
@@ -94,6 +94,14 @@ Start from the unbuffed skill. The simulator reads the cast rate before PoB2 cap
 Compare `prediction` with `alternatives.without_sigil`. Check `sigil_casts`, `sigil_max_stage` and `sigil_uptime_seconds` alongside total damage. Each is a mean across trials. The default `sigil_position` of `return` assumes the player returns to the circle after every movement and counts the movement itself in uptime. With `leave`, a dodge or forced movement ends the benefit. Once the cooldown ends a fresh cast can replace the old circle, starting over at stage one. Phase breaks and new packs also clear the circle.
 
 Hits use the stage when they land. Lingering damage retains the multiplier at application. Stage gains require mana spent inside and at least one second since the previous stage. The simulator assumes at most one gain per spending action and carries at most one stage of spare mana. These positioning and timing rules are modelling assumptions.
+
+### Basic attacks between casts
+
+Set `use_basic_attack: true` to let the character swing the weapon's own default attack while the main skill waits for mana or its cooldown. It is off by default. Off, the profile, the scenario echo and every result keep their earlier shape. The simulator reads the attack PoB2 grants for the weapons, such as Dagger Stab or Bow Shot, on the same disposable copy, enemy and weapon set as the main skill. It accepts exactly one enabled Default Attack group on that weapon set with one stat set and no supports, cost, cooldown, reload, repeats, charges, Impale or damage over time. A default attack on another weapon set, or more than one candidate, is refused rather than guessed. The main skill must be a standalone direct hit. Curses, Sigil of Power, channels, poison, Viper's Bite, Falling Thunder combos and damage-over-time profiles are refused.
+
+The basic attack is never used just because the main skill would not fit the window. Once started it finishes. It pays nothing, starts no cooldown and leeches at its own PoB2 rate. Compare `prediction.basic_attack` (mean uses, damage and `seconds` per trial) with `alternatives.without_basic_attack`, which repeats the same trials with the basic attack switched off.
+
+PoB2 reports a cooldown-limited skill's time per use as its cooldown. Shroud, for example, shows 9.009 seconds. For a standalone direct hit the simulator uses one over PoB2's cast rate before that limit as the time each use takes. Shroud takes about 0.676 seconds. The cooldown runs separately from the start of each use. Damage, cost and leech per use stay as PoB2 gives them. This correction applies with or without `use_basic_attack`. Skills whose use rate also depends on repeats, reloads, stored uses, a chance to skip the cooldown or a linked debuff, curse or Sigil are refused instead. Check `measured.clock`.
 
 ### Energy Shield recharge
 
@@ -174,6 +182,8 @@ Add a `source` object to each public entry in `fights`. This illustrative exampl
   "outcome_blind": false, "preselected": false
 }
 ```
+
+For retrospective footage only, use an explicit JSON `null` for any `mana_wait`, `mana_flask_uses` or `life_flask_uses` you cannot verify. Keep all three keys. The corresponding metric uses only known values and reports its own count in `mana_wait_n`, `mana_flask_n` or `life_flask_n`. A zero count gives a null metric. Calibration and holdout still require every observation. The outcome and timing rules are unchanged. Older prediction files retain their original scoring fingerprint and cannot support a reliability claim against changed scoring code.
 
 For Twitch use `twitch:<VOD number>`. A public holdout requires `unedited_vod`, `build_matched`, `outcome_blind` and `preselected` to be true, `has_cuts` false, `exposure` set to `unseen` and a matching source of build evidence. These declarations depend on human verification. For a new evaluation list one preselected fight ID per public creator or private session in the plan's top-level `independent_units` array. This prevents one long VOD dominating the confidence check.
 

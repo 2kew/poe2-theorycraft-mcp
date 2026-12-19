@@ -180,6 +180,15 @@ class ShieldRecharge(Inputs):
     cap: Positive
 
 
+class BasicAttack(Inputs):
+    """The weapon's cost-free default attack, measured on the same copy: exactly the engine's basic_attack fields."""
+    skill: str = Field(min_length=1)
+    hit: Positive
+    action_seconds: Interval
+    mana_leech: Amount
+    life_leech: Amount
+
+
 class Profile(Inputs):
     skill: str = Field(min_length=1)
     hit: Amount
@@ -208,9 +217,14 @@ class Profile(Inputs):
     channel: Channel | None = None
     sigil: Sigil | None = None
     poison: Poison | None = None
+    basic_attack: BasicAttack | None = None
 
     @model_validator(mode="after")
     def check_parts(self):
+        if self.basic_attack and (any((self.combo, self.channel, self.sigil, self.curse, self.poison, self.dot_dps))
+                                  or not self.hit):
+            raise ValueError("A basic attack works only beside a standalone direct-hit main skill, without a combo, "
+                             "channel, Sigil of Power, curse, poison or damage over time.")
         if self.es_recharge and self.es_recharge.cap > self.energy_shield:
             raise ValueError("Energy Shield recharge cap cannot exceed the shield pool.")
         if self.ward_regen and not self.ward:
@@ -287,9 +301,12 @@ class Scenario(Inputs):
     start_fuel_seconds: Annotated[float, Field(ge=0, le=60)] | None = None
     phases: list[Phase] | None = Field(default=None, min_length=2, max_length=8)
     enemy_defences: EnemyDefences | None = None
+    use_basic_attack: bool = False
 
     @model_validator(mode="after")
     def check_timing(self):
+        if self.use_basic_attack and self.bite_after_stabs:
+            raise ValueError("use_basic_attack cannot be combined with bite_after_stabs.")
         if self.enemy_defences is not None and self.kind == "pinnacle":
             raise ValueError("enemy_defences describes campaign bosses, rares, mapping packs and emergencies. "
                              "Pinnacle and uber fights use PoB2's own presets.")
@@ -337,6 +354,8 @@ def scenario_inputs(scenario: dict) -> dict:
     inputs = Scenario.model_validate({**defaults, **scenario}).model_dump()
     if inputs["enemy_defences"] is None:
         del inputs["enemy_defences"]  # absent: the scenario echo keeps its earlier shape
+    if not inputs["use_basic_attack"]:
+        del inputs["use_basic_attack"]  # off: the echo and the engine call keep their earlier shape
     return inputs
 
 
@@ -368,6 +387,11 @@ def _summary(rows):
            if "sigil_casts" in rows[0] else {}),
         **({"fuel_wait_seconds": round(mean(row["fuel_wait_seconds"] for row in rows), 4)}
            if "fuel_wait_seconds" in rows[0] else {}),
+        **({"basic_attack": {
+            "skill": rows[0]["basic_attack_skill"],
+            **{key: round(mean(row["basic_attack_" + key] for row in rows), 4)
+               for key in ("uses", "started", "cancelled", "damage", "seconds", "mana_leech_gained", "life_leech_gained")},
+        }} if "basic_attack_uses" in rows[0] else {}),
         **({"phases_completed": round(mean(row["phases_completed"] for row in rows), 4),
             "phase_wait_seconds": round(mean(row["phase_wait_seconds"] for row in rows), 4),
             "target_life_remaining": round(mean(row["target_life_remaining"] for row in rows), 4)}
@@ -401,12 +425,20 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
     kind = inputs["kind"]
     enemy = "Uber" if inputs["uber"] else PRESETS[kind][0]
     target = inputs.get("enemy_defences")
+    basic = inputs.get("use_basic_attack", False)
+    if basic and combo is not None:
+        raise ValueError("use_basic_attack cannot be combined with a combo hypothesis.")
     measurement = measure_profile(client, build_id, enemy=enemy,
                                   **({"with_bite": True} if inputs["bite_after_stabs"] else {}),
-                                  **({"enemy_defences": target} if target else {}))
+                                  **({"enemy_defences": target} if target else {}),
+                                  **({"with_basic_attack": True} if basic else {}))
     if target and not measurement.get("enemy_target"):
         raise ValueError("The measurement did not confirm the supplied enemy level and defences.")
     profile = Profile.model_validate({**measurement["profile"], **overrides, "combo": combo}).model_dump(exclude_none=True)
+    if basic and not profile.get("basic_attack"):
+        raise ValueError("The measurement did not supply the requested basic attack.")
+    if not basic:
+        profile.pop("basic_attack", None)  # never read unless the scenario opts in
     if inputs["incoming_hit"] and not profile["phys_max_hit"]:
         raise ValueError("Incoming hits require a measured physical hit limit.")
 
@@ -472,9 +504,17 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
         warnings.append("Incinerate lost attack time while waiting for fuel. Only mana spent by the simulated "
                         "curse or Sigil of Power refuels it. Check the player's other mana spenders before comparing kill times.")
     alternatives = {}
+    if basic:
+        if not any(r["basic_attack_uses"] for r in rows):
+            warnings.append("No basic attack finished. It is used only while the main skill waits for mana or its "
+                            "cooldown, and only when it fits the attack window.")
+        warnings.append("The basic attack fills mana and cooldown waits only. It is not used for movement, "
+                        "positioning or weapon swaps, and nothing checks that the player would press it.")
     if inputs["bite_after_stabs"] and not any(r["poison"]["bite"]["uses"] for r in rows):
         warnings.append("No Viper's Bite finished. Check attack windows, resource costs and poison expiry.")
     if compare:
+        if basic:
+            alternatives["without_basic_attack"] = _summary(runs({**inputs, "use_basic_attack": False}))
         if inputs["bite_after_stabs"]:
             alternatives["without_bite"] = _summary(runs({**inputs, "bite_after_stabs": 0, "bite_conversion": "all"}))
         for name, key, present in (

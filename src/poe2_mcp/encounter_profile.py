@@ -384,6 +384,139 @@ def _main_parts(rows: list[dict[str, Any]], skill: str, warnings: list[str]) -> 
     }
 
 
+def _cooldown_clock(parts: dict[str, Any], skill: str, *, simple: bool) -> dict[str, float] | None:
+    """The action of a main skill whose use rate PoB2 caps at its cooldown, or None when nothing is capped.
+
+    CalcOffence sets CastRate, then caps Speed at Repeats / Cooldown, and reports Time = 1 / Speed. For a capped skill
+    that Time is the wait between uses, not how long one use takes, so the action is 1 / CastRate and the cooldown
+    stays separate. Anything else that shapes Speed (repeats, reloads, stored uses, a chance not to use the cooldown)
+    or a profile part tied to the use rate is refused rather than guessed.
+    """
+    row = parts["hit_row"]
+    cooldown = _num(row.get("cooldown")) or 0.0
+    if cooldown <= 0:
+        return None
+    use_seconds = parts["action_seconds"]
+    speed = _num(row.get("uses_per_second")) or 0.0
+    rate = _num(row.get("cast_rate"))
+    if rate is None:
+        if use_seconds < cooldown and _changed(use_seconds, cooldown):
+            return None  # the action is shorter than the cooldown, so PoB2 did not cap it
+        raise ValueError(f"PoB2 limits {skill} to one use per {cooldown:g} s cooldown but gives no cast rate before "
+                         "that limit, so the time one use takes is unknown.")
+    if not _changed(rate, speed):
+        return None  # the cooldown is shorter than the action: PoB2's Time is the action
+    if rate < speed:
+        raise ValueError(f"PoB2 gives {skill} a use rate above its cast rate, so its clock is inconsistent.")
+    reasons = []
+    if not simple:
+        reasons.append("it is profiled with a debuff, curse, Sigil of Power, channel or poison tied to its use rate")
+    if row.get("repeats") != 1:
+        reasons.append("it repeats")
+    if row.get("reload_time") or row.get("firing_rate"):
+        reasons.append("it reloads")
+    if (_num(row.get("stored_uses")) or 1) != 1:
+        reasons.append("it stores more than one use")
+    if (_num(row.get("cooldown_not_consumed")) or 0) != 0:
+        reasons.append("it has a chance not to use its cooldown")
+    if row.get("cooldown_does_not_limit"):
+        reasons.append("PoB2 says its cooldown does not limit it")
+    if _changed(speed * cooldown, 1) or _changed(use_seconds, cooldown):
+        reasons.append("PoB2's limited use rate is not one use per cooldown")
+    if reasons:
+        raise ValueError(f"{skill} is limited by its cooldown, but the time one use takes cannot be separated from it: "
+                         + "; ".join(reasons) + ".")
+    return {"action_seconds": 1 / rate, "use_seconds": use_seconds, "cooldown": cooldown, "cast_rate": rate}
+
+
+def _basic_attack(client: Any, work: str, groups: dict, main_group: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The enabled default attack PoB2 grants for the main skill's weapons, measured on the same copy and enemy.
+
+    Returns the engine's basic_attack block and what was read. Refuses anything one cost-free direct hit per attack
+    cannot describe, and any doubt about which attack it is.
+    """
+    def weapon_for(group):
+        return group.get("weapon_set") or group.get("effective_weapon_set")
+
+    weapon = weapon_for(groups.get(main_group) or {})
+    if weapon not in (1, 2):
+        raise ValueError("PoB2 does not say which weapon set the main skill uses, so its basic attack cannot be matched.")
+    found = []
+    for index, group in sorted(groups.items()):
+        # PoB2 owns the default attack group (granted by the weapon), so only granted, enabled groups are read.
+        if index == main_group or not group.get("enabled", True) or not group.get("granted") or group.get("added_by_pob2"):
+            continue
+        rows = client.call("skill_windows", build_id=work, group=index, main_only=True).get("rows") or []
+        _check_rows(rows, f"the default attack in {_group_name(group)}")
+        if any(r.get("group_source") == "Default Attack" for r in rows):
+            found.append((index, group, rows))
+    on_set = [f for f in found if weapon_for(f[1]) == weapon]
+    if not on_set:
+        where = " only on another weapon set; weapon swaps are not simulated" if found else ""
+        raise ValueError(f"use_basic_attack needs PoB2's enabled default attack for weapon set {weapon}, found none{where}.")
+    if len(on_set) > 1:
+        raise ValueError("More than one enabled default attack uses the main skill's weapon set ("
+                         + ", ".join(_group_name(g) for _, g, _ in on_set) + "), so the basic attack is ambiguous.")
+    index, group, rows = on_set[0]
+    gems = [g for g in group.get("gems") or [] if g.get("enabled", True)]
+    if len(gems) != 1 or gems[0].get("support"):
+        raise ValueError(f"The default attack group {_group_name(group)} must hold only its own attack.")
+    if len(rows) != 1:
+        raise ValueError(f"{_group_name(group)} has {len(rows)} stat sets ("
+                         + ", ".join(str(r.get("stat_set_label")) for r in rows)
+                         + "), so which attack is used between casts is ambiguous.")
+    row = rows[0]
+    name = row.get("skill")
+    if (row.get("role") != "main" or row.get("group") != index or row.get("group_source") != "Default Attack"
+            or name != gems[0].get("name") or row.get("measured_skill") != name):
+        raise ValueError("PoB2 did not verify the default attack it measured.")
+    reasons = []
+    for flag, text in (("triggered", "it is triggered"), ("minion", "minions deal its damage"), ("totem", "totems use it"),
+                       ("trap", "it is thrown as traps"), ("mine", "it is placed as mines"),
+                       ("channelled", "it is channelled"),
+                       ("shows_average", "PoB2 shows average damage over a repeated pattern")):
+        if row.get(flag):
+            reasons.append(text)
+    if (_num(row.get("cooldown")) or 0) > 0 or (_num(row.get("stored_uses")) or 0) > 0:
+        reasons.append("it has a cooldown or limited uses")
+    if row.get("support_count") != 0:
+        reasons.append("supports are applied to it, whose conditions are not tracked")
+    for key, pool in (("mana_cost", "mana"), ("life_cost", "life"), ("es_cost", "energy shield")):
+        if (_num(row.get(key)) or 0) != 0:
+            reasons.append(f"it costs {pool}")
+    if (_num(row.get("dot_dps")) or 0) != 0:
+        reasons.append("it deals damage over time")
+    if (_num(row.get("impale_dps")) or 0) != 0:
+        reasons.append("it Impales")
+    if row.get("time_hitting") != 1:
+        reasons.append("its hits are limited over time")
+    if row.get("repeats") != 1:
+        reasons.append("it repeats")
+    if row.get("reload_time") or row.get("firing_rate"):
+        reasons.append("it reloads")
+    if any((_num((row.get("charges") or {}).get(k)) or 0) > 0 for k in _KEPT_CHARGES):
+        reasons.append("PoB2 counts charges for it")
+    action = _num(row.get("action_time")) or 0.0
+    speed = _num(row.get("uses_per_second")) or 0.0
+    rate = _num(row.get("cast_rate"))
+    if action <= 0 or speed <= 0 or rate is None or _changed(action * speed, 1) or _changed(rate, speed):
+        reasons.append("its attack time is not one attack per use")
+    leech = {pool: _num(row.get(f"{pool}_leech_rate")) for pool in ("mana", "life")}
+    if any(v is None or v < 0 for v in leech.values()):
+        reasons.append("PoB2 gives no leech reading for it")
+    if reasons:
+        raise ValueError(f"{name} cannot be the basic attack: " + "; ".join(dict.fromkeys(reasons)) + ".")
+    hit = _per_use(row)
+    if not hit > 0:
+        raise ValueError(f"PoB2 shows no hit damage for {name}.")
+    basic = {"skill": name, "hit": hit, "action_seconds": action,
+             "mana_leech": leech["mana"], "life_leech": leech["life"]}
+    read = {"group": index, "skill": name, "skill_id": row.get("skill_id"), "source": "Default Attack",
+            "weapon_set": weapon, "stat_set_label": row.get("stat_set_label"), "hit_dps": row.get("hit_dps"),
+            "uses_per_second": speed, "action_time": action}
+    return basic, read
+
+
 def _incinerate_parts(rows: list[dict[str, Any]], warnings: list[str], *, compound: bool = False) -> dict[str, Any]:
     """One Incinerate pulse: its own burning while it is channelled and the Ignite it refreshes, which lingers.
 
@@ -577,18 +710,23 @@ def _flask(reading: dict[str, Any], assumptions: list[str], warnings: list[str])
 
 
 def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool = False,
-                    enemy_defences: dict[str, Any] | None = None) -> dict[str, Any]:
+                    enemy_defences: dict[str, Any] | None = None, with_basic_attack: bool = False) -> dict[str, Any]:
     """Measure a realistic-fight profile of ``build_id``'s main skill against ``enemy`` (Normal, Boss, Pinnacle or Uber).
 
     Returns {"profile", "assumptions", "warnings", "enemy", "enemy_setting", "flasks", "measured", "method"}. Raises
     ValueError when the main skill or a measurement cannot be represented. All work happens on a copy that is deleted.
     ``enemy_defences`` (Normal or Boss only) sets the enemy level and any given base armour, evasion and resistances
-    on that copy, checks PoB2's calculated enemy, and adds the readback as "enemy_target".
+    on that copy, checks PoB2's calculated enemy, and adds the readback as "enemy_target". ``with_basic_attack`` also
+    reads the weapon's enabled default attack on the same copy, enemy and weapon set as profile "basic_attack".
     """
     if enemy not in ENEMY_SETTINGS:
         raise ValueError(f"enemy must be one of {', '.join(ENEMY_SETTINGS)}, not {enemy!r}.")
     if not isinstance(build_id, str) or not build_id:
         raise ValueError("build_id must be a non-empty string.")
+    if not isinstance(with_basic_attack, bool):
+        raise ValueError("with_basic_attack must be true or false.")
+    if with_basic_attack and with_bite:
+        raise ValueError("A basic attack cannot be combined with the Viper's Bite rotation.")
     if enemy_defences is not None:
         from poe2_mcp.encounter_runner import EnemyDefences
 
@@ -599,7 +737,8 @@ def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool =
     failed = True
     try:
         result = _measure(client, clone, enemy, with_bite=with_bite,
-                          **({"enemy_defences": enemy_defences} if enemy_defences is not None else {}))
+                          **({"enemy_defences": enemy_defences} if enemy_defences is not None else {}),
+                          **({"with_basic_attack": True} if with_basic_attack else {}))
         failed = False
         return result
     finally:
@@ -783,6 +922,9 @@ def _enemy_target(read: Any, wanted: dict[str, Any], setting: str, saved: dict[s
     target: dict[str, Any] = {"category": setting, "level": {"value": level, "source": "scenario"}}
     for key, var in ENEMY_DEFENCE_INPUTS.items():
         field = read["fields"].get(key)
+        if isinstance(field, dict) and field.get("equal_to"):
+            raise ValueError(f"PoB2 replaces enemy {key.replace('_', ' ')} with the {field['equal_to']}'s "
+                             "resistance. The supplied target cannot be verified.")
         config = field.get("config") if isinstance(field, dict) else None
         if isinstance(config, dict) and not config:
             config = []  # an empty Lua table
@@ -821,7 +963,8 @@ def _target_notes(target: dict[str, Any], enemy: str, kept: list[str]) -> tuple[
     assumptions = [f"Enemy target: level {level} in PoB2's {target['category']!r} category ({enemy})"
                    + (f" with base {', '.join(given)}" if given else "")
                    + ". These are scenario inputs, confirmed on PoB2's calculated enemy, not datamined monster stats. "
-                   "PoB2 applies the player's own penetration, exposure and curses on top; nothing is subtracted here."]
+                   "PoB2 applies penetration, exposure and curses. The after_enemy_modifiers snapshot includes "
+                   "enabled hand-cast curses even if use_curse is false. It excludes penetration."]
     warnings = []
     for key in ENEMY_DEFENCE_INPUTS:
         entry = target[key]
@@ -840,7 +983,7 @@ def _target_notes(target: dict[str, Any], enemy: str, kept: list[str]) -> tuple[
 
 
 def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
-             enemy_defences: dict[str, Any] | None = None) -> dict[str, Any]:
+             enemy_defences: dict[str, Any] | None = None, with_basic_attack: bool = False) -> dict[str, Any]:
     setting = ENEMY_SETTINGS[enemy]
     assumptions: list[str] = []
     warnings: list[str] = []
@@ -896,6 +1039,8 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
     for name, value in sorted(inputs.items()):
         if name in config or not _active_input(value):
             continue
+        if enemy_defences is not None and (name.startswith("enemy") or name == "deliriousPercentage"):
+            continue  # The target readback reports these settings separately.
         if name in _SETTING_NAMES or name.startswith(_SETTING_PREFIXES):
             assumptions.append(f"PoB2 setting kept: {name} = {value}.")
         else:
@@ -969,7 +1114,7 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
             left_out.append(name)
     if left_out and with_bite:
         assumptions.append("No direct damage is included from " + ", ".join(left_out) + ".")
-    elif left_out:
+    elif left_out and not with_basic_attack:
         assumptions.append("Only the main skill deals damage in the profile; " + ", ".join(left_out)
                            + (" adds" if len(left_out) == 1 else " add") + " no damage to it.")
 
@@ -1036,6 +1181,20 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
                                "At least one second must pass between stage gains.")
         else:
             warnings.append("Sigil of Power has no measured damage benefit here and is skipped.")
+
+    # Only a standalone direct hit has a per-use clock that can be separated from PoB2's use rate.
+    simple = not (fuelled or curse_row or sigil_group or parts.get("dot_row") or parts.get("poison")
+                  or parts["hit_row"].get("channelled"))
+    clock = _cooldown_clock(parts, skill, simple=simple)
+    basic = basic_read = None
+    if with_basic_attack:
+        if not simple or not parts["hit"] > 0:
+            raise ValueError(f"use_basic_attack supports a standalone direct-hit main skill only; {skill} is profiled "
+                             "with a debuff, curse, Sigil of Power, channel or poison, or without a hit.")
+        basic, basic_read = _basic_attack(client, work, groups, main_group)
+        left_out = [name for name in left_out if name != _group_name(groups[basic_read["group"]])]
+    if left_out and basic:
+        assumptions.append("No direct damage is included from " + ", ".join(left_out) + ".")
 
     # Pools and recovery without the hand-cast curse, so a curse bonus is not counted while the curse is down.
     defence_stats = stats
@@ -1168,6 +1327,23 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
         assumptions.append(f"{skill}: each use applies or refreshes one debuff lasting {parts['dot_seconds']:.3f} s; extra stacks are not counted.")
     if parts["cooldown"] and parts["cooldown"] > 0:
         profile["cooldown"] = parts["cooldown"]
+    if clock:
+        # Hit and leech stay per use: PoB2's leech rate is per second of its limited use rate.
+        scale = clock["use_seconds"] / clock["action_seconds"]
+        profile["action_seconds"] = clock["action_seconds"]
+        profile["mana_leech"] *= scale
+        profile["life_leech"] *= scale
+        assumptions.append(
+            f"{skill}: PoB2 limits it to one use per {clock['cooldown']:g} s cooldown and reports that as its time per use. "
+            f"One use takes {clock['action_seconds']:.4f} s (1 / its {clock['cast_rate']:g} per second cast rate before the "
+            "limit); the cooldown starts with the use and is waited out separately. Damage, cost and leech per use are "
+            "PoB2's.")
+    if basic:
+        profile["basic_attack"] = basic
+        assumptions.append(
+            f"Basic attack {basic['skill']}: PoB2's enabled default attack for weapon set {basic_read['weapon_set']}, read on "
+            f"the same copy, enemy and weapons as {skill}: {basic['hit']:.4g} damage per completed attack with accuracy "
+            f"every {basic['action_seconds']:.4f} s, no cost, no cooldown, no supports. Used only with use_basic_attack.")
     if curse_row:
         curse = {
             "action_seconds": _num(curse_row.get("action_time")),
@@ -1209,7 +1385,7 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
     if target is not None:
         # Every reading above came from this copy. Confirm it still describes the same enemy afterwards.
         last = client.call("skill_windows", build_id=work, main_only=True, enemy_only=True).get("enemy_defences")
-        def bases(t):  # the configured enemy; curses removed above may change what they did to it
+        def bases(t):  # Only compare the configured bases across temporary curse toggles.
             return {k: (v["base"], v["source"]) if k in ENEMY_DEFENCE_INPUTS else v for k, v in t.items()}
 
         if bases(_enemy_target(last, enemy_defences, setting, inputs)) != bases(target):
@@ -1226,6 +1402,8 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
             **({"bite": {"skill": "Viper's Bite", "group": bite_group, "stat_set_label": "Strike"}}
                if with_bite else {}),
             **({"sigil": sigil_data} if sigil_data else {}),
+            **({"clock": clock} if clock else {}),
+            **({"basic_attack": basic_read} if basic_read else {}),
             "hit": {k: parts["hit_row"].get(k) for k in ("skill", "stat_set_index", "stat_set_label", "hit_dps", "uses_per_second")},
             "debuff": {k: parts["dot_row"].get(k) for k in ("stat_set_index", "stat_set_label", "dot_dps", "duration")} if parts["dot_row"] else None,
             "curse": {k: curse_row.get(k) for k in ("skill", "group", "action_time", "curse_delay", "duration", "mana_cost")} if curse_row else None,

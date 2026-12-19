@@ -199,6 +199,27 @@ def test_live_riverbank_level_one_boss_and_rare_category():
         assert any("supplied enemy level" in w for w in rare["warnings"])
 
 
+@pytest.mark.parametrize("owner", ["player", "party member"])
+def test_enemy_resistance_replaced_by_character_resistance_is_refused(owner):
+    read = readback(armour={"config": [3], "input": 3},
+                    fire_resist={"config": [0], "input": 0, "equal_to": owner})
+    with pytest.raises(ValueError, match="replaces enemy fire resist"):
+        _enemy_target(read, WANTED, "Boss", {})
+
+
+def test_live_presence_modifier_replacing_enemy_resistance_is_refused():
+    from poe2_mcp.pob_client import PoB2Client
+
+    with closing(PoB2Client()) as client:
+        bid = spark(client)
+        client.call("set_custom_mods", build_id=bid, group_title="Test", enabled=True, mode="replace",
+                    mods=["Enemies in your Presence have Lightning Resistance equal to yours"])
+        with pytest.raises(ValueError, match="replaces enemy lightning resist"):
+            run.forecast(client, bid, dict(kind="boss", target_life=5000,
+                                          enemy_defences=dict(level=1, lightning_resist=30)), trials=1)
+        assert client.call("list_sessions")["build_ids"] == [bid]
+
+
 def test_live_hand_cast_curse_uses_the_supplied_base_resistance_once():
     from poe2_mcp.pob_client import PoB2Client
 
@@ -220,6 +241,7 @@ def test_live_hand_cast_curse_uses_the_supplied_base_resistance_once():
             ratio = (100 - target["after_enemy_modifiers"]) / (100 - resist)
             assert profile["curse"]["hit"] == pytest.approx(profile["hit"] * ratio)
             assert "without_curse" in result["alternatives"]
+            assert any("even if use_curse is false" in a for a in result["assumptions"])
         assert config_of(client, bid) == before
         assert client.call("list_sessions")["build_ids"] == [bid]
 
@@ -268,5 +290,6 @@ def test_live_saved_enemy_settings_are_replaced_or_reported_on_the_copy_only():
         assert got["fire_resist"]["source"] == "pob2_default" and got["fire_resist"]["base"] == 30
         assert any("saved PoB2 setting (5000)" in w for w in target["warnings"])
         assert any("enemyPhysicalReduction = 10" in w for w in target["warnings"])
+        assert not any("enemyPhysicalReduction" in a or "enemyEvasion" in a for a in target["assumptions"])
         assert config_of(client, bid) == before
         assert client.call("list_sessions")["build_ids"] == [bid]

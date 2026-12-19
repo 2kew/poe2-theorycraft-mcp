@@ -934,6 +934,17 @@ local function _tc_resolve_class_and_asc(class_arg, ascend_arg)
 	return target_class_id, target_asc_id, nil
 end
 
+-- One positive value for both hands, or nil when it is missing or the hands disagree.
+local function _tc_same_hand_stat(out, stat)
+	local top = tonumber(out[stat])
+	if top then return top > 0 and top or nil end
+	local a = out.MainHand and tonumber(out.MainHand[stat])
+	local b = out.OffHand and tonumber(out.OffHand[stat])
+	if a and b and math.abs(a - b) > 1e-9 * math.max(1, a, b) then return nil end
+	local v = a or b
+	return (v and v > 0) and v or nil
+end
+
 -- PoB keeps some attack stats per hand only. With two weapons, report the better hand.
 local function _tc_hand_stat(out, stat)
 	if out[stat] then return _tc_num(out[stat]) end
@@ -2823,6 +2834,15 @@ local function _tc_enemy_defences()
 			override = enemyDB:Override(nil, f.stat), value = value,
 		}
 		if f.elemental or f.resist then
+			-- CalcOffence can replace this base with a character's own resistance.
+			local flag = "Enemy"..f.stat.."EqualToYours"
+			if item.override == nil then
+				if env.modDB:Flag(nil, flag) then
+					item.equal_to = "player"
+				elseif env.partyMembers and env.partyMembers.modDB and env.partyMembers.modDB:Flag(nil, flag) then
+					item.equal_to = "party member"
+				end
+			end
 			item.max = enemyDB:Flag(nil, "DoNotChangeMaxResFromConfig") and data.misc.EnemyMaxResist
 				or math.min(math.max(input[f.var] or data.misc.EnemyMaxResist, data.misc.EnemyMaxResist), data.misc.MaxResistCap)
 		end
@@ -2949,7 +2969,25 @@ function tc_skill_windows(payload_json)
 						end
 					end
 				end
+				-- Every support PoB2 applied to this skill, including ones granted by items or the group.
+				local supports = 0
+				for _, effect in ipairs(skill and skill.effectList or {}) do
+					if effect.grantedEffect and effect.grantedEffect.support then supports = supports + 1 end
+				end
+				local mods, scfg = skill and skill.skillModList, skill and skill.skillCfg
 				table.insert(rows, {
+					-- The clock before PoB2 caps Speed at the cooldown (CalcOffence sets CastRate first),
+					-- and what else shapes Speed, so a caller can tell an action from a use rate.
+					cast_rate = _tc_same_hand_stat(out, "CastRate"),
+					repeats = tonumber(out.Repeats),
+					reload_time = _tc_num(out.ReloadTime) > 0 and _tc_num(out.ReloadTime) or nil,
+					firing_rate = _tc_num(out.FiringRate) > 0 and _tc_num(out.FiringRate) or nil,
+					stored_uses = tonumber(out.StoredUses),
+					cooldown_not_consumed = mods and mods:Sum("BASE", scfg, "CooldownChanceNotConsume") or nil,
+					cooldown_does_not_limit = (mods and mods:Flag(scfg, "CooldownDoesNotLimitSkillSpeed")) and true or false,
+					group_source = grp.source,
+					skill_id = ge.id,
+					support_count = supports,
 					triggered = (flags.triggered or sdata.triggered) and true or false,
 					minion = (flags.minion or out.Minion ~= nil) and true or false,
 					totem = flags.totem and true or false,
