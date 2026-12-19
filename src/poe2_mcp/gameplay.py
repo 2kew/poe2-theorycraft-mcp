@@ -96,9 +96,11 @@ class Observation(Inputs):
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     outcome: Literal["kill", "death", "timeout"]
-    mana_flask_uses: int = Field(ge=0)
-    life_flask_uses: int = Field(ge=0)
-    mana_wait: bool
+    # Secondary endpoints. The keys are always required. Explicit null means "not visible in the footage"
+    # and is accepted only for retrospective fights (checked in score). Null is never read as false or zero.
+    mana_flask_uses: int | None = Field(ge=0)
+    life_flask_uses: int | None = Field(ge=0)
+    mana_wait: bool | None
     confirmed_in_game: bool
     source_id: str | None = None
 
@@ -208,20 +210,33 @@ def _wilson(hits, n):
     return [max(0, (middle-delta)/(1+z*z/n)), min(1, (middle+delta)/(1+z*z/n))]
 
 
-def _metrics(rows):
+SECONDARY = (("mana_wait", "wait_error", "mana_wait_brier"), ("mana_flask_uses", "mana_error", "mana_flask_mae"),
+             ("life_flask_uses", "life_error", "life_flask_mae"))
+SECONDARY_NOTE = ("Retrospective mana wait, mana flask and life flask metrics use only fights where that value was "
+                  "visible. Each *_n field is its denominator; a metric is null when no fight showed it. "
+                  "Unsighted values are never counted as false or zero.")
+
+
+def _metrics(rows, *, partial=False):
+    """Holdout and calibration rows always carry every secondary error. Retrospective rows (partial) may not."""
     if not rows:
         return {"n": 0, "within_tolerance": None}
     n = len(rows)
     hits = sum(row["match"] for row in rows)
     errors = [r["timing_error"] for r in rows if r["timing_error"] is not None]
     mean = statistics.mean
-    return dict(n=n, hits=hits, within_tolerance=hits/n, unadjusted_fight_wilson_95=_wilson(hits, n),
-                outcome_accuracy=mean(r["correct_outcome"] for r in rows),
-                timed_matches=len(errors), median_relative_time_error=statistics.median(errors) if errors else None,
-                death_brier=mean(r["death_error"] for r in rows),
-                mana_wait_brier=mean(r["wait_error"] for r in rows),
-                mana_flask_mae=mean(r["mana_error"] for r in rows),
-                life_flask_mae=mean(r["life_error"] for r in rows))
+    result = dict(n=n, hits=hits, within_tolerance=hits/n, unadjusted_fight_wilson_95=_wilson(hits, n),
+                  outcome_accuracy=mean(r["correct_outcome"] for r in rows),
+                  timed_matches=len(errors), median_relative_time_error=statistics.median(errors) if errors else None,
+                  death_brier=mean(r["death_error"] for r in rows))
+    for _, error, name in SECONDARY:
+        known = [r[error] for r in rows if r[error] is not None]
+        if not partial and len(known) != n:
+            raise ValueError("Only retrospective fights may leave secondary endpoints unsighted.")
+        result[name] = mean(known) if known else None
+        if partial:
+            result[name.rsplit("_", 1)[0] + "_n"] = len(known)
+    return result
 
 
 def _independent(record, rows):
@@ -277,6 +292,10 @@ def score(root: Path, frozen: dict, observations: list, *, prior=(), exposed=())
         if not obs.confirmed_in_game:
             raise ValueError("Only confirmed gameplay annotations can be scored.")
         fight = roster[obs.id]
+        unsighted = [field for field, _, _ in SECONDARY if getattr(obs, field) is None]
+        if unsighted and (fight["split"] != "retrospective" or not fight.get("source")):
+            raise ValueError(f"{obs.id} leaves {', '.join(unsighted)} null. Only retrospective public footage may "
+                             "mark a secondary endpoint as not visible; record every value for calibration and holdout.")
         if any(fight[k] != getattr(obs, k) for k in ("patch", "target", "build_hash", "session")):
             raise ValueError(f"{obs.id} does not match its planned build, patch or target.")
         source = fight.get("source")
@@ -315,9 +334,9 @@ def score(root: Path, frozen: dict, observations: list, *, prior=(), exposed=())
                          predicted_seconds=pred["elapsed_seconds"], observed_seconds=elapsed,
                          correct_outcome=same, timing_error=error, match=error is not None and error <= 0.1 + 1e-12,
                          death_error=(pred["death_probability"] - (obs.outcome == "death"))**2,
-                         wait_error=(pred["mana_wait_probability"] - obs.mana_wait)**2,
-                         mana_error=abs(pred["mana_flask_uses"] - obs.mana_flask_uses),
-                         life_error=abs(pred["life_flask_uses"] - obs.life_flask_uses)))
+                         wait_error=None if obs.mana_wait is None else (pred["mana_wait_probability"] - obs.mana_wait)**2,
+                         mana_error=None if obs.mana_flask_uses is None else abs(pred["mana_flask_uses"] - obs.mana_flask_uses),
+                         life_error=None if obs.life_flask_uses is None else abs(pred["life_flask_uses"] - obs.life_flask_uses)))
     held = [r for r in rows if r["split"] == "holdout"]
     metrics = _metrics(held)
     counts = Counter(r["kind"] for r in held)
@@ -364,9 +383,11 @@ def score(root: Path, frozen: dict, observations: list, *, prior=(), exposed=())
         "sample_target_met": not reasons, "limitations": reasons, "holdout": metrics,
         "by_kind": {k: _metrics([r for r in held if r["kind"] == k]) for k in counts},
         "calibration": _metrics([r for r in rows if r["split"] == "calibration"]),
-        "retrospective": _metrics(retro),
-        "retrospective_by_kind": {k: _metrics([r for r in retro if r["kind"] == k]) for k in Counter(r["kind"] for r in retro)},
+        "retrospective": _metrics(retro, partial=True),
+        "retrospective_by_kind": {k: _metrics([r for r in retro if r["kind"] == k], partial=True)
+                                  for k in Counter(r["kind"] for r in retro)},
         "retrospective_note": "Pre-seen or edited public footage. Never pooled with holdout or used for reliability claims.",
+        "retrospective_secondary_note": SECONDARY_NOTE,
         "fights": rows,
     }
 

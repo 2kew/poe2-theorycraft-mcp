@@ -296,3 +296,111 @@ def test_synthetic_positive_gate_requires_unchanged_scoring_rules(batch, monkeyp
     frozen["checksum"] = gp._digest(frozen["predictions"])
     monkeypatch.setattr(gp, "_scoring_version", lambda: "changed")
     assert not gp.score(root, frozen, obs)["reliability_90_supported"]
+
+
+SECONDARY_FIELDS = ("mana_wait", "mana_flask_uses", "life_flask_uses")
+
+
+def _mixed_plan(root):
+    plan = _plan([dict(id="c", session="cal", split="calibration"),
+                  dict(id="h", session="mine", split="holdout"),
+                  dict(id="r1", session="vod1", split="retrospective", source={**PUBLIC, "exposure": "seen_before"}),
+                  dict(id="r2", session="vod2", split="retrospective",
+                       source={**PUBLIC, "video_id": "youtube:efgh5678", "has_cuts": True})])
+    frozen, obs = gp.prepare(root, plan, batch_worker())
+    return frozen, _fill(root, obs, clips=True)
+
+
+def test_retrospective_secondary_nulls_use_known_values_only(batch):
+    root = batch[0]
+    frozen, obs = _mixed_plan(root)
+    checksum = frozen["checksum"]
+    complete = gp.score(root, frozen, obs)
+    assert complete["retrospective"]["mana_wait_n"] == 2 and complete["retrospective"]["life_flask_n"] == 2
+    # Synthetic metadata: r1 shows only life flasks, r2 shows mana wait and mana flasks.
+    obs[2].update(mana_wait=None, mana_flask_uses=None, life_flask_uses=3)
+    obs[3].update(mana_wait=True, mana_flask_uses=1, life_flask_uses=None)
+    report = gp.score(root, frozen, obs)
+    json.dumps(report, allow_nan=False)
+    retro = report["retrospective"]
+    assert retro["mana_wait_brier"] == 0.5625 and retro["mana_wait_n"] == 1
+    assert retro["mana_flask_mae"] == 1 and retro["mana_flask_n"] == 1
+    assert retro["life_flask_mae"] == 3 and retro["life_flask_n"] == 1
+    assert report["retrospective_by_kind"]["boss"] == retro
+    rows = {r["id"]: r for r in report["fights"]}
+    assert rows["r1"]["wait_error"] is None and rows["r1"]["mana_error"] is None and rows["r1"]["life_error"] == 3
+    assert rows["r2"]["life_error"] is None and rows["r2"]["wait_error"] == 0.5625
+    assert "unsighted" in report["retrospective_secondary_note"].casefold()
+    # Primary scoring, holdout and calibration are untouched, and the frozen forecasts are unchanged.
+    for key in ("n", "hits", "within_tolerance", "outcome_accuracy", "death_brier", "median_relative_time_error"):
+        assert retro[key] == complete["retrospective"][key]
+    for key in ("holdout", "calibration", "by_kind", "reliability_90_supported", "session_lower_bound_met",
+                "independent_units", "limitations"):
+        assert report[key] == complete[key]
+    assert not any(k.endswith("_n") for k in report["holdout"]) and not any(k.endswith("_n") for k in report["calibration"])
+    assert report["holdout"]["mana_wait_brier"] == 0.0625 and report["holdout"]["n"] == 1
+    assert frozen["checksum"] == checksum == gp._digest(frozen["predictions"])
+    # Session history guards still apply, and a report with nulls is itself a valid prior.
+    with pytest.raises(ValueError, match="previous benchmark"):
+        gp.score(root, frozen, obs, prior=[report])
+
+
+def test_unknown_secondary_value_requires_public_source(batch):
+    root = batch[0]
+    frozen, obs = _mixed_plan(root)
+    frozen["predictions"]["fights"]["r1"]["source"] = None
+    frozen["checksum"] = gp._digest(frozen["predictions"])
+    obs[2].update(source_id=None, mana_wait=None)
+    with pytest.raises(ValueError, match="r1 leaves mana_wait null"):
+        gp.score(root, frozen, obs)
+
+
+def test_retrospective_with_no_visible_secondary_value(batch):
+    root = batch[0]
+    frozen, obs = _mixed_plan(root)
+    for row in obs[2:]:
+        row.update({field: None for field in SECONDARY_FIELDS})
+    report = gp.score(root, frozen, obs)
+    retro = report["retrospective"]
+    # Null is not false or zero: an all-false fill would give a 0.0625 Brier and a mana flask error of 1.
+    for name, count in (("mana_wait_brier", "mana_wait_n"), ("mana_flask_mae", "mana_flask_n"),
+                        ("life_flask_mae", "life_flask_n")):
+        assert retro[name] is None and retro[count] == 0
+    assert retro["n"] == 2 and retro["within_tolerance"] == 1 and retro["death_brier"] == pytest.approx(0.04)
+    assert report["holdout"]["mana_flask_mae"] == 1
+
+
+@pytest.mark.parametrize("field", SECONDARY_FIELDS)
+def test_secondary_nulls_rejected_for_holdout_and_calibration(batch, field):
+    root, frozen, obs = batch
+    obs[1][field] = None
+    with pytest.raises(ValueError, match="Only retrospective"):
+        gp.score(root, frozen, obs)
+    frozen, obs = _mixed_plan(root)
+    for index in (0, 1):
+        trial = json.loads(json.dumps(obs))
+        trial[index][field] = None
+        with pytest.raises(ValueError, match="Only retrospective"):
+            gp.score(root, frozen, trial)
+
+
+@pytest.mark.parametrize("change", [
+    {"mana_wait": 0}, {"mana_wait": "unknown"}, {"mana_wait": "null"}, {"mana_flask_uses": 1.0},
+    {"mana_flask_uses": "1"}, {"life_flask_uses": True}, {"life_flask_uses": -1}, {"mana_flask_uses": float("nan")},
+    {"mana_wait_visible": False}, {"life_flask_uses": []},
+])
+def test_retrospective_secondary_values_stay_typed(batch, change):
+    root = batch[0]
+    frozen, obs = _mixed_plan(root)
+    obs[2].update(change)
+    with pytest.raises(ValueError):
+        gp.score(root, frozen, obs)
+
+
+@pytest.mark.parametrize("field", SECONDARY_FIELDS)
+def test_retrospective_secondary_keys_are_required(batch, field):
+    root = batch[0]
+    frozen, obs = _mixed_plan(root)
+    del obs[2][field]
+    with pytest.raises(ValueError):
+        gp.score(root, frozen, obs)
