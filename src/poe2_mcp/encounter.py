@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
-    "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "POISON_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
+    "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "POISON_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
     "MODEL",
 ]
 
@@ -89,7 +89,8 @@ ASSUMPTIONS = (
     "Expected-value simulation. Direct damage lands when a use completes.",
     "Costs are paid when a use starts; a life cost is never paid if it would leave the character at zero life.",
     "Leech gives rate x use duration on each completed use that deals damage, capped at the pool maximum.",
-    "Energy shield does not recharge. Incoming physical damage is linear: raw x (life + ES) / phys_max_hit, ES first.",
+    "Energy shield does not recharge. Incoming physical damage scales linearly with the full usable pool "
+    "relative to phys_max_hit. Energy shield absorbs damage first.",
     "Incoming hits only arrive while a target is engaged, every incoming_interval from engagement, never while travelling.",
     "Each incoming hit is pre-rolled for dodge; a dodge roll occupies [hit, hit + dodge_seconds] and the player does not "
     "start a use that would overlap a planned roll. Hits that are not dodged roll block, then damage.",
@@ -106,6 +107,19 @@ ASSUMPTIONS = (
     "The main skill cooldown starts when the use starts. Packs are fought one at a time; a use in progress when its "
     "target dies is cancelled. Overkill damage is not counted.",
     "Use durations and incoming intervals under 1 ms are clamped to 1 ms so the clock always advances.",
+)
+
+WARD_ASSUMPTIONS = (
+    "Runic Ward: ward is the usable, non-bypassed Ward maximum and starts full. The linear incoming physical hit "
+    "scales with the full pool: raw x (life + ES + ward) / phys_max_hit, because PoB2's physical maximum hit already "
+    "includes Ward. A hit at exactly phys_max_hit is lethal from full pools.",
+    "Taken damage drains energy shield first, then life down to 1, then ward, then the last life (PoB2 CalcDefence "
+    "order). Life below 1 is never raised to 1, so ward then absorbs from the first point. Damage past every pool "
+    "is overkill.",
+    "Ward regenerates at ward_regen per second, capped at the ward maximum, on the same continuous clock as other "
+    "regeneration, including during forced movement, travel and pauses between phases.",
+    "Ward never pays life costs and never absorbs net life degeneration: life costs and degeneration reduce life "
+    "only, and degeneration that reaches zero life is death whatever ward remains. damage_taken includes ward damage.",
 )
 
 CHANNEL_ASSUMPTIONS = (
@@ -335,6 +349,8 @@ class _Encounter:
         self.mana_leech = max(0.0, float(p["mana_leech"]))
         self.life_leech = max(0.0, float(p["life_leech"]))
         self.phys_max_hit = _num(p, "phys_max_hit")  # only read when incoming hits are enabled
+        self.max_ward = max(0.0, _num(p, "ward"))  # usable, non-bypassed Runic Ward maximum
+        self.ward_regen = max(0.0, _num(p, "ward_regen")) if self.max_ward > 0 else 0.0
         self.block_chance = _prob(p.get("block_chance"))
         self.dot_dps = max(0.0, _num(p, "dot_dps"))
         self.dot_seconds = max(0.0, _num(p, "dot_seconds"))
@@ -571,6 +587,7 @@ class _Encounter:
         # State.
         self.t = 0.0
         self.mana, self.life, self.es = self.max_mana, self.max_life, self.max_es
+        self.ward = self.max_ward
         self.min_mana, self.min_life = self.mana, self.life
         self.outcome: str | None = None
         self.death_cause: str | None = None
@@ -614,6 +631,7 @@ class _Encounter:
         self.first_kill: float | None = None
         self.incoming_hits = self.hits_dodged = self.hits_blocked = self.hits_taken = 0
         self.es_taken = self.life_taken = self.overkill_taken = 0.0
+        self.ward_taken = self.ward_regen_gained = 0.0
         self.mana_spent = self.mana_regen_gained = self.mana_leech_gained = 0.0
         self.life_spent = self.life_regen_gained = self.life_leech_gained = 0.0
 
@@ -635,6 +653,8 @@ class _Encounter:
             entry[key] = round(val, 6) if isinstance(val, float) else val
         entry["mana"] = round(self.mana, 6)
         entry["life"] = round(self.life, 6)
+        if self.max_ward > 0:
+            entry["ward"] = round(self.ward, 6)
         self.trace.append(entry)
 
     # ----- state queries -------------------------------------------------
@@ -861,6 +881,10 @@ class _Encounter:
         if lf and l_rate:
             lf.gained += part
             lf.wasted += waste
+        if self.ward_regen > 0 and self.ward < self.max_ward:
+            new = min(self.max_ward, self.ward + self.ward_regen * dt)
+            self.ward_regen_gained += new - self.ward
+            self.ward = new
         self.min_mana = min(self.min_mana, self.mana)
         self.min_life = min(self.min_life, self.life)
         for f in (mf, lf):
@@ -1010,13 +1034,24 @@ class _Encounter:
             self.hits_blocked += 1
             self._trace("block")
             return
-        pool = self.max_life + self.max_es
-        amount = self.incoming_hit * pool / self.phys_max_hit if self.phys_max_hit > 0 else self.life + self.es
+        pool = self.max_life + self.max_es + self.max_ward
+        if self.phys_max_hit > 0:
+            amount = self.incoming_hit * pool / self.phys_max_hit
+        else:
+            amount = self.life + self.es + self.ward
         self.hits_taken += 1
         es_part = min(self.es, amount)
         self.es -= es_part
         self.es_taken += es_part
         life_part = amount - es_part
+        if self.ward > 0:
+            # Life first falls to 1 (never raised when already below 1), then ward takes what is left.
+            to_one = max(0.0, self.life - 1.0)
+            ward_part = min(self.ward, max(0.0, life_part - to_one))
+            if ward_part > 0:
+                self.ward -= ward_part
+                self.ward_taken += ward_part
+                life_part -= ward_part
         eff = min(life_part, max(0.0, self.life))
         self.life -= eff
         self.life_taken += eff
@@ -1631,7 +1666,7 @@ class _Encounter:
             "hits_dodged": self.hits_dodged,
             "hits_blocked": self.hits_blocked,
             "hits_taken": self.hits_taken,
-            "damage_taken": r6(self.es_taken + self.life_taken),
+            "damage_taken": r6(self.es_taken + self.life_taken + self.ward_taken),
             "energy_shield_damage_taken": r6(self.es_taken),
             "life_damage_taken": r6(self.life_taken),
             "overkill_damage_taken": r6(self.overkill_taken),
@@ -1657,11 +1692,19 @@ class _Encounter:
             "trace_dropped": self.trace_dropped,
             "assumptions": list(ASSUMPTIONS) + (list(CHANNEL_ASSUMPTIONS) if self.channel else [])
             + (list(COMPOUND_ASSUMPTIONS) if self._compounding() else [])
+            + (list(WARD_ASSUMPTIONS) if self.max_ward > 0 else [])
             + (list(PHASE_ASSUMPTIONS) if self.phases else [])
             + (list(SIGIL_ASSUMPTIONS) if self.sigil else [])
             + (list(POISON_ASSUMPTIONS) if self.poison else [])
             + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else []),
         }
+        if self.max_ward > 0:
+            out.update({
+                "ward": r6(self.max_ward),
+                "end_ward": r6(self.ward),
+                "ward_damage_taken": r6(self.ward_taken),
+                "ward_regen_gained": r6(self.ward_regen_gained),
+            })
         if self.poison:
             out["poison"] = {
                 "seconds": r6(self.poison["seconds"]),

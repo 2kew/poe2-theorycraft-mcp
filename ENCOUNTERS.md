@@ -21,6 +21,8 @@ Use `simulate_encounter` with a live PoB2 `build_id`. The tool measures the main
 
 Time starts at first action opportunity. The example gives the player one second to act, followed by three seconds moving, on a repeating four-second schedule. Incoming hits are raw physical damage. Omit them for a pure damage and resource test. That test tells you nothing about surviving the boss. Specify the enemy life independently. Do not backsolve life from the very kill time being tested.
 
+PoB2's physical maximum hit already includes usable Runic Ward. The simulator scales raw hits linearly against the full pool and spends energy shield first, then life down to one, then Ward, then the last life point. This approximates mitigation at other hit sizes. Ward starts full and regenerates at the measured rate between hits. A bypass modifier removes its protection. Life costs and negative net life regeneration are treated as life loss. The model cannot distinguish incoming damage over time from other sources of negative regeneration. On builds with usable Ward, the forecast reports mean damage absorbed, recovery and remaining Ward in `ward_damage_taken`, `ward_regen_gained` and `end_ward`.
+
 | Kind | PoB2 enemy | Limit in seconds | Default opportunity |
 | --- | --- | ---: | --- |
 | mapping | Normal | 60 | continuous, five packs with 1.5 seconds between packs |

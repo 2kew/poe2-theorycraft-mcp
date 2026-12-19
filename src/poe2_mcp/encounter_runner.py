@@ -168,6 +168,8 @@ class Profile(Inputs):
     mana: Amount
     life: Positive
     energy_shield: Amount
+    ward: Amount = 0
+    ward_regen: Amount = 0
     mana_regen: Amount
     life_regen: float = Field(ge=-1e15, le=1e15)
     mana_leech: Amount
@@ -187,6 +189,8 @@ class Profile(Inputs):
 
     @model_validator(mode="after")
     def check_parts(self):
+        if self.ward_regen and not self.ward:
+            raise ValueError("Ward regeneration requires a usable Runic Ward pool.")
         if self.poison:
             if self.skill != "Viper Strike" or any((self.combo, self.channel, self.sigil, self.curse,
                                                     self.dot_dps, self.dot_seconds)):
@@ -296,6 +300,9 @@ def _summary(rows):
         "outcome_counts": dict(counts),
         "death_probability": counts["death"] / len(rows),
         "mana_wait_probability": mean(row["mana_wait_seconds"] > 0 for row in rows),
+        **({key: round(mean(row[key] for row in rows), 4)
+            for key in ("end_ward", "ward_damage_taken", "ward_regen_gained")}
+           if "end_ward" in rows[0] else {}),
         **({"poison": {key: round(mean(row["poison"][key] for row in rows), 4)
                        for key in ("applications", "first_applications", "peak_stacks", "damage")}}
            if "poison" in rows[0] else {}),

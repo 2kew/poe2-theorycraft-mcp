@@ -403,6 +403,51 @@ def test_live_flask_rate_and_finite_frenzy(live):
         client.call("delete_session", build_id=bid)
 
 
+def test_live_runic_ward_and_bypass_use_the_same_hit_pool_as_pob2():
+    from contextlib import closing
+    from poe2_mcp.encounter_runner import forecast
+    from poe2_mcp.pob_client import PoB2Client
+
+    with closing(PoB2Client()) as client:
+        bid = client.call("create_build", class_name="Shadow", level=55)["build_id"]
+        client.call("equip_item", build_id=bid, slot_name="Weapon 1",
+                    raw_text="Rarity: NORMAL\nCrone Knife\nImplicits: 0")
+        client.call("set_skill_group", build_id=bid, group_index=1, set_as_main=True,
+                    gems=[dict(name="Viper Strike", level=1)])
+        ring = ("Rarity: RARE\nWard Probe\nIron Ring\nImplicits: 0\n+120 to maximum Runic Ward"
+                "\n50% increased Runic Ward Regeneration Rate")
+        for bypass in (False, True):
+            client.call("equip_item", build_id=bid, slot_name="Ring 1",
+                        raw_text=ring + ("\nAll Damage taken bypasses Runic Ward" if bypass else ""))
+            d = client.call("get_stats", build_id=bid)["stats"]["defense"]
+            assert (d["ward"], d["ward_regen"]) == (120, 9)
+            assert d["phys_max_hit"] == d["life"] + (0 if bypass else 120)
+            scenario = dict(kind="boss", target_life=1e8, seconds=1.5, incoming_hit=d["life"] + 54,
+                            incoming_interval=1, use_flasks=False)
+            result = forecast(client, bid, scenario, trials=2, seed=2, trace_limit=20)
+            pred = result["prediction"]
+            if bypass:
+                assert result["profile"]["ward"] == 0
+                assert pred["outcome"] == "death"
+                assert any("bypasses" in w for w in result["warnings"])
+            else:
+                assert result["profile"]["ward"] == 120
+                assert pred["outcome"] == "timeout"
+                assert pred["ward_damage_taken"] == 55
+                assert pred["ward_regen_gained"] == 4.5
+                assert pred["end_ward"] == result["example"]["end_ward"] == 69.5
+
+
+def test_ward_requires_known_bypass_and_regeneration():
+    for missing in ("ward_regen", "ward_bypass"):
+        client = _ed_client()
+        d = client.stats["defense"]
+        d.update(ward=120, ward_bypass=0, ward_regen=6)
+        del d[missing]
+        with pytest.raises(ValueError, match=missing):
+            ep.measure_profile(client, "orig", enemy="Boss")
+
+
 def test_live_incinerate_uses_effective_gem_quality_and_advanced_thaumaturgy():
     from contextlib import closing
     from poe2_mcp.pob_client import PoB2Client

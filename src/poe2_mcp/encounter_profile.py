@@ -28,7 +28,8 @@ _KEPT_CHARGES = ("Power", "Frenzy", "Endurance", "Siphoning", "Challenger", "Bli
 _SETTING_PREFIXES = ("quest", "enemy", "bandit", "pantheon")
 _SETTING_NAMES = {"resistancePenalty", "monsterPower"}
 _RAMP_LIMIT = 60  # matches the maximum channel length supported by the scenario
-_DEFENCE_KEYS = ("life_unreserved", "mana_unreserved", "energy_shield", "net_mana_regen", "net_life_regen",
+_DEFENCE_KEYS = ("life_unreserved", "mana_unreserved", "energy_shield", "ward", "ward_regen", "ward_bypass",
+                 "net_mana_regen", "net_life_regen",
                  "mana_leech_rate", "life_leech_rate", "phys_max_hit", "block_chance")
 
 
@@ -894,6 +895,16 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
         "phys_max_hit": need("phys_max_hit"),
         "block_chance": block,
     }
+    # PoB2 includes usable Ward in PhysicalMaximumHitTaken. Mirror its bypass
+    # check before the timeline converts raw hits into damage against the pools.
+    if "ward" in d and (ward := need("ward")):
+        if need("ward_bypass"):
+            warnings.append(f"Damage bypasses all {ward:g} Runic Ward. It cannot protect this character.")
+        else:
+            profile.update(ward=ward, ward_regen=need("ward_regen"))
+            if life_regen < 0:
+                warnings.append("Negative net life regeneration is treated as life loss. Runic Ward only "
+                                "absorbs incoming hits in this model.")
     if skill == "Resonating Shield" and parts["hit_row"].get("channelled"):
         for pool in ("mana", "life"):
             rate = _num(stats["offense"].get(f"{pool}_cost_while_channelling"))
