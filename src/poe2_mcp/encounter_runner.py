@@ -159,6 +159,12 @@ class Poison(Inputs):
         return self
 
 
+class ShieldRecharge(Inputs):
+    rate: Positive
+    delay: Amount
+    cap: Positive
+
+
 class Profile(Inputs):
     skill: str = Field(min_length=1)
     hit: Amount
@@ -168,6 +174,7 @@ class Profile(Inputs):
     mana: Amount
     life: Positive
     energy_shield: Amount
+    es_recharge: ShieldRecharge | None = None
     ward: Amount = 0
     ward_regen: Amount = 0
     mana_regen: Amount
@@ -189,6 +196,8 @@ class Profile(Inputs):
 
     @model_validator(mode="after")
     def check_parts(self):
+        if self.es_recharge and self.es_recharge.cap > self.energy_shield:
+            raise ValueError("Energy Shield recharge cap cannot exceed the shield pool.")
         if self.ward_regen and not self.ward:
             raise ValueError("Ward regeneration requires a usable Runic Ward pool.")
         if self.poison:
@@ -300,6 +309,9 @@ def _summary(rows):
         "outcome_counts": dict(counts),
         "death_probability": counts["death"] / len(rows),
         "mana_wait_probability": mean(row["mana_wait_seconds"] > 0 for row in rows),
+        **({key: round(mean(row[key] for row in rows), 4)
+            for key in ("end_energy_shield", "energy_shield_recharged")}
+           if "energy_shield_recharged" in rows[0] else {}),
         **({key: round(mean(row[key] for row in rows), 4)
             for key in ("end_ward", "ward_damage_taken", "ward_regen_gained")}
            if "end_ward" in rows[0] else {}),

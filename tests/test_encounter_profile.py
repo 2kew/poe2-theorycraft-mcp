@@ -403,6 +403,68 @@ def test_live_flask_rate_and_finite_frenzy(live):
         client.call("delete_session", build_id=bid)
 
 
+def test_recharge_respects_pob_recovery_cap_and_requires_delay():
+    from poe2_mcp.encounter_runner import Profile
+
+    client = _ed_client()
+    d = client.stats["defense"]
+    d.update(es_recovery_cap=850, es_recharge_rate=125, es_recharge_delay=0)
+    result = ep.measure_profile(client, "orig", enemy="Boss")
+    p = result["profile"]
+    assert p["energy_shield"] == 850
+    assert p["es_recharge"] == {"rate": 125, "delay": 0, "cap": 850}
+    assert any("recoverable limit" in w for w in result["warnings"])
+    Profile.model_validate(p)
+    with pytest.raises(ValueError, match="cap"):
+        Profile.model_validate({**p, "energy_shield": 849})
+    del d["es_recharge_delay"]
+    with pytest.raises(ValueError, match="es_recharge_delay"):
+        ep.measure_profile(client, "orig", enemy="Boss")
+    d.update(es_recharge_rate=0)
+    assert "es_recharge" not in ep.measure_profile(client, "orig", enemy="Boss")["profile"]
+
+
+def test_live_energy_shield_recharge_modifiers_and_disabled_recharge():
+    from contextlib import closing
+    from poe2_mcp.encounter_runner import forecast
+    from poe2_mcp.pob_client import PoB2Client
+
+    with closing(PoB2Client()) as client:
+        bid = client.call("create_build", class_name="Witch", level=55)["build_id"]
+        client.call("set_skill_group", build_id=bid, group_index=1, set_as_main=True,
+                    gems=[dict(name="Spark", level=1)])
+        ring = "Rarity: RARE\nRecharge Probe\nIron Ring\nImplicits: 0\n+200 to maximum Energy Shield"
+        client.call("equip_item", build_id=bid, slot_name="Ring 1", raw_text=ring)
+        baseline = client.call("get_stats", build_id=bid)["stats"]["defense"]
+        assert baseline["es_recharge_delay"] == 4
+        low = client.call("set_config", build_id=bid, config={"conditionLowEnergyShield": True})["stats"]["defense"]
+        assert low["es_recovery_cap"] < low["energy_shield"]
+        assert low["phys_max_hit"] == low["life"] + low["es_recovery_cap"]
+        client.call("set_config", build_id=bid, config={"conditionLowEnergyShield": False})
+        ring += "\n100% faster start of Energy Shield Recharge\n50% increased Energy Shield Recharge Rate"
+        for disabled in (False, True):
+            client.call("equip_item", build_id=bid, slot_name="Ring 1",
+                        raw_text=ring + ("\nEnergy Shield does not Recharge" if disabled else ""))
+            d = client.call("get_stats", build_id=bid)["stats"]["defense"]
+            assert d["energy_shield"] > 0
+            scenario = dict(kind="boss", target_life=1e8, seconds=7, incoming_hit=150,
+                            incoming_interval=4, use_flasks=False)
+            result = forecast(client, bid, scenario, trials=2, seed=2, trace_limit=20)
+            if disabled:
+                assert "es_recharge" not in result["profile"]
+                assert "energy_shield_recharged" not in result["prediction"]
+            else:
+                recharge = result["profile"]["es_recharge"]
+                assert recharge["delay"] == 2
+                assert recharge["rate"] == pytest.approx(d["energy_shield"] * 0.125 * 1.5, abs=0.051)
+                # One hit at 4 seconds, two seconds of delay and one second of recharge.
+                assert result["prediction"]["energy_shield_recharged"] == pytest.approx(recharge["rate"], abs=0.0001)
+                assert result["prediction"]["end_energy_shield"] == pytest.approx(
+                    d["energy_shield"] - result["example"]["energy_shield_damage_taken"] + recharge["rate"],
+                    abs=0.0001,
+                )
+
+
 def test_live_runic_ward_and_bypass_use_the_same_hit_pool_as_pob2():
     from contextlib import closing
     from poe2_mcp.encounter_runner import forecast

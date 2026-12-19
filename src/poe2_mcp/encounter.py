@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
-    "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "POISON_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
+    "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "ES_RECHARGE_ASSUMPTIONS", "POISON_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
     "MODEL",
 ]
 
@@ -85,12 +85,17 @@ _REASON_BUCKET = {
 _ACTION_BUCKET = {"main": "main_action", "builder": "builder_action", "curse": "curse_cast", "sigil": "sigil_cast"}
 SIGIL_POSITIONS = ("return", "leave")
 
+_ES_NO_RECHARGE = "Energy shield does not recharge. "
+_ES_POOL_ASSUMPTION = (
+    "Incoming physical damage scales linearly with the full usable pool "
+    "relative to phys_max_hit. Energy shield absorbs damage first."
+)
+
 ASSUMPTIONS = (
     "Expected-value simulation. Direct damage lands when a use completes.",
     "Costs are paid when a use starts; a life cost is never paid if it would leave the character at zero life.",
     "Leech gives rate x use duration on each completed use that deals damage, capped at the pool maximum.",
-    "Energy shield does not recharge. Incoming physical damage scales linearly with the full usable pool "
-    "relative to phys_max_hit. Energy shield absorbs damage first.",
+    _ES_NO_RECHARGE + _ES_POOL_ASSUMPTION,
     "Incoming hits only arrive while a target is engaged, every incoming_interval from engagement, never while travelling.",
     "Each incoming hit is pre-rolled for dodge; a dodge roll occupies [hit, hit + dodge_seconds] and the player does not "
     "start a use that would overlap a planned roll. Hits that are not dodged roll block, then damage.",
@@ -120,6 +125,19 @@ WARD_ASSUMPTIONS = (
     "regeneration, including during forced movement, travel and pauses between phases.",
     "Ward never pays life costs and never absorbs net life degeneration: life costs and degeneration reduce life "
     "only, and degeneration that reaches zero life is death whatever ward remains. damage_taken includes ward damage.",
+)
+
+ES_RECHARGE_ASSUMPTIONS = (
+    "Energy shield recharge (es_recharge): energy shield starts full at its maximum. It recharges at a constant rate "
+    "(points per second) once delay seconds have passed since the last damaging incoming hit, and only while it is "
+    "below cap (at most the maximum); recharge stops at cap and never lowers energy shield that is above it.",
+    "Every incoming hit that is neither dodged nor blocked and deals damage restarts the delay, even when energy "
+    "shield is already empty. Dodged or blocked hits, costs and net life degeneration (modelled as life loss) do not "
+    "restart it. The fight starts with no delay running.",
+    "Recharge runs on the same continuous clock as regeneration, including during uses, forced movement, travel and "
+    "pauses between phases; within an interval only the part after the delay recharges. A hit is processed after "
+    "the recharge up to its instant, so energy shield regained by then absorbs it. The measured delay stays fixed. "
+    "Conditional changes to the delay, uninterrupted recharge, shield costs and degeneration are omitted.",
 )
 
 CHANNEL_ASSUMPTIONS = (
@@ -224,6 +242,25 @@ def _num(d: dict[str, Any], key: str, default: float = 0.0) -> float:
 
 def _prob(v: Any) -> float:
     return max(0.0, min(1.0, float(v or 0.0)))
+
+
+def _es_recharge_spec(raw: Any, max_es: float) -> dict[str, float] | None:
+    """Validate the optional es_recharge block: {rate > 0, delay >= 0, 0 < cap <= energy_shield}."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"rate", "delay", "cap"}:
+        raise ValueError("es_recharge must be an object with rate, delay and cap")
+    vals: dict[str, float] = {}
+    for key in ("rate", "delay", "cap"):
+        v = raw.get(key)
+        if not isinstance(v, numbers.Real) or isinstance(v, bool) or not 0 <= v <= 1e15:
+            raise ValueError(f"es_recharge.{key} must be a finite number from 0 to 1e15")
+        vals[key] = float(v)
+    if vals["rate"] <= 0:
+        raise ValueError("es_recharge.rate must be positive (energy shield per second)")
+    if not 0 < vals["cap"] <= max_es:
+        raise ValueError("es_recharge.cap must be positive and at most energy_shield")
+    return vals
 
 
 def _roll(rng: random.Random, p: float) -> bool:
@@ -344,6 +381,7 @@ class _Encounter:
         self.max_mana = max(0.0, float(p["mana"]))
         self.max_life = max(0.0, float(p["life"]))
         self.max_es = max(0.0, float(p["energy_shield"]))
+        self.es_recharge = _es_recharge_spec(p.get("es_recharge"), self.max_es)
         self.mana_regen = float(p["mana_regen"])
         self.life_regen = float(p["life_regen"])
         self.mana_leech = max(0.0, float(p["mana_leech"]))
@@ -632,6 +670,9 @@ class _Encounter:
         self.incoming_hits = self.hits_dodged = self.hits_blocked = self.hits_taken = 0
         self.es_taken = self.life_taken = self.overkill_taken = 0.0
         self.ward_taken = self.ward_regen_gained = 0.0
+        self.es_recharge_from = -math.inf  # recharge may run from this time (delay after the last damaging hit)
+        self.es_recharged = self.es_recharging_seconds = 0.0
+        self.es_delay_resets = 0
         self.mana_spent = self.mana_regen_gained = self.mana_leech_gained = 0.0
         self.life_spent = self.life_regen_gained = self.life_leech_gained = 0.0
 
@@ -655,6 +696,8 @@ class _Encounter:
         entry["life"] = round(self.life, 6)
         if self.max_ward > 0:
             entry["ward"] = round(self.ward, 6)
+        if self.es_recharge is not None:
+            entry["energy_shield"] = round(self.es, 6)
         self.trace.append(entry)
 
     # ----- state queries -------------------------------------------------
@@ -885,6 +928,8 @@ class _Encounter:
             new = min(self.max_ward, self.ward + self.ward_regen * dt)
             self.ward_regen_gained += new - self.ward
             self.ward = new
+        if self.es_recharge is not None:
+            self._recharge_es(self.t, self.t + dt)
         self.min_mana = min(self.min_mana, self.mana)
         self.min_life = min(self.min_life, self.life)
         for f in (mf, lf):
@@ -903,6 +948,21 @@ class _Encounter:
             self.curse_uptime += dt
         if self.sigil_active and self.sigil_in:
             self.sigil_uptime += dt
+
+    def _recharge_es(self, start: float, end: float) -> None:
+        """Recharge energy shield over [start, end] at a constant rate, only after the delay and only below cap."""
+        cap, rate = self.es_recharge["cap"], self.es_recharge["rate"]
+        if self.es >= cap:
+            return  # at or above cap: never raised further, never lowered
+        overlap = end - max(start, self.es_recharge_from)
+        if overlap <= 0:
+            return
+        need = cap - self.es
+        seconds = min(overlap, need / rate)
+        gain = need if seconds < overlap else min(need, rate * overlap)
+        self.es += gain
+        self.es_recharged += gain
+        self.es_recharging_seconds += seconds
 
     def _next_event_time(self) -> float:
         t = self.t
@@ -1040,6 +1100,9 @@ class _Encounter:
         else:
             amount = self.life + self.es + self.ward
         self.hits_taken += 1
+        if self.es_recharge is not None and amount > 0:
+            self.es_recharge_from = self.t + self.es_recharge["delay"]
+            self.es_delay_resets += 1
         es_part = min(self.es, amount)
         self.es -= es_part
         self.es_taken += es_part
@@ -1619,6 +1682,12 @@ class _Encounter:
             "in_phase_pause": self.phase_pause and self.outcome != "kill",
         }
 
+    def _base_assumptions(self) -> list[str]:
+        if self.es_recharge is None:
+            return list(ASSUMPTIONS)
+        base = [_ES_POOL_ASSUMPTION if a == _ES_NO_RECHARGE + _ES_POOL_ASSUMPTION else a for a in ASSUMPTIONS]
+        return base + list(ES_RECHARGE_ASSUMPTIONS)
+
     def result(self) -> dict[str, Any]:
         r6 = lambda x: round(float(x), 6) + 0.0  # noqa: E731  (+0.0 normalises -0.0)
         elapsed = self.t
@@ -1690,7 +1759,7 @@ class _Encounter:
             "clamped_inputs": list(self.clamped),
             "trace": self.trace,
             "trace_dropped": self.trace_dropped,
-            "assumptions": list(ASSUMPTIONS) + (list(CHANNEL_ASSUMPTIONS) if self.channel else [])
+            "assumptions": self._base_assumptions() + (list(CHANNEL_ASSUMPTIONS) if self.channel else [])
             + (list(COMPOUND_ASSUMPTIONS) if self._compounding() else [])
             + (list(WARD_ASSUMPTIONS) if self.max_ward > 0 else [])
             + (list(PHASE_ASSUMPTIONS) if self.phases else [])
@@ -1698,6 +1767,17 @@ class _Encounter:
             + (list(POISON_ASSUMPTIONS) if self.poison else [])
             + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else []),
         }
+        if self.es_recharge is not None:
+            out["energy_shield_recharged"] = r6(self.es_recharged)
+            out["es_recharge"] = {
+                "rate": r6(self.es_recharge["rate"]),
+                "delay_seconds": r6(self.es_recharge["delay"]),
+                "cap": r6(self.es_recharge["cap"]),
+                "recharged": r6(self.es_recharged),
+                "recharging_seconds": r6(self.es_recharging_seconds),
+                "delay_resets": self.es_delay_resets,
+                "recharge_from_seconds": r6(self.es_recharge_from) if math.isfinite(self.es_recharge_from) else None,
+            }
         if self.max_ward > 0:
             out.update({
                 "ward": r6(self.max_ward),

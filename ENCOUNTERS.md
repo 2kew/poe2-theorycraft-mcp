@@ -75,6 +75,12 @@ Compare `prediction` with `alternatives.without_sigil`. Check `sigil_casts`, `si
 
 Hits use the stage when they land. Lingering damage retains the multiplier at application. Stage gains require mana spent inside and at least one second since the previous stage. The simulator assumes at most one gain per spending action and carries at most one stage of spare mana. These positioning and timing rules are modelling assumptions.
 
+### Energy Shield recharge
+
+The simulator reads the recharge delay, recovery limit and effective points per second from PoB2. It starts with the recoverable pool. An unblocked damaging hit restarts the delay, even when the shield is empty. Dodges, blocks, life costs and the model's net life loss leave the timer alone. Recharge can continue during movement, travel and phase pauses. When enabled, `prediction.energy_shield_recharged` and `prediction.end_energy_shield` give trial means. The example trace records shield values and the number of delay resets appears in `example.es_recharge`.
+
+Recharge assumes the measured rate and delay remain constant. Separate Energy Shield regeneration, leech, recharge redirected to life, conditional starts after a stun and skills that force recharge can change actual recovery. The simulator does not infer those events from damage. Incoming hit estimates also omit changes in armour effectiveness with hit size and separate Guard or Aegis pools.
+
 ### Flasks, skills and comparisons
 
 Inspect `profile` before using a result. Where readings are unavailable, supply the label and starting charges in `flask_overrides`. For example, an unmodified Grand Mana Flask with a full start and no credited charge gain can be represented by the following input.

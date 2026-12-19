@@ -29,6 +29,7 @@ _SETTING_PREFIXES = ("quest", "enemy", "bandit", "pantheon")
 _SETTING_NAMES = {"resistancePenalty", "monsterPower"}
 _RAMP_LIMIT = 60  # matches the maximum channel length supported by the scenario
 _DEFENCE_KEYS = ("life_unreserved", "mana_unreserved", "energy_shield", "ward", "ward_regen", "ward_bypass",
+                 "es_recovery_cap", "es_recharge_rate", "es_recharge_delay",
                  "net_mana_regen", "net_life_regen",
                  "mana_leech_rate", "life_leech_rate", "phys_max_hit", "block_chance")
 
@@ -895,6 +896,19 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
         "phys_max_hit": need("phys_max_hit"),
         "block_chance": block,
     }
+    if d.get("es_recharge_to_life"):
+        warnings.append("Energy Shield recharge applied to life is omitted from the simulation.")
+    if profile["energy_shield"] and "es_recharge_rate" in d:
+        # PoB2 starts the physical hit calculation at the recovery cap.
+        cap = min(profile["energy_shield"], need("es_recovery_cap"))
+        if cap < profile["energy_shield"]:
+            warnings.append(f"Energy Shield starts at its recoverable limit of {cap:g}.")
+            profile["energy_shield"] = cap
+        rate = need("es_recharge_rate")
+        if cap and rate:
+            profile["es_recharge"] = dict(rate=rate, delay=need("es_recharge_delay"), cap=cap)
+        if d.get("net_es_regen"):
+            warnings.append("Separate Energy Shield regeneration or degeneration is omitted.")
     # PoB2 includes usable Ward in PhysicalMaximumHitTaken. Mirror its bypass
     # check before the timeline converts raw hits into damage against the pools.
     if "ward" in d and (ward := need("ward")):
