@@ -255,6 +255,55 @@ def _stab_parts(row: dict, hits: dict, warnings: list[str]) -> dict:
                 poison=dict(seconds=seconds, limit=int(limit), hands=attacks))
 
 
+def _recent_poison_durations(client: Any, work: str, baseline: dict, stats: dict) -> list[float] | None:
+    """Measure Escalating Toxins without importing sustained stack DPS into one poison."""
+    # Both the first poison on a new enemy and later poisons can have player history.
+    # The "Recently" counter belongs to the attacker, not the target.
+    def sample(count):
+        state = client.call("set_config", build_id=work, config={
+            "multiplierPoisonAppliedRecently": count,
+            "conditionEnemyPoisoned": False, "multiplierPoisonOnEnemy": 0,
+        })["stats"]
+        for group, keys in (("defense", _DEFENCE_KEYS), ("offense", ("mana_cost", "life_cost", "cooldown"))):
+            if any(_changed(state[group].get(k), stats[group].get(k)) for k in keys):
+                raise ValueError("Recent poisons change resources, defences or cooldowns outside the duration model.")
+        hits = _stab_readings(client, work)
+        if hits.get("stat_set_index") != baseline.get("stat_set_index"):
+            raise ValueError("Recent poisons changed the Viper Strike stat set.")
+        durations = []
+        for name in ("first", "subsequent"):
+            original = baseline["stab"][name]
+            current = hits["stab"][name]
+            duration = _num(current.get("duration"))
+            if duration is None or duration < .01:
+                raise ValueError("PoB2 returned no valid recent poison duration.")
+            durations.append(duration)
+            # The application total scales with duration. Its rate per second must
+            # stay constant, as must the weapons, hit chances, attack speed and leech.
+            variable = {"application", "duration", "total", "poison"}
+            if (any(current.get(k) != v for k, v in original.items() if k not in variable)
+                    or not math.isclose((_num(current.get("application")) or 0) / duration,
+                                        original["application"] / original["duration"], rel_tol=1e-6)):
+                raise ValueError("Recent poisons change more than Viper Strike's poison duration.")
+            poison = _num(current.get("poison"))
+            total = _num(current.get("total"))
+            if not poison or poison < 0 or total is None or abs(total - poison) > _SMALL_PART * poison:
+                raise ValueError("Cannot isolate poison from other damage at this recent poison count.")
+        if not math.isclose(*durations, rel_tol=1e-6):
+            raise ValueError("Recent poison duration differs between clean and poisoned targets.")
+        return durations[0]
+
+    start = baseline["stab"]["first"]["duration"]
+    # The vendored per-poison duration multiplier is linear with a cap at 10.
+    # Probe past the cap too, so an uncapped modifier cannot silently use this table.
+    table = [start, *(sample(n) for n in range(1, 11))]
+    if not math.isclose(table[-1], sample(11), rel_tol=1e-6):
+        raise ValueError("Poison duration keeps changing above ten recent applications.")
+    if all(math.isclose(start, seconds, rel_tol=1e-6) for seconds in table):
+        return None
+    return table
+
+
 def _main_parts(rows: list[dict[str, Any]], skill: str, warnings: list[str]) -> dict[str, Any]:
     """Hit and debuff of one use of the main skill, each from one stat set so nothing is counted twice."""
     main = [r for r in rows if r.get("role") == "main"]
@@ -645,7 +694,7 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
         config["sigilOfPowerStages"] = 0
     inputs, custom = _config_inputs(client.call("export_build", build_id=work)["xml"])
     if skill == "Viper Strike":
-        config.update(conditionEnemyPoisoned=False, multiplierPoisonOnEnemy=0)
+        config.update(conditionEnemyPoisoned=False, multiplierPoisonOnEnemy=0, multiplierPoisonAppliedRecently=0)
     if skill == "Incinerate":
         config["multiplierChannelling"] = 0
         assumptions.append("Incinerate starts at zero seconds channelled, regardless of the saved PoB2 ramp setting.")
@@ -765,6 +814,12 @@ def _measure(client: Any, work: str, enemy: str) -> dict[str, Any]:
             raise ValueError("Timed Viper Strike currently needs a direct stab without a hand-cast curse or Sigil.")
         hits = _stab_readings(client, work)
         parts = _stab_parts(main_rows[0], hits, warnings)
+        durations = _recent_poison_durations(client, work, hits, stats)
+        if durations:
+            parts["poison"]["durations_by_recent_count"] = durations
+            assumptions.append(f"Viper Strike starts with zero recent poisons. PoB2 duration ranges from "
+                               f"{durations[0]:.3f} s at zero to {durations[-1]:.3f} s at ten applications "
+                               "in the previous four seconds. This replaces any saved recent count.")
         assumptions.append("Viper Strike starts against a clean target. The poisoned-target pass uses PoB2's "
                            "two-stack setting to turn off opening bonuses. Further stack-dependent modifiers are unmodelled.")
         warnings.append("Viper Strike covers close-range stabs only. Virulent Burst, stealth, ambush and "

@@ -59,6 +59,10 @@ This forecasts repeated direct stabs in melee range. Each press rolls hit and po
 
 PoB2 supplies the opening and subsequent poison magnitudes. The profile checks the per-hand damage ranges against PoB2 and samples a uniform roll within the normal or critical range for each poison. Direct hits use their average damage on landing. The simulator reports mean applications, openings, peak stacks and poison damage in `prediction.poison`. A long break can let every poison expire and restore the opening bonus.
 
+With Escalating Toxins the simulator starts with no recent applications, overriding the saved PoB2 count. It measures duration at each count from zero to ten and checks that counts ten and eleven give the same duration. Every successful poison uses the number of prior applications less than four seconds old, including the earlier hand of the same stab. This ordering is an assumption. The count follows the player between targets and ages during movement, travel and boss pauses. Each poison keeps its original expiry even if a later poison wears off sooner. Set `trace_limit` above zero to inspect `example.poison.applications_by_recent_count` in the example trial.
+
+Direct callers supplying `poison.durations_by_recent_count` must pass eleven durations between 0.01 and 3,600 seconds, with the first entry equal to `poison.seconds`. Omit the table for fixed durations.
+
 Distance, Virulent Burst, Stealth, Ambush and other skills’ poisons are outside this model. Avoid using direct stabs to predict a rotation that relies on those effects. Treat the forecasts as simulations until an independent recording matches the build, encounter and actions.
 
 ### Sigil of Power

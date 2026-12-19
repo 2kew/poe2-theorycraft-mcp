@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import numbers
 import random
 from collections import deque
 from dataclasses import dataclass
@@ -45,6 +46,9 @@ MAX_TRACE = 5_000  # hard bound on trace entries whatever trace_limit asks for
 MAX_SPENDER_CHARGES = 1  # charges the combo loop can hold
 MAX_POISON_STACKS = 8  # poison limit above this is clamped (bounds the per-application cost)
 MAX_POISON_ENTRIES = 512  # hard bound on stored, still-relevant poisons
+POISON_RECENT_WINDOW = 4.0  # seconds of the player's poison history that set a new poison's duration
+POISON_RECENT_CAP = 10  # recent applications counted at most (durations table has entries 0..10)
+POISON_DURATION_MIN, POISON_DURATION_MAX = 0.01, 3600.0  # same bounds as encounter_runner's Interval
 
 KINDS = ("mapping", "rare", "boss", "pinnacle", "emergency")
 NO_ADD_KINDS = frozenset({"boss", "pinnacle"})  # single target fights: no kill charges from adds
@@ -172,7 +176,7 @@ POISON_ASSUMPTIONS = (
     "for its average mitigated hit, then poisons with poison_chance. hit is the expected total used only to decide to "
     "attack. Each landed hand grants its flat on-hit recovery. Leech is PoB2's average per press, adjusted for "
     "the chance of at least one damaging hit and paid only on such presses.",
-    "Every poison lasts poison seconds from its application and keeps dealing damage until its own expiry; only the "
+    "Every poison lasts its duration from its application and keeps dealing damage until its own expiry; only the "
     "limit strongest unexpired poisons deal damage (limit clamped to 8). Weaker poisons are discarded only once enough "
     "later, at least as strong poisons outlast them, so the damage dealt is unchanged.",
     "A poison applied while the target has no unexpired poison uses first_dps (the opening bonus), any other uses "
@@ -181,6 +185,21 @@ POISON_ASSUMPTIONS = (
     "Poison damage keeps running during forced movement, dodge rolls and resource waits and can kill a target while a "
     "use is in progress. Poisons end when a phase breaks or the target dies.",
     "Not modelled: distance-based damage changes, stealth or ambush burst, and other skills' poisons.",
+)
+
+POISON_RECENT_ASSUMPTIONS = (
+    "Poison durations come from durations_by_recent_count, a table of 11 durations measured outside this simulator "
+    "(the simulator does not derive it; it checks only that entry 0 equals poison seconds and every entry lies "
+    "between 0.01 and 3600 seconds). A poison's duration is fixed when it is applied: entry n, where n is "
+    "the number of successful poison applications by the player in the previous four seconds, capped at 10. An "
+    "application exactly four seconds old is not counted; the earlier hand of the same stab is. The encounter "
+    "starts with no history.",
+    "Every successful application counts toward later durations, whether or not it deals damage (outranked by the "
+    "limit, discarded, or on an earlier target). The history belongs to the player: it carries across kills, travel "
+    "and phase breaks and ages in real time, while the poisons themselves end with their target.",
+    "Poisons expire independently, so a later poison can expire before an earlier one. A weaker poison is discarded "
+    "only once limit poisons at least as strong will also last at least as long; a short strong poison never "
+    "discards a weaker one that outlasts it.",
 )
 
 
@@ -403,6 +422,19 @@ class _Encounter:
             if limit > MAX_POISON_STACKS:
                 self.clamped.append("poison.limit")
                 limit = MAX_POISON_STACKS
+            durations = po.get("durations_by_recent_count")
+            if durations is not None:
+                if not isinstance(durations, list) or len(durations) != POISON_RECENT_CAP + 1:
+                    raise ValueError("poison.durations_by_recent_count must list 11 durations, for 0..10 recent "
+                                     "applications")
+                if not all(isinstance(x, numbers.Real) and not isinstance(x, bool) for x in durations):
+                    raise ValueError("poison.durations_by_recent_count must hold numbers, not strings or booleans")
+                durations = tuple(float(x) for x in durations)
+                if not all(math.isfinite(x) and POISON_DURATION_MIN <= x <= POISON_DURATION_MAX for x in durations):
+                    raise ValueError("poison.durations_by_recent_count must hold finite seconds from 0.01 to 3600")
+                if _num(po, "seconds") != durations[0]:
+                    raise ValueError("poison.durations_by_recent_count entry 0 (no recent applications) must equal "
+                                     "poison.seconds")
             hands = []
             for h in list(po.get("hands") or [])[:2]:
                 hand = {
@@ -425,11 +457,17 @@ class _Encounter:
                         hand["roll"] = {"low": lo, "high": hi, "crit_low": clo, "crit_high": chi,
                                         "crit_chance": cc, "mean": mean}
                 hands.append(hand)
-            self.poison = {"seconds": max(0.0, _num(po, "seconds")), "limit": limit, "hands": hands}
+            self.poison = {"seconds": max(0.0, _num(po, "seconds")), "limit": limit, "hands": hands,
+                           "durations": durations}
             self.poison_damage_chance = 1 - math.prod(1 - h["hit_chance"] for h in hands if h["hit"] > 0)
-        # Poison state: entries in application order (so also expiry order), each [dps, until, beaten].
+        # Poison state: entries in expiry order (ties in application order), each [dps, until, beaten].
         self.poisons: list[list[float]] = []
-        self.poison_live: deque[float] = deque()  # expiry of every unexpired poison, discarded ones included
+        self.poison_live: list[float] = []  # min-heap: expiry of every unexpired poison, discarded ones included
+        # The player's most recent successful applications (times), kept across targets; only the newest
+        # POISON_RECENT_CAP matter because the count is capped there.
+        self.poison_history: deque[float] = deque(maxlen=POISON_RECENT_CAP)
+        self.poison_by_recent = [0] * (POISON_RECENT_CAP + 1)
+        self.poison_duration_total = 0.0
         self.poison_rate = 0.0
         self.poison_applications = self.poison_first = self.poison_peak = self.poison_peak_live = 0
         self.poison_hand_attempts = self.poison_hand_hits = self.poison_misses = self.poison_total_misses = 0
@@ -438,7 +476,8 @@ class _Encounter:
         self.poison_reachable = bool(
             self.poison and any(
                 h["hit_chance"] > 0 and (h["hit"] > 0 or (
-                    h["poison_chance"] > 0 and self.poison["seconds"] > 0 and max(h["first_dps"], h["repeat_dps"]) > 0))
+                    h["poison_chance"] > 0 and self._poison_max_seconds() > 0
+                    and max(h["first_dps"], h["repeat_dps"]) > 0))
                 for h in self.poison["hands"])
         )
 
@@ -938,7 +977,7 @@ class _Encounter:
                 n += 1
             if self.poison_live and self.poison_live[0] <= t + EPS:
                 while self.poison_live and self.poison_live[0] <= t + EPS:
-                    self.poison_live.popleft()
+                    heapq.heappop(self.poison_live)
                 n += 1
             if self.poisons and self.poisons[0][1] <= t + EPS:
                 while self.poisons and self.poisons[0][1] <= t + EPS:
@@ -1324,9 +1363,19 @@ class _Encounter:
     # ----- poison --------------------------------------------------------
 
     def _poison_clear(self) -> None:
+        """Clear the target's poisons; the player's application history is kept."""
         self.poisons = []
         self.poison_live.clear()
         self.poison_rate = 0.0
+
+    def _poison_max_seconds(self) -> float:
+        d = self.poison["durations"]
+        return max(d) if d is not None else self.poison["seconds"]
+
+    def _poison_recent_count(self) -> int:
+        """Successful applications by the player in the last four seconds, one exactly four seconds old excluded."""
+        t = self.t
+        return sum(1 for h in self.poison_history if t - h < POISON_RECENT_WINDOW - EPS)
 
     def _poison_rate(self) -> None:
         limit = self.poison["limit"]
@@ -1367,7 +1416,9 @@ class _Encounter:
         self._trace("main", damage=landed_hit, poisons=len(self.poisons))
 
     def _poison_apply(self, hand: dict[str, Any]) -> None:
-        seconds = self.poison["seconds"]
+        durations = self.poison["durations"]
+        recent = self._poison_recent_count()
+        seconds = durations[recent] if durations is not None else self.poison["seconds"]
         first = not self.poison_live
         dps = hand["first_dps"] if first else hand["repeat_dps"]
         r = hand["roll"]
@@ -1383,21 +1434,31 @@ class _Encounter:
         self.poison_applications += 1
         self.poison_first += first
         self.dot_applications += 1
-        self.poison_live.append(until)
+        self.poison_history.append(self.t)
+        self.poison_by_recent[recent] += 1
+        self.poison_duration_total += seconds
+        heapq.heappush(self.poison_live, until)
         limit = self.poison["limit"]
         kept = []
+        pos = 0  # insertion index keeping expiry order, after entries that expire no later
         for e in self.poisons:
-            if dps >= e[0]:
+            # Beaten only by a poison at least as strong that also lasts at least as long: then it is
+            # outranked for the whole of its remaining life.
+            if dps >= e[0] and until >= e[1]:
                 e[2] += 1
                 if e[2] >= limit:  # outlasted by limit stronger poisons: it can never deal damage again
                     self.poison_discarded += 1
                     continue
             kept.append(e)
-        kept.append([dps, until, 0])
-        if len(kept) > MAX_POISON_ENTRIES:
-            weakest = min(range(len(kept) - 1), key=lambda i: kept[i][0])
+            if e[1] <= until:
+                pos = len(kept)
+        if len(kept) + 1 > MAX_POISON_ENTRIES:
+            weakest = min(range(len(kept)), key=lambda i: kept[i][0])
             kept.pop(weakest)
+            if weakest < pos:
+                pos -= 1
             self.poison_capped += 1
+        kept.insert(pos, [dps, until, 0])
         self.poisons = kept
         self._poison_rate()
         self.poison_peak = max(self.poison_peak, min(len(self.poisons), limit))
@@ -1598,7 +1659,8 @@ class _Encounter:
             + (list(COMPOUND_ASSUMPTIONS) if self._compounding() else [])
             + (list(PHASE_ASSUMPTIONS) if self.phases else [])
             + (list(SIGIL_ASSUMPTIONS) if self.sigil else [])
-            + (list(POISON_ASSUMPTIONS) if self.poison else []),
+            + (list(POISON_ASSUMPTIONS) if self.poison else [])
+            + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else []),
         }
         if self.poison:
             out["poison"] = {
@@ -1619,6 +1681,17 @@ class _Encounter:
                 "active_at_end": len(self.poison_live),
                 "dps_at_end": r6(self.poison_rate),
             }
+            if self.poison["durations"] is not None:
+                out["poison"].update({
+                    "duration_mode": "recent_count",
+                    "durations_by_recent_count": [r6(x) for x in self.poison["durations"]],
+                    "recent_window_seconds": POISON_RECENT_WINDOW,
+                    "recent_cap": POISON_RECENT_CAP,
+                    "applications_by_recent_count": list(self.poison_by_recent),
+                    "mean_duration_seconds": r6(self.poison_duration_total / self.poison_applications)
+                    if self.poison_applications else None,
+                    "recent_count_at_end": self._poison_recent_count(),
+                })
         if self.sigil:
             out["sigil"] = {
                 "used": self.sigil_usable,

@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from poe2_mcp.encounter_profile import _stab_parts, _stab_readings
+from poe2_mcp.encounter_profile import _recent_poison_durations, _stab_parts, _stab_readings
 from poe2_mcp.encounter_runner import Profile, forecast
 from poe2_mcp.pob_client import PoB2Client
 
@@ -41,6 +41,7 @@ def test_live_stab_reconstructs_one_application_and_separates_low_tolerance(live
     row, hits, result = live[n-1]
     p = result["profile"]
     assert p["dot_dps"] == 0 and p["poison"]["limit"] == n
+    assert "durations_by_recent_count" not in p["poison"]
     assert len(p["poison"]["hands"]) == n
     assert p["hit"] == pytest.approx(row["hit_dps"] / row["uses_per_second"])
     for i, h in enumerate(p["poison"]["hands"]):
@@ -95,6 +96,86 @@ def test_stab_has_one_damage_model(live):
     for override in [dict(hit=p["hit"]*2), dict(dot_dps=100, dot_seconds=1), dict(skill="Spark")]:
         with pytest.raises(ValueError):
             Profile.model_validate({**p, **override})
+
+
+@pytest.mark.parametrize("curve", [[4.] * 10, [4.] * 12, [4.] * 10 + [0], [4.] * 10 + [float("nan")],
+                                   [4.] * 10 + ["4"], [4.] * 11])
+def test_rejects_invalid_recent_poison_tables(live, curve):
+    profile = deepcopy(live[0][2]["profile"])
+    profile["poison"]["durations_by_recent_count"] = curve
+    with pytest.raises(ValueError):
+        Profile.model_validate(profile)
+
+
+@pytest.mark.parametrize("fault", ["uncapped", "hand", "resource", "duration", "later", "rate", "intermediate"])
+def test_recent_poison_probes_check_every_count(live, fault):
+    hits = live[0][1]
+    stats = {"defense": {}, "offense": {}}
+
+    class Probe:
+        def call(self, action, *, build_id, config=None):
+            if action == "set_config":
+                self.later = config["conditionEnemyPoisoned"]
+                self.n = config.get("multiplierPoisonAppliedRecently", getattr(self, "n", 0))
+                if self.n == 3 and fault == "resource":
+                    return {"stats": {**stats, "offense": {"mana_cost": 20}}}
+                return {"stats": stats}
+            assert action == "skill_hits"
+            out = deepcopy(hits["stab"]["subsequent" if self.later else "first"])
+            growth = 1 + (self.n if fault == "uncapped" else min(self.n, 10)) / 10
+            if fault in ("intermediate", "resource"):
+                growth = 1.5 if self.n == 3 else 1.0
+            out["duration"] *= growth
+            out["application"] *= growth
+            if self.n == 3:
+                if fault == "hand":
+                    out["hands"][0]["hit"] += 1
+                if fault == "duration":
+                    del out["duration"]
+                if fault == "rate":
+                    out["application"] *= 2
+                if fault == "later" and self.later:
+                    out["duration"] *= 2
+                    out["application"] *= 2
+            return {**hits, "stab": out}
+
+    if fault == "intermediate":
+        base = hits["stab"]["first"]["duration"]
+        assert _recent_poison_durations(Probe(), "test", hits, stats) == pytest.approx(
+            [base * 1.5 if n == 3 else base for n in range(11)])
+    else:
+        with pytest.raises(ValueError):
+            _recent_poison_durations(Probe(), "test", hits, stats)
+
+
+def test_live_escalating_toxins_replaces_saved_recent_poison_count():
+    with closing(PoB2Client()) as c:
+        bid = c.call("create_build", class_name="Shadow", level=75)["build_id"]
+        c.call("modify_passives", build_id=bid, alloc_ids=[38628], dealloc_ids=[],
+               attr_switches={}, weapon_set=0, passive_choices={})
+        c.call("equip_item", build_id=bid, slot_name="Weapon 1",
+               raw_text="Rarity: NORMAL\nCrone Knife\nImplicits: 0")
+        c.call("set_skill_group", build_id=bid, group_index=1, set_as_main=True,
+               gems=[dict(name="Viper Strike", level=15)])
+        c.call("set_config", build_id=bid, config={"multiplierPoisonAppliedRecently": 7, "enemyIsBoss": "Boss"})
+        # A new PoB2 session gains serialization defaults on its first reload.
+        # Compare like-for-like XML after that independent round trip.
+        initial = c.call("export_build", build_id=bid)["xml"]
+        c.call("delete_session", build_id=bid)
+        bid = c.call("import_build", code_or_xml=initial)["build_id"]
+        saved = c.call("skill_hits", build_id=bid)["stab"]["duration"]
+        before = c.call("export_build", build_id=bid)["xml"]
+        result = forecast(c, bid, dict(kind="boss", target_life=1e6), trials=2, seed=42, trace_limit=10)
+        assert c.call("export_build", build_id=bid)["xml"] == before
+        assert c.call("list_sessions")["build_ids"] == [bid]
+        poison = result["profile"]["poison"]
+        table = poison["durations_by_recent_count"]
+        assert table[0] == poison["seconds"] < saved
+        assert table[7] == pytest.approx(saved)
+        assert sum(result["example"]["poison"]["applications_by_recent_count"]) > 0
+        assert table[7] < table[10]
+        assert table == sorted(table)
+        assert not any("multiplierPoisonAppliedRecently" in w for w in result["warnings"])
 
 
 def test_item_opening_bonus_and_flat_recovery_are_measured_separately():

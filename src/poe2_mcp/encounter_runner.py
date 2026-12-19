@@ -150,6 +150,13 @@ class Poison(Inputs):
     seconds: Interval
     limit: int = Field(ge=1, le=8)
     hands: list[PoisonHand] = Field(min_length=1, max_length=2)
+    durations_by_recent_count: list[Interval] | None = Field(default=None, min_length=11, max_length=11)
+
+    @model_validator(mode="after")
+    def check_initial_duration(self):
+        if self.durations_by_recent_count and self.seconds != self.durations_by_recent_count[0]:
+            raise ValueError("Poison duration at zero recent applications must match seconds.")
+        return self
 
 
 class Profile(Inputs):
