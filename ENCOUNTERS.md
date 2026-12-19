@@ -33,6 +33,18 @@ PoB2's physical maximum hit already includes usable Runic Ward. The simulator sc
 
 The presets are editable assumptions. Mapping treats each pack as one target with `target_life` and credits `kills_per_pack` kills on clear. To compare six weak enemies hit simultaneously against six fought in sequence you would need different effective pack life. Geometry, monster AI, individual rare modifiers and server timing are outside this model.
 
+### A specific campaign target
+
+PoB2's presets assume a level that follows the character and endgame-style defences: the Boss preset gives 30% Fire, Cold and Lightning resistance. A real campaign enemy can differ a lot. A level 1 act boss, for example, has 3 armour and no elemental or Chaos resistance. For `boss`, `rare`, `mapping` and `emergency`, add `enemy_defences` with the enemy's `level` (required, 1 to 85) and any of `armour`, `evasion`, `fire_resist`, `cold_resist`, `lightning_resist` and `chaos_resist` you actually know. Values are whole numbers. Armour and evasion range from 0 to 10,000,000 and resistances from -100 to 75. A literal `0` is applied as zero. Pinnacle and uber fights keep PoB2's own presets.
+
+```json
+{"kind": "boss", "target_life": 450, "enemy_defences": {"level": 1, "armour": 3, "fire_resist": 0, "cold_resist": 0, "lightning_resist": 0, "chaos_resist": 0}}
+```
+
+Leave out, or set to `null`, any value you do not know. An omitted evasion means unknown, not zero. It keeps PoB2's value for that level and category, and the forecast warns which values were assumed. A value saved on the build itself is kept and labelled `saved`. The settings apply only to the disposable measurement copy, so every stat set, curse, Sigil, Viper's Bite and comparison is measured against the same target. The build you passed in is never changed. The category stays PoB2's Boss or Normal, with its other effects such as reduced curse effect on bosses.
+
+The tool does not trust its own echo of these settings. It reads back the Configuration values PoB2 actually applied to the calculated enemy, before and after measuring. If a value is missing, differs, or has been doubled, nothing is forecast. `enemy_target` reports each field's `base`, its `source` (`scenario`, `saved` or `pob2_default`), PoB2's value `after_enemy_modifiers` (player curses or exposure included, penetration not) and any build `override`. Your penetration and resistance reduction are applied by PoB2 on top of the base you supply. Never lower the base yourself to account for them, or they count twice. These numbers are your description of the enemy, not datamined monster stats.
+
 ### Boss phases and Uber encounters
 
 For an Uber fight set `kind` to `pinnacle` and `uber` to `true`. PoB2 applies its Uber damage reduction. Enter raw life to avoid counting the reduction twice. Confirm the boss, difficulty, patch and modifiers independently. The preset alone cannot identify a specific boss.

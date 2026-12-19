@@ -2783,12 +2783,71 @@ local function _tc_flask_readings()
 	return found
 end
 
+-- The enemy level and the base defences the Configuration tab gives the calculated enemy. Each field lists the raw
+-- BASE values of the config-sourced mods, read from the mod lists directly because Tabulate drops zero values,
+-- next to the typed input, PoB2's preset placeholder, any override and the value after other enemy modifiers.
+local _TC_ENEMY_DEFENCES = {
+	{ key = "armour", var = "enemyArmour", stat = "Armour", source = "Config" },
+	{ key = "evasion", var = "enemyEvasion", stat = "Evasion", source = "Config" },
+	{ key = "fire_resist", var = "enemyFireResist", stat = "FireResist", source = "EnemyConfig", elemental = true },
+	{ key = "cold_resist", var = "enemyColdResist", stat = "ColdResist", source = "EnemyConfig", elemental = true },
+	{ key = "lightning_resist", var = "enemyLightningResist", stat = "LightningResist", source = "EnemyConfig", elemental = true },
+	{ key = "chaos_resist", var = "enemyChaosResist", stat = "ChaosResist", source = "EnemyConfig", resist = true },
+}
+
+local function _tc_enemy_defences()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local enemyDB = env and env.enemyDB
+	if not enemyDB then return nil end
+	local input = build.configTab.input or {}
+	local placeholder = build.configTab.placeholder or {}
+	local fields = {}
+	for _, f in ipairs(_TC_ENEMY_DEFENCES) do
+		local config, others = {}, 0
+		local db = enemyDB
+		while db do
+			for _, mod in ipairs((db.mods and db.mods[f.stat]) or {}) do
+				if mod.type == "BASE" and mod.source == f.source then
+					table.insert(config, type(mod.value) == "number" and mod.value or tostring(mod.value))
+				elseif mod.type == "BASE" then
+					others = others + 1
+				end
+			end
+			db = db.parent
+		end
+		local extra = f.elemental and "ElementalResist" or nil
+		local value = enemyDB:Sum("BASE", nil, f.stat, extra) * math.max(calcLib.mod(enemyDB, nil, f.stat, extra), 0)
+		local item = {
+			config = config, other_base_mods = others,
+			input = input[f.var], placeholder = placeholder[f.var],
+			override = enemyDB:Override(nil, f.stat), value = value,
+		}
+		if f.elemental or f.resist then
+			item.max = enemyDB:Flag(nil, "DoNotChangeMaxResFromConfig") and data.misc.EnemyMaxResist
+				or math.min(math.max(input[f.var] or data.misc.EnemyMaxResist, data.misc.EnemyMaxResist), data.misc.MaxResistCap)
+		end
+		fields[f.key] = item
+	end
+	return {
+		level = env.enemyLevel, level_input = input.enemyLevel, level_placeholder = placeholder.enemyLevel,
+		max_level = data.misc.MaxEnemyLevel, boss = input.enemyIsBoss, fields = fields,
+	}
+end
+
 -- Timings and damage of the main skill's stat sets and of the curses the build casts, each read from PoB2 with that
 -- skill as the main skill. Only the main skill, its stat set and (with disable_groups) group switches change while
--- measuring, and all of them are put back before returning.
+-- measuring, and all of them are put back before returning. enemy_defences adds the enemy readback; enemy_only
+-- returns just that readback without measuring anything.
 function tc_skill_windows(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	_tc_flush()
+	if args.enemy_only then
+		local eok, enemy = pcall(_tc_enemy_defences)
+		if not eok or not enemy then
+			return _tc_err("Reading the enemy's defences failed: " .. tostring(enemy))
+		end
+		return _tc_ok({ enemy = build.configTab.input.enemyIsBoss, enemy_defences = enemy })
+	end
 	local groups = build.skillsTab.socketGroupList or {}
 	local main_idx = tonumber(args.group) or build.mainSocketGroup or 1
 	local main_grp = groups[main_idx]
@@ -2972,8 +3031,17 @@ function tc_skill_windows(payload_json)
 		end
 		flasks = found
 	end
+	local enemy_defences
+	if args.enemy_defences then
+		local eok, found = pcall(_tc_enemy_defences)
+		if not eok or not found then
+			return _tc_err("Reading the enemy's defences failed: " .. tostring(found))
+		end
+		enemy_defences = found
+	end
 	return _tc_ok({
 		flasks = flasks,
+		enemy_defences = enemy_defences,
 		main_group = main_idx,
 		skill = main_ge.name,
 		current_stat_set_index = main_cur,

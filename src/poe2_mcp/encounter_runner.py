@@ -239,6 +239,22 @@ class Profile(Inputs):
         return self
 
 
+Resist = Annotated[int, Field(ge=-100, le=75)]  # above 75 PoB2 would also raise the enemy's maximum resistance
+Rating = Annotated[int, Field(ge=0, le=10_000_000)]
+
+
+class EnemyDefences(Inputs):
+    """One actual campaign target: its level and any base defences known for it. Omitted or null fields are
+    unknown and keep the PoB2 value for that level and category (reported as an assumption)."""
+    level: int = Field(ge=1, le=85)
+    armour: Rating | None = None
+    evasion: Rating | None = None
+    fire_resist: Resist | None = None
+    cold_resist: Resist | None = None
+    lightning_resist: Resist | None = None
+    chaos_resist: Resist | None = None
+
+
 class Phase(Inputs):
     """One life bar of a phased boss, with the pause (no target, no actions) before the next phase."""
     life: Positive
@@ -270,9 +286,13 @@ class Scenario(Inputs):
     mana_threshold: Probability = 0.35
     start_fuel_seconds: Annotated[float, Field(ge=0, le=60)] | None = None
     phases: list[Phase] | None = Field(default=None, min_length=2, max_length=8)
+    enemy_defences: EnemyDefences | None = None
 
     @model_validator(mode="after")
     def check_timing(self):
+        if self.enemy_defences is not None and self.kind == "pinnacle":
+            raise ValueError("enemy_defences describes campaign bosses, rares, mapping packs and emergencies. "
+                             "Pinnacle and uber fights use PoB2's own presets.")
         if self.bite_conversion != "all" and not self.bite_after_stabs:
             raise ValueError("Set bite_after_stabs to a positive count to compare conversion rules.")
         if self.uber and self.kind != "pinnacle":
@@ -314,7 +334,10 @@ def scenario_inputs(scenario: dict) -> dict:
     defaults = dict(kind=kind, seconds=horizon, active_seconds=active, period_seconds=period,
                     packs=5 if mapping else 1, kills_per_pack=6 if mapping else 1,
                     travel_seconds=1.5 if mapping else 0)
-    return Scenario.model_validate({**defaults, **scenario}).model_dump()
+    inputs = Scenario.model_validate({**defaults, **scenario}).model_dump()
+    if inputs["enemy_defences"] is None:
+        del inputs["enemy_defences"]  # absent: the scenario echo keeps its earlier shape
+    return inputs
 
 
 def _summary(rows):
@@ -377,8 +400,12 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
             Flask.model_validate(flask)
     kind = inputs["kind"]
     enemy = "Uber" if inputs["uber"] else PRESETS[kind][0]
+    target = inputs.get("enemy_defences")
     measurement = measure_profile(client, build_id, enemy=enemy,
-                                  **({"with_bite": True} if inputs["bite_after_stabs"] else {}))
+                                  **({"with_bite": True} if inputs["bite_after_stabs"] else {}),
+                                  **({"enemy_defences": target} if target else {}))
+    if target and not measurement.get("enemy_target"):
+        raise ValueError("The measurement did not confirm the supplied enemy level and defences.")
     profile = Profile.model_validate({**measurement["profile"], **overrides, "combo": combo}).model_dump(exclude_none=True)
     if inputs["incoming_hit"] and not profile["phys_max_hit"]:
         raise ValueError("Incoming hits require a measured physical hit limit.")
@@ -398,7 +425,9 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
     if not inputs["incoming_hit"]:
         warnings.append("No incoming hits specified. Survival under pressure is untested.")
     if kind in ("rare", "mapping"):
-        warnings.append("Uses PoB2 Normal defenses. Pack life represents a single shared damage budget. "
+        defences = ("Uses PoB2's Normal (non-boss) category with the supplied enemy level and defences."
+                    if target else "Uses PoB2 Normal defenses.")
+        warnings.append(f"{defences} Pack life represents a single shared damage budget. "
                         "Rare modifiers, target spread and overlaps are not inferred.")
     if overrides:
         warnings.append("Effective profile values supersede the original equipped flask readings below.")
@@ -457,7 +486,8 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
                 alternatives[name] = _summary(runs({**inputs, key: False}))
     return {
         "ok": True, "source": "pob2_simulation", "gameplay_accuracy": None,
-        "enemy": enemy, "scenario": inputs, "profile": profile, "overrides": sorted(overrides),
+        "enemy": enemy, **({"enemy_target": measurement["enemy_target"]} if target else {}),
+        "scenario": inputs, "profile": profile, "overrides": sorted(overrides),
         "seed": seed, "trials": trials, "prediction": _summary(rows), "alternatives": alternatives,
         "measured": measurement.get("measured", {}),
         "assumptions": [*measurement.get("assumptions", []), *rows[0]["assumptions"],

@@ -18,6 +18,10 @@ from typing import Any
 
 # The PoB2 "Is the enemy a Boss?" setting for each enemy kind. A normal monster is PoB2's "No".
 ENEMY_SETTINGS = {"Normal": "None", "Boss": "Boss", "Pinnacle": "Pinnacle", "Uber": "Uber"}
+# The base enemy defences a scenario may set for an actual campaign target, with their PoB2 Configuration inputs.
+ENEMY_DEFENCE_INPUTS = {"armour": "enemyArmour", "evasion": "enemyEvasion", "fire_resist": "enemyFireResist",
+                        "cold_resist": "enemyColdResist", "lightning_resist": "enemyLightningResist",
+                        "chaos_resist": "enemyChaosResist"}
 
 _REL = 1e-3  # a relative change smaller than this is measurement noise
 _SMALL_PART = 0.01  # an unmodelled damage part below this share of the hit is left out with a warning
@@ -572,20 +576,30 @@ def _flask(reading: dict[str, Any], assumptions: list[str], warnings: list[str])
             "per_kill": 0.0, "per_second": per_second}
 
 
-def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool = False) -> dict[str, Any]:
+def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool = False,
+                    enemy_defences: dict[str, Any] | None = None) -> dict[str, Any]:
     """Measure a realistic-fight profile of ``build_id``'s main skill against ``enemy`` (Normal, Boss, Pinnacle or Uber).
 
     Returns {"profile", "assumptions", "warnings", "enemy", "enemy_setting", "flasks", "measured", "method"}. Raises
     ValueError when the main skill or a measurement cannot be represented. All work happens on a copy that is deleted.
+    ``enemy_defences`` (Normal or Boss only) sets the enemy level and any given base armour, evasion and resistances
+    on that copy, checks PoB2's calculated enemy, and adds the readback as "enemy_target".
     """
     if enemy not in ENEMY_SETTINGS:
         raise ValueError(f"enemy must be one of {', '.join(ENEMY_SETTINGS)}, not {enemy!r}.")
     if not isinstance(build_id, str) or not build_id:
         raise ValueError("build_id must be a non-empty string.")
+    if enemy_defences is not None:
+        from poe2_mcp.encounter_runner import EnemyDefences
+
+        if enemy not in ("Normal", "Boss"):
+            raise ValueError("enemy_defences applies to campaign Normal and Boss targets, not pinnacle or uber presets.")
+        enemy_defences = EnemyDefences.model_validate(enemy_defences).model_dump()
     clone = client.call("clone_build", source_build_id=build_id)["build_id"]
     failed = True
     try:
-        result = _measure(client, clone, enemy, with_bite=with_bite)
+        result = _measure(client, clone, enemy, with_bite=with_bite,
+                          **({"enemy_defences": enemy_defences} if enemy_defences is not None else {}))
         failed = False
         return result
     finally:
@@ -753,11 +767,88 @@ def _bite_parts(rows: list[dict], group: int, hand_count: int, warnings: list[st
                 mana_leech=read(data, "mana_leech"), life_leech=read(data, "life_leech"), hands=attacks)
 
 
-def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False) -> dict[str, Any]:
+def _enemy_target(read: Any, wanted: dict[str, Any], setting: str, saved: dict[str, str]) -> dict[str, Any]:
+    """Check PoB2's calculated enemy against the supplied level and defences and say where every value came from.
+
+    Only the config-sourced BASE mods on the calculated enemy count as confirmation. An echoed input alone does not.
+    """
+    if not isinstance(read, dict) or not isinstance(read.get("fields"), dict):
+        raise ValueError("PoB2 returned no enemy readback, so the supplied enemy level and defences are unconfirmed.")
+    level = wanted["level"]
+    if (type(read.get("level")) not in (int, float) or read["level"] != level or read.get("level_input") != level
+            or not isinstance(read.get("max_level"), (int, float)) or level > read["max_level"]):
+        raise ValueError(f"PoB2 calculated enemy level {read.get('level')!r}, not the supplied level {level}.")
+    if read.get("boss") != setting:
+        raise ValueError(f"PoB2's enemy category changed to {read.get('boss')!r} instead of {setting!r}.")
+    target: dict[str, Any] = {"category": setting, "level": {"value": level, "source": "scenario"}}
+    for key, var in ENEMY_DEFENCE_INPUTS.items():
+        field = read["fields"].get(key)
+        config = field.get("config") if isinstance(field, dict) else None
+        if isinstance(config, dict) and not config:
+            config = []  # an empty Lua table
+        if not isinstance(config, list) or any(type(v) not in (int, float) or not math.isfinite(v) for v in config):
+            raise ValueError(f"PoB2 gave no readable enemy {key.replace('_', ' ')}.")
+        value = wanted.get(key)
+        if value is not None:
+            # Exactly one Configuration mod with the requested value, zero included.
+            if field.get("input") != value or config != [value]:
+                raise ValueError(f"PoB2 did not apply enemy {key.replace('_', ' ')} {value}: its Configuration "
+                                 f"mods are {config} for input {field.get('input')!r}.")
+            source = "scenario"
+        else:
+            if len(config) > 1:
+                raise ValueError(f"PoB2 applies more than one Configuration value for enemy {key.replace('_', ' ')}.")
+            source = "saved" if field.get("input") is not None or var in saved else "pob2_default"
+        entry = {"base": config[0] if config else None, "source": source}
+        override, after = field.get("override"), _num(field.get("value"))
+        if override is not None:
+            entry["override"] = override
+        if after is not None:
+            entry["after_enemy_modifiers"] = after
+        if "max" in field:
+            entry["maximum"] = field["max"]
+        target[key] = entry
+    return target
+
+
+def _target_notes(target: dict[str, Any], enemy: str, kept: list[str]) -> tuple[list[str], list[str]]:
+    """Assumptions and warnings that say which enemy values were supplied, kept from the build or left at PoB2's."""
+    label = {"armour": "armour", "evasion": "evasion", "fire_resist": "Fire resistance",
+             "cold_resist": "Cold resistance", "lightning_resist": "Lightning resistance",
+             "chaos_resist": "Chaos resistance"}
+    level = target["level"]["value"]
+    given = [f"{label[k]} {target[k]['base']:g}" for k in ENEMY_DEFENCE_INPUTS if target[k]["source"] == "scenario"]
+    assumptions = [f"Enemy target: level {level} in PoB2's {target['category']!r} category ({enemy})"
+                   + (f" with base {', '.join(given)}" if given else "")
+                   + ". These are scenario inputs, confirmed on PoB2's calculated enemy, not datamined monster stats. "
+                   "PoB2 applies the player's own penetration, exposure and curses on top; nothing is subtracted here."]
+    warnings = []
+    for key in ENEMY_DEFENCE_INPUTS:
+        entry = target[key]
+        base = "none" if entry["base"] is None else f"{entry['base']:g}"
+        if entry["source"] == "pob2_default":
+            warnings.append(f"Enemy {label[key]} is unknown, so PoB2's default for a level {level} "
+                            f"{target['category']!r} enemy is assumed ({base}).")
+        elif entry["source"] == "saved":
+            warnings.append(f"Enemy {label[key]} keeps the build's saved PoB2 setting ({base}), not a scenario value.")
+        if "override" in entry:
+            warnings.append(f"PoB2 overrides enemy {label[key]} to {entry['override']} from the build, so the base "
+                            f"value {base} does not decide it.")
+    if kept:
+        warnings.append("Other saved enemy settings still apply to this target: " + ", ".join(kept) + ".")
+    return assumptions, warnings
+
+
+def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
+             enemy_defences: dict[str, Any] | None = None) -> dict[str, Any]:
     setting = ENEMY_SETTINGS[enemy]
     assumptions: list[str] = []
     warnings: list[str] = []
     config: dict[str, Any] = {"enemyIsBoss": setting}
+    if enemy_defences is not None:
+        config["enemyLevel"] = enemy_defences["level"]
+        config.update({var: enemy_defences[key] for key, var in ENEMY_DEFENCE_INPUTS.items()
+                       if enemy_defences.get(key) is not None})
     before = client.call("get_stats", build_id=work)["stats"]
     skill = (before.get("offense") or {}).get("main_skill_name") or ""
     if with_bite and skill != "Viper Strike":
@@ -778,6 +869,10 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False) -> 
     stats = client.call("set_config", build_id=work, config=config)["stats"]
     if ((stats.get("offense") or {}).get("enemy") or "None") != setting:
         raise ValueError(f"PoB2 did not accept the enemy setting {setting!r}.")
+    if enemy_defences is not None:
+        kept = sorted(f"{name} = {value}" for name, value in inputs.items()
+                      if (name.startswith("enemy") or name == "deliriousPercentage") and _active_input(value)
+                      and name not in config and name not in ENEMY_DEFENCE_INPUTS.values())
 
     # Flasks and charms come out of the copy: their effects become flask resources or are reported, never kept on.
     flasks_read = client.call("skill_windows", build_id=work, main_only=True, flasks=True).get("flasks") or []
@@ -810,7 +905,13 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False) -> 
     for w in stats.get("warnings") or []:
         warnings.append(f"PoB2: {w}")
 
-    first = client.call("skill_windows", build_id=work)
+    first = client.call("skill_windows", build_id=work, **({"enemy_defences": True} if enemy_defences is not None else {}))
+    target = None
+    if enemy_defences is not None:
+        target = _enemy_target(first.get("enemy_defences"), enemy_defences, setting, inputs)
+        notes, cautions = _target_notes(target, enemy, kept)
+        assumptions.extend(notes)
+        warnings.extend(cautions)
     rows = first.get("rows") or []
     _check_rows(rows, "the main skill and curses")
     main_rows = [r for r in rows if r.get("role") == "main"]
@@ -1090,7 +1191,8 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False) -> 
         if _num(curse_row.get("cooldown")):
             raise ValueError(f"{curse_row.get('skill')} has a cooldown, which the curse fields cannot describe.")
     assumptions.append(f"{skill}: hit is PoB2's damage per completed use with accuracy and the enemy's defences for {enemy} "
-                       f"(PoB2 enemy setting {setting!r}).")
+                       f"(PoB2 enemy setting {setting!r}"
+                       + (f", level {target['level']['value']} target" if target else "") + ").")
 
     by_kind: dict[str, dict[str, Any]] = {}
     for reading in flasks_read:
@@ -1104,7 +1206,16 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False) -> 
             profile[f"{kind}_flask"] = flask
     if not by_kind:
         assumptions.append("No Life or Mana flask is profiled.")
+    if target is not None:
+        # Every reading above came from this copy. Confirm it still describes the same enemy afterwards.
+        last = client.call("skill_windows", build_id=work, main_only=True, enemy_only=True).get("enemy_defences")
+        def bases(t):  # the configured enemy; curses removed above may change what they did to it
+            return {k: (v["base"], v["source"]) if k in ENEMY_DEFENCE_INPUTS else v for k, v in t.items()}
+
+        if bases(_enemy_target(last, enemy_defences, setting, inputs)) != bases(target):
+            raise ValueError("The enemy level or defences changed during measurement, so the readings disagree.")
     return {
+        **({"enemy_target": target} if target is not None else {}),
         "profile": profile,
         "assumptions": list(dict.fromkeys(assumptions)),
         "warnings": list(dict.fromkeys(warnings)),

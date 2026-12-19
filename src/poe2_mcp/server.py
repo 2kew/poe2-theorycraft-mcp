@@ -1350,7 +1350,13 @@ def simulate_encounter(
     kind is mapping, rare, boss, pinnacle or emergency. Optional seconds (max 300), use_flasks, use_curse,
     mana_threshold, life_threshold, incoming_hit (raw physical, default 0), incoming_interval, dodge_chance,
     dodge_seconds. Mapping also takes packs, kills_per_pack and travel_seconds. Probabilities range from 0 to 1.
-    For pinnacle, uber=true uses PoB2 Uber defenses. Boss and pinnacle can specify phases, a list of
+    For pinnacle, uber=true uses PoB2 Uber defenses. For an actual campaign target (boss, rare, mapping,
+    emergency, never pinnacle or uber) enemy_defences takes the enemy's level (required, 1-85) and the known
+    whole-number armour, evasion, fire_resist, cold_resist, lightning_resist and chaos_resist (-100..75).
+    A supplied 0 overrides the build. Omitted values keep saved settings where present, otherwise PoB2's
+    defaults. For example, {"level":1,"armour":3,"fire_resist":0} leaves evasion and other resistances alone.
+    Supply the enemy's own resistances, not values after your penetration. enemy_target reads back what
+    PoB2 applied and where each value came from. Boss and pinnacle can specify phases, a list of
     2-8 objects with life and optional pause_after in seconds. Phase life must sum to target_life.
     Incinerate accepts start_fuel_seconds. Assume full fuel only when the player can prepare it.
     Viper Strike models close-range stabs. Set bite_after_stabs to a positive integer to use a linked
