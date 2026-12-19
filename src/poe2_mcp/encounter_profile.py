@@ -147,6 +147,7 @@ def _refuse_main(row: dict[str, Any], stats: dict[str, Any]) -> None:
 
 _SWORD_SLASH_IDS = ("Melee1HSwordPlayer", "Melee2HSwordPlayer", "MeleeSwordShieldPlayer", "MeleeSwordSwordPlayer")
 _SWORD_SLASH_SETS = ["Strike", "Shockwave", "Blood Wave", "Sand Disk"]
+_PARRY_IDS = frozenset({"ParryPlayer", "ParryDaggerPlayer", "ParrySwordPlayer", "ParrySwordTwoHandPlayer"})
 _BLOODIED_BLADE_ID = "ChannelledBloodiedBladePlayer"
 _BLOODIED_BLADE_SETS = {"Strikes", "Explosion"}
 BLOODIED_BLADE_OMITTED = ("Bloodied Blade's gem describes two slashing Strikes per use, and an extra main hand Hit when "
@@ -206,6 +207,18 @@ def _sword_slash_strike(main_rows: list[dict[str, Any]], group: dict[str, Any]) 
         raise ValueError("Sword Slash repeats, which one hit per use cannot describe.")
     _hand_mean(row, "Sword Slash")
     return row
+
+
+def _is_parry(group: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """Whether PoB2 identifies this weapon-granted group as its own Parry and nothing else."""
+    gems = [g for g in group.get("gems") or [] if g.get("enabled", True)]
+    if len(gems) != 1 or gems[0].get("support") or gems[0].get("name") != "Parry":
+        return False
+    ident = gems[0].get("granted_effect_id")
+    return (ident in _PARRY_IDS and bool(group.get("granted")) and len(rows) == 1
+            and all(r.get("skill") == "Parry" and r.get("measured_skill") == "Parry" and r.get("skill_id") == ident
+                    and r.get("group_source") == "Default Attack" and r.get("stat_set_label") == "Parry"
+                    for r in rows))
 
 
 def _bloodied_blade(parts: dict[str, Any], main_rows: list[dict[str, Any]], contacts: int, *,
@@ -557,11 +570,14 @@ def _cooldown_clock(parts: dict[str, Any], skill: str, *, simple: bool) -> dict[
     return {"action_seconds": 1 / rate, "use_seconds": use_seconds, "cooldown": cooldown, "cast_rate": rate}
 
 
-def _basic_attack(client: Any, work: str, groups: dict, main_group: int) -> tuple[dict[str, Any], dict[str, Any]]:
+def _basic_attack(client: Any, work: str, groups: dict, main_group: int, *,
+                  sword_slash: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """The enabled default attack PoB2 grants for the main skill's weapons, measured on the same copy and enemy.
 
     Returns the engine's basic_attack block and what was read. Refuses anything one cost-free direct hit per attack
-    cannot describe, and any doubt about which attack it is.
+    cannot describe, and any doubt about which attack it is. ``sword_slash`` (Bloodied Blade contacts only) requires
+    PoB2's weapon-granted Sword Slash with its plain Strike selected, reads only that Strike, and sets aside a group
+    on the same weapon set only when PoB2 identifies it as Parry.
     """
     def weapon_for(group):
         return group.get("weapon_set") or group.get("effective_weapon_set")
@@ -579,6 +595,10 @@ def _basic_attack(client: Any, work: str, groups: dict, main_group: int) -> tupl
         if any(r.get("group_source") == "Default Attack" for r in rows):
             found.append((index, group, rows))
     on_set = [f for f in found if weapon_for(f[1]) == weapon]
+    parry = []
+    if sword_slash:
+        parry = [f for f in on_set if _is_parry(f[1], f[2])]
+        on_set = [f for f in on_set if f not in parry]
     if not on_set:
         where = " only on another weapon set; weapon swaps are not simulated" if found else ""
         raise ValueError(f"use_basic_attack needs PoB2's enabled default attack for weapon set {weapon}, found none{where}.")
@@ -589,11 +609,21 @@ def _basic_attack(client: Any, work: str, groups: dict, main_group: int) -> tupl
     gems = [g for g in group.get("gems") or [] if g.get("enabled", True)]
     if len(gems) != 1 or gems[0].get("support"):
         raise ValueError(f"The default attack group {_group_name(group)} must hold only its own attack.")
-    if len(rows) != 1:
+    if sword_slash:
+        try:
+            row = _sword_slash_strike(rows, group)
+        except ValueError as exc:
+            raise ValueError("Bloodied Blade contacts with a basic attack need PoB2's plain weapon-granted Sword Slash "
+                             f"Strike on weapon set {weapon}: {exc}") from None
+        if (gems[0].get("granted_effect_id") != row.get("skill_id") or gems[0].get("stat_set_index") != 1
+                or gems[0].get("stat_set_label") != "Strike" or row.get("stat_set_index") != 1):
+            raise ValueError("PoB2 does not confirm that Sword Slash's selected stat set is its plain Strike.")
+    elif len(rows) != 1:
         raise ValueError(f"{_group_name(group)} has {len(rows)} stat sets ("
                          + ", ".join(str(r.get("stat_set_label")) for r in rows)
                          + "), so which attack is used between casts is ambiguous.")
-    row = rows[0]
+    else:
+        row = rows[0]
     name = row.get("skill")
     if (row.get("role") != "main" or row.get("group") != index or row.get("group_source") != "Default Attack"
             or name != gems[0].get("name") or row.get("measured_skill") != name):
@@ -642,6 +672,10 @@ def _basic_attack(client: Any, work: str, groups: dict, main_group: int) -> tupl
     read = {"group": index, "skill": name, "skill_id": row.get("skill_id"), "source": "Default Attack",
             "weapon_set": weapon, "stat_set_label": row.get("stat_set_label"), "hit_dps": row.get("hit_dps"),
             "uses_per_second": speed, "action_time": action}
+    if sword_slash:
+        read["hands"] = [{k: h.get(k) for k in ("hand", "average_damage", "hit_chance", "speed")}
+                         for h in row.get("hands") or []]
+        read["parry_groups_ignored"] = [{"group": i, "skill_id": rs[0].get("skill_id")} for i, _, rs in parry]
     return basic, read
 
 
@@ -848,6 +882,7 @@ def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool =
     on that copy, checks PoB2's calculated enemy, and adds the readback as "enemy_target". ``with_basic_attack`` also
     reads the weapon's enabled default attack on the same copy, enemy and weapon set as profile "basic_attack".
     ``bloodied_blade_contacts`` (1 to 3) counts that many connected Strikes per press of uncharged Bloodied Blade.
+    Both together need PoB2's plain weapon-granted Sword Slash Strike as the basic attack on the same weapon set.
     """
     if enemy not in ENEMY_SETTINGS:
         raise ValueError(f"enemy must be one of {', '.join(ENEMY_SETTINGS)}, not {enemy!r}.")
@@ -860,8 +895,8 @@ def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool =
     if bloodied_blade_contacts is not None:
         if type(bloodied_blade_contacts) is not int or not 1 <= bloodied_blade_contacts <= 3:
             raise ValueError("bloodied_blade_contacts must be an integer from 1 to 3.")
-        if with_bite or with_basic_attack:
-            raise ValueError("bloodied_blade_contacts cannot be combined with a basic attack or the Viper's Bite rotation.")
+        if with_bite:
+            raise ValueError("bloodied_blade_contacts cannot be combined with the Viper's Bite rotation.")
     if enemy_defences is not None:
         from poe2_mcp.encounter_runner import EnemyDefences
 
@@ -1349,8 +1384,17 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
         if not simple or not parts["hit"] > 0:
             raise ValueError(f"use_basic_attack supports a standalone direct-hit main skill only; {skill} is profiled "
                              "with a debuff, curse, Sigil of Power, channel or poison, or without a hit.")
-        basic, basic_read = _basic_attack(client, work, groups, main_group)
+        basic, basic_read = _basic_attack(client, work, groups, main_group, sword_slash=blade is not None)
         left_out = [name for name in left_out if name != _group_name(groups[basic_read["group"]])]
+        if blade:
+            parried = basic_read["parry_groups_ignored"]
+            warnings.append(
+                "Bloodied Blade with a basic attack: the basic attack is only Sword Slash's plain Strike. Its stances "
+                "(Shockwave, Blood Wave, Sand Disk)" + (" and Parry are" if parried else " are") + " omitted, and "
+                "nothing switches to them on its own. Bloodied Blade presses and Sword Slash attacks each keep their "
+                "own PoB2 time and cost; the contacts count applies to Bloodied Blade presses only.")
+            for p in parried:
+                assumptions.append(f"Group {p['group']} is PoB2's Parry ({p['skill_id']}); it is never used here.")
     if left_out and basic:
         assumptions.append("No direct damage is included from " + ", ".join(left_out) + ".")
 

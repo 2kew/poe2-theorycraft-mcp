@@ -145,6 +145,7 @@ def test_selected_plain_strike_is_the_profiled_hit_and_the_stance_variants_are_l
 @pytest.mark.parametrize("change,match", [
     (dict(selected="Shockwave"), "selected as Shockwave, a stance variant"),
     (dict(selected="Blood Wave"), "selected as Blood Wave"),
+    (dict(charges={"Frenzy": 1}), "still counts charges"),
     (dict(support_count=1), "supports"),
     (dict(repeats=2), "repeats"),
     (dict(shows_average=True), "shows average damage"),  # the generic guards still hold for the Strike
@@ -209,6 +210,7 @@ def test_contacts_multiply_the_averaged_hit_once_per_press_and_keep_cost_and_tim
     (_blade_rows(repeats=2), "it repeats", {}),
     (_blade_rows(mana_leech_rate=0.4), "leeches mana", {}),
     (_blade_rows(dot_dps=1.0), "damage over time", {}),
+    (_blade_rows(dot_dps=0.00001), "it deals damage over time", {}),
     (_blade_rows(impale_dps=1.0), "Impale", {}),
     (_blade_rows(charges={"Frenzy": 1}), "charges", {}),
     (_blade_rows(double_hits=True), "combines or doubles", {}),
@@ -244,11 +246,10 @@ def test_contacts_argument_is_strict(value: Any) -> None:
         _measure(_blade(), bloodied_blade_contacts=value)
 
 
-def test_contacts_need_bloodied_blade_and_no_other_rotation() -> None:
+def test_contacts_need_bloodied_blade_and_cannot_use_bite() -> None:
     _refused(_slash(), "requires Bloodied Blade", bloodied_blade_contacts=2)
-    for kw in (dict(with_basic_attack=True), dict(with_bite=True)):
-        with pytest.raises(ValueError, match="cannot be combined"):
-            _measure(_blade(), bloodied_blade_contacts=2, **kw)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        _measure(_blade(), bloodied_blade_contacts=2, with_bite=True)
 
 
 def test_scenario_option_is_strict_and_absent_from_the_echo_when_omitted() -> None:
@@ -259,9 +260,9 @@ def test_scenario_option_is_strict_and_absent_from_the_echo_when_omitted() -> No
     for bad in (0, 4, True, 2.0, "2"):
         with pytest.raises(ValueError):
             scenario_inputs({**base, "bloodied_blade_contacts": bad})
-    for other in ({"use_basic_attack": True}, {"bite_after_stabs": 2}):
-        with pytest.raises(ValueError, match="bloodied_blade_contacts cannot be combined"):
-            scenario_inputs({**base, "bloodied_blade_contacts": 2, **other})
+    assert scenario_inputs(dict(base, bloodied_blade_contacts=2, use_basic_attack=True))["use_basic_attack"]
+    with pytest.raises(ValueError, match="bloodied_blade_contacts cannot be combined"):
+        scenario_inputs(dict(base, bloodied_blade_contacts=2, bite_after_stabs=2))
 
 
 def _fixture(hit: float) -> dict[str, Any]:
@@ -312,7 +313,65 @@ def test_engine_counts_one_grouped_hit_per_completed_press() -> None:
     assert two["elapsed_seconds"] == one["elapsed_seconds"]
 
 
+def test_pacing_alternatives_keep_starts_and_real_cooldown(monkeypatch):
+    def measured(client, build_id, **kwargs):
+        p = dict(_fixture(12), cooldown=2)
+        if kwargs.get("with_basic_attack"):
+            p["basic_attack"] = dict(skill="Sword Slash", hit=7, action_seconds=0.5, mana_leech=0, life_leech=0)
+        return dict(profile=p, measured={"bloodied_blade": {"contacts": 3}})
+
+    monkeypatch.setattr(ep, "measure_profile", measured)
+    main = dict(target_life=1e5, seconds=35, active_seconds=4, period_seconds=4,
+                start_life=35, start_mana=1, bloodied_blade_contacts=3)
+    both = dict(main, use_basic_attack=True)
+    paced = forecast(None, "b", dict(both, pace_main_by_mana=True), trials=2)
+    assert paced["start_resources"]["life"] == 35
+    assert paced["alternatives"]["without_basic_attack"] == forecast(None, "b", main, trials=2)["prediction"]
+    assert paced["alternatives"]["without_pacing"] == forecast(None, "b", both, trials=2)["prediction"]
+    assert paced["prediction"]["main_spacing_seconds"] == pytest.approx(9 / 2.2)
+    assert paced["profile"]["cooldown"] == 2
+
+
+@pytest.mark.parametrize("bad", [1, "true", None, 1.0])
+def test_pacing_requires_a_boolean_and_a_basic_attack(bad):
+    base = dict(target_life=500)
+    with pytest.raises(ValueError, match="pace_main_by_mana"):
+        scenario_inputs(dict(base, use_basic_attack=True, pace_main_by_mana=bad))
+    with pytest.raises(ValueError, match="requires use_basic_attack"):
+        scenario_inputs(dict(base, pace_main_by_mana=True))
+    assert scenario_inputs(base) == scenario_inputs(dict(base, pace_main_by_mana=False))
+
+
 # ----- real PoB2 ------------------------------------------------------------------
+
+
+def test_live_mana_paced_slashes_keep_the_real_cooldown_and_reproduce_both_alternatives(pob):
+    client, ids = pob
+    bid = ids["blade2"]
+    one = dict(target_life=10000, seconds=30, bloodied_blade_contacts=3, start_life=40,
+               incoming_hit=4, incoming_interval=2, dodge_chance=0.45)
+    both = dict(one, use_basic_attack=True)
+    settings = dict(both, pace_main_by_mana=True)
+    kw = dict(trials=3, seed=6, trace_limit=100)
+    before = _snapshot(client, bid)
+    result = forecast(client, bid, settings, **kw)
+    ordinary = forecast(client, bid, both, **kw)
+    alone = forecast(client, bid, one, **kw)
+    assert result["profile"] == ordinary["profile"]
+    assert result["profile"]["cooldown"] == alone["profile"]["cooldown"] == 0
+    assert result["alternatives"]["without_pacing"] == ordinary["prediction"]
+    assert result["alternatives"]["without_basic_attack"] == alone["prediction"]
+    assert result["prediction"]["basic_attack"]["skill"] == "Sword Slash"
+    assert result["prediction"]["basic_attack"]["uses"] > 0
+    assert result["prediction"]["main_uses"] < ordinary["prediction"]["main_uses"]
+    spacing = result["profile"]["mana_cost"] / result["profile"]["mana_regen"]
+    assert result["prediction"]["main_spacing_seconds"] == pytest.approx(spacing)
+    assert "main_spacing_seconds" not in ordinary["prediction"]
+    assert "without_pacing" not in ordinary["alternatives"]
+    assert result["example"]["start_life"] == 40
+    times = [e["t"] for e in result["example"]["trace"] if e["event"] == "main"]
+    assert len(times) >= 2 and all(b - a >= spacing - 1e-5 for a, b in zip(times, times[1:]))
+    assert _snapshot(client, bid) == before
 
 
 @pytest.fixture(scope="module")

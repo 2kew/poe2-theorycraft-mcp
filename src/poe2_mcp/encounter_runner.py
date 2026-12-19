@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from poe2_mcp.encounter import LIFE_MARGIN, START_RESOURCE_FIELDS
+
 
 class Inputs(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
     """Keep unknown fields and accidental strings out of the simulation."""
@@ -298,12 +300,13 @@ class Scenario(Inputs):
     sigil_swap_seconds: Annotated[float, Field(gt=0, le=10)] | None = None
     life_threshold: Probability = 0.55
     mana_threshold: Probability = 0.35
-    start_life: Positive | None = None
+    start_life: Annotated[float, Field(ge=LIFE_MARGIN, le=1e15)] | None = None
     start_mana: Amount | None = None
     start_fuel_seconds: Annotated[float, Field(ge=0, le=60)] | None = None
     phases: list[Phase] | None = Field(default=None, min_length=2, max_length=8)
     enemy_defences: EnemyDefences | None = None
     use_basic_attack: bool = False
+    pace_main_by_mana: bool = False
     # Hypothesis: connected Strikes per tap of uncharged Bloodied Blade (2 Strikes, plus a main hand Hit if dual wielding).
     bloodied_blade_contacts: Annotated[int, Field(ge=1, le=3)] | None = None
 
@@ -311,8 +314,10 @@ class Scenario(Inputs):
     def check_timing(self):
         if self.use_basic_attack and self.bite_after_stabs:
             raise ValueError("use_basic_attack cannot be combined with bite_after_stabs.")
-        if self.bloodied_blade_contacts is not None and (self.use_basic_attack or self.bite_after_stabs):
-            raise ValueError("bloodied_blade_contacts cannot be combined with use_basic_attack or bite_after_stabs.")
+        if self.bloodied_blade_contacts is not None and self.bite_after_stabs:
+            raise ValueError("bloodied_blade_contacts cannot be combined with bite_after_stabs.")
+        if self.pace_main_by_mana and not self.use_basic_attack:
+            raise ValueError("pace_main_by_mana requires use_basic_attack.")
         if self.enemy_defences is not None and self.kind == "pinnacle":
             raise ValueError("enemy_defences describes campaign bosses, rares, mapping packs and emergencies. "
                              "Pinnacle and uber fights use PoB2's own presets.")
@@ -347,8 +352,6 @@ PRESETS = {
 
 
 def scenario_inputs(scenario: dict) -> dict:
-    from poe2_mcp.encounter import START_RESOURCE_FIELDS
-
     if not isinstance(scenario, dict):
         raise ValueError("Provide an encounter object with kind and target_life.")
     kind = scenario.get("kind", "boss")
@@ -367,6 +370,8 @@ def scenario_inputs(scenario: dict) -> dict:
         del inputs["enemy_defences"]  # absent: the scenario echo keeps its earlier shape
     if not inputs["use_basic_attack"]:
         del inputs["use_basic_attack"]  # off: the echo and the engine call keep their earlier shape
+    if not inputs["pace_main_by_mana"]:
+        del inputs["pace_main_by_mana"]
     if inputs["bloodied_blade_contacts"] is None:
         del inputs["bloodied_blade_contacts"]  # absent: Bloodied Blade keeps its one averaged hit per use
     return inputs
@@ -400,6 +405,9 @@ def _summary(rows):
            if "sigil_casts" in rows[0] else {}),
         **({"fuel_wait_seconds": round(mean(row["fuel_wait_seconds"] for row in rows), 4)}
            if "fuel_wait_seconds" in rows[0] else {}),
+        **({"pace_wait_seconds": round(mean(row["pace_wait_seconds"] for row in rows), 4),
+            "main_spacing_seconds": rows[0]["mana_pacing"]["spacing_seconds"]}
+           if "pace_wait_seconds" in rows[0] else {}),
         **({"basic_attack": {
             "skill": rows[0]["basic_attack_skill"],
             **{key: round(mean(row["basic_attack_" + key] for row in rows), 4)
@@ -456,6 +464,9 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
     profile = Profile.model_validate({**measurement["profile"], **overrides, "combo": combo}).model_dump(exclude_none=True)
     if basic and not profile.get("basic_attack"):
         raise ValueError("The measurement did not supply the requested basic attack.")
+    paced = inputs.get("pace_main_by_mana", False)
+    if paced and (profile["mana_cost"] <= 0 or profile["mana_regen"] <= 0):
+        raise ValueError("pace_main_by_mana requires a positive main mana cost and passive mana regeneration.")
     if not basic:
         profile.pop("basic_attack", None)  # never read unless the scenario opts in
     if inputs["incoming_hit"] and not profile["phys_max_hit"]:
@@ -524,16 +535,28 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
                         "curse or Sigil of Power refuels it. Check the player's other mana spenders before comparing kill times.")
     alternatives = {}
     if basic:
-        if not any(r["basic_attack_uses"] for r in rows):
+        finished = any(r["basic_attack_uses"] for r in rows)
+        if paced:
+            warnings.append("The player deliberately spaces main uses by at least "
+                            f"{profile['mana_cost'] / profile['mana_regen']:.4g} seconds based on passive mana "
+                            "recovery. This is a player choice, independent of the skill cooldown.")
+            if not finished:
+                warnings.append("No basic attack finished under this pacing policy.")
+        elif not finished:
             warnings.append("No basic attack finished. It is used only while the main skill waits for mana or its "
                             "cooldown, and only when it fits the attack window.")
-        warnings.append("The basic attack fills mana and cooldown waits only. It is not used for movement, "
-                        "positioning or weapon swaps, and nothing checks that the player would press it.")
+        if not paced:
+            warnings.append("The basic attack fills mana and cooldown waits only. It is not used for movement, "
+                            "positioning or weapon swaps, and nothing checks that the player would press it.")
     if inputs["bite_after_stabs"] and not any(r["poison"]["bite"]["uses"] for r in rows):
         warnings.append("No Viper's Bite finished. Check attack windows, resource costs and poison expiry.")
     if compare:
         if basic:
-            alternatives["without_basic_attack"] = _summary(runs({**inputs, "use_basic_attack": False}))
+            unpaced = dict(inputs)
+            unpaced.pop("pace_main_by_mana", None)
+            if paced:
+                alternatives["without_pacing"] = _summary(runs(unpaced))
+            alternatives["without_basic_attack"] = _summary(runs({**unpaced, "use_basic_attack": False}))
         if inputs["bite_after_stabs"]:
             alternatives["without_bite"] = _summary(runs({**inputs, "bite_after_stabs": 0, "bite_conversion": "all"}))
         for name, key, present in (
@@ -547,6 +570,7 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
         "ok": True, "source": "pob2_simulation", "gameplay_accuracy": None,
         "enemy": enemy, **({"enemy_target": measurement["enemy_target"]} if target else {}),
         "scenario": inputs, "profile": profile, "overrides": sorted(overrides),
+        **({"start_resources": rows[0]["start_resources"]} if "start_resources" in rows[0] else {}),
         "seed": seed, "trials": trials, "prediction": _summary(rows), "alternatives": alternatives,
         "measured": measurement.get("measured", {}),
         "assumptions": [*measurement.get("assumptions", []), *rows[0]["assumptions"],

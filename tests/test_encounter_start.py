@@ -100,7 +100,7 @@ def test_full_values_given_explicitly_match_default_numbers():
     ("start_life", 0), ("start_life", 0.0), ("start_life", -1.0), ("start_life", 1000.0001), ("start_life", True),
     ("start_life", "500"), ("start_life", math.nan), ("start_life", math.inf), ("start_life", [500]),
     ("start_mana", -0.1), ("start_mana", 100.5), ("start_mana", False), ("start_mana", math.inf),
-    ("start_mana", math.nan), ("start_mana", "10"), ("start_life", 10**400),
+    ("start_mana", math.nan), ("start_mana", "10"), ("start_life", 10**400), ("start_life", 1e-9),
 ])
 def test_invalid_values_are_refused_not_clamped(key, value):
     with pytest.raises(ValueError, match=key):
@@ -113,6 +113,10 @@ def test_zero_max_life_refuses_any_start_life():
 
 
 def test_bounds_accepted_exactly():
+    tiny = simulate(profile(), scenario(start_life=1e-6, target_life=100))
+    assert tiny["start_life"] == 1e-6 and tiny["outcome"] == "kill"
+    with pytest.raises(ValueError, match=r"got 1000\.0001"):
+        simulate(profile(), scenario(start_life=1000.0001))
     r = simulate(profile(), scenario(start_life=1000, start_mana=0))
     assert r["start_life"] == 1000.0 and r["start_mana"] == 0.0
     r = simulate(profile(mana=0.0), scenario(start_mana=0.0))
@@ -274,6 +278,8 @@ def test_start_above_threshold_but_unable_to_pay_drinks_before_first_attack():
     assert events(r, "mana_flask")[0]["t"] == 0
     assert r["mana_flask_charges"] == 0 and r["mana_flask_uses"] == 1
     assert r["outcome"] == "kill" and r["end_mana"] == 25
+    disabled = simulate(p, dict(s, use_flasks=False))
+    assert disabled["mana_flask_uses"] == 0 and disabled["stall_reason"] == "mana"
 
 
 def test_flask_charges_and_maxima_untouched():
@@ -293,7 +299,7 @@ def test_deterministic():
 
 
 @pytest.mark.parametrize("key,bad", [
-    ("start_life", 0), ("start_life", False), ("start_life", "5"),
+    ("start_life", 0), ("start_life", False), ("start_life", "5"), ("start_life", 1e-9), ("start_life", 10**400),
     ("start_mana", -1), ("start_mana", True), ("start_mana", math.inf),
 ])
 def test_bad_start_is_refused_before_measurement(key, bad):
@@ -318,6 +324,8 @@ def test_live_start_uses_measured_pools_and_leaves_the_source_unchanged():
         assert low["scenario"]["start_life"] == low["example"]["start_life"] == 40
         assert low["scenario"]["start_mana"] == low["example"]["trace"][0]["mana"] == 0
         assert low["example"]["start_resources"]["max_life"] == full["profile"]["life"]
+        assert low["start_resources"] == low["example"]["start_resources"]
+        assert "start_resources" not in full
         assert low["prediction"]["mana_wait_seconds"] > 0
         for pool in ("life", "mana"):
             key = "start_" + pool

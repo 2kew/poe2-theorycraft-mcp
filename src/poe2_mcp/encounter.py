@@ -31,6 +31,7 @@ from typing import Any
 __all__ = [
     "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "ES_RECHARGE_ASSUMPTIONS", "POISON_ASSUMPTIONS", "BITE_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
     "BASIC_ATTACK_ASSUMPTIONS", "BASIC_ATTACK_FIELDS", "START_RESOURCE_ASSUMPTIONS", "START_RESOURCE_FIELDS", "MODEL",
+    "PACE_ASSUMPTIONS", "PACE_TIME_FIELD",
 ]
 
 MODEL = "abstract_encounter_v1"
@@ -73,12 +74,18 @@ _TIME_BUCKETS = (
     "stalled",
     "basic_attack",  # appended last so earlier fields keep their order; zero unless use_basic_attack is on
 )
-TIME_FIELDS = tuple(f"{b}_seconds" for b in _TIME_BUCKETS)  # these always sum to elapsed_seconds
+TIME_FIELDS = tuple(f"{b}_seconds" for b in _TIME_BUCKETS)  # sum to elapsed_seconds (plus pace_wait_seconds if paced)
 BASIC_ATTACK_FIELDS = frozenset({"skill", "hit", "action_seconds", "mana_leech", "life_leech"})
 BASIC_ATTACK_EXCLUDED = ("combo", "poison", "sigil", "curse", "channel")  # profile blocks refused with a basic attack
 
-_REASON_ORDER = ("mana", "life", "fuel", "cooldown", "window", "dodge", "no_damage")
+# "pace" (voluntary mana pacing, opt-in) is last so an equal real mana or cooldown block names the wait instead.
+_REASON_ORDER = ("mana", "life", "fuel", "cooldown", "window", "dodge", "no_damage", "pace")
+# Pacing idle has its own bucket outside _TIME_BUCKETS: it is reported as PACE_TIME_FIELD only when pacing is on, so
+# TIME_FIELDS + pace_wait_seconds sum to elapsed_seconds then, and the disabled output keeps its exact shape.
+_PACE_BUCKET = "pace_wait"
+PACE_TIME_FIELD = f"{_PACE_BUCKET}_seconds"
 _REASON_BUCKET = {
+    "pace": _PACE_BUCKET,
     "mana": "mana_wait",
     "life": "life_wait",
     "cooldown": "cooldown_wait",
@@ -282,6 +289,31 @@ BASIC_ATTACK_ASSUMPTIONS = (
     "are refused with a basic attack.",
 )
 
+_PACED_BASIC_ASSUMPTIONS = (
+    BASIC_ATTACK_ASSUMPTIONS[0],
+    "After checking flasks, the player prioritizes the main skill. Mana, cooldown and voluntary pacing waits "
+    "can trigger a basic attack. A life cost or movement window alone cannot.",
+    *BASIC_ATTACK_ASSUMPTIONS[2:],
+)
+PACE_ASSUMPTIONS = (
+    "Mana pacing (opt-in with pace_main_by_mana, needs use_basic_attack): the player deliberately starts the main "
+    "skill at most once every spacing seconds, where spacing = main mana_cost / passive mana_regen. It is a "
+    "voluntary floor on the gap between main starts, not a cooldown: the real cooldown, mana and life costs are "
+    "unchanged and still apply, and the floor can only delay a main start, never make one earlier.",
+    "The first main use is not delayed. The spacing is measured from the start of each main use (a use cancelled by "
+    "a kill still counts) and the timer keeps running through kills, travel, phase breaks and pauses; nothing "
+    "resets it.",
+    "While pacing holds the main skill the basic attack is used whenever it fits the movement window and does not "
+    "overlap a planned dodge, exactly as for a mana or cooldown block; a committed swing can push the main start "
+    "past the floor. Only when the basic attack cannot fit does the player idle: that time is pace_wait_seconds "
+    "(outside TIME_FIELDS, which plus pace_wait_seconds sum to elapsed_seconds), never mana or cooldown wait. "
+    "When a real mana, cooldown or other block clears no earlier than the floor, the wait is named after that "
+    "block instead.",
+    "The spacing uses only the profile's passive mana_regen: flask recovery, main or basic attack leech, kill "
+    "rewards and any regeneration change during the fight are ignored, and it is not an optimised rotation. The "
+    "player is assumed to follow it exactly; human timing error and reaction delay are not modelled.",
+)
+
 START_RESOURCE_FIELDS = ("start_life", "start_mana")  # optional scenario keys, absolute points at first control
 START_RESOURCE_ASSUMPTIONS = (
     "start_life and start_mana are absolute life and mana when the player first has control (for example when the "
@@ -316,11 +348,12 @@ def _start_resource(s: dict[str, Any], key: str, maximum: float, *, zero_ok: boo
         raise ValueError(f"{key} exceeds the supported range") from None
     if not math.isfinite(v):
         raise ValueError(f"{key} must be finite")
-    low_ok = v >= 0 if zero_ok else v > 0
-    if not low_ok or v > maximum:
-        bound = "0 <=" if zero_ok else "0 <"
-        raise ValueError(f"{key} must satisfy {bound} {key} <= maximum {key.split('_')[1]} ({maximum:g}), got {v:g}")
-    return v
+    # Six-decimal reporting must never turn a valid living start into zero.
+    minimum = 0.0 if zero_ok else LIFE_MARGIN
+    if v < minimum or v > maximum:
+        raise ValueError(f"{key} must satisfy {minimum:g} <= {key} <= maximum {key.split('_')[1]} "
+                         f"({maximum!r}), got {v!r}")
+    return v or 0.0
 
 
 def _es_recharge_spec(raw: Any, max_es: float) -> dict[str, float] | None:
@@ -681,6 +714,10 @@ class _Encounter:
         self.basic = self._basic_attack_spec(p, s)  # None unless use_basic_attack is on
         self.basic_uses = self.basic_started = self.basic_cancelled = 0
         self.basic_damage = self.basic_mana_leech = self.basic_life_leech = 0.0
+        self.pace = self._pace_spec(p, s)  # None unless pace_main_by_mana is on
+        self.pace_ready = -math.inf  # earliest next main start allowed by voluntary pacing; never reset
+        self.pace_held = False  # pacing has held the main skill since its last start
+        self.pace_delayed_starts = self.pace_basic_started = self.pace_basic_only = 0
         self.kill_charges = self.kind not in NO_ADD_KINDS
         self.kill_tol = 1e-9 * max(1.0, self.target_life)
         raw_phases = s.get("phases") if self.kind in NO_ADD_KINDS else None
@@ -765,6 +802,7 @@ class _Encounter:
 
         # Counters.
         self.time = {b: 0.0 for b in _TIME_BUCKETS}
+        self.time[_PACE_BUCKET] = 0.0  # stays 0 and is never reported unless pacing is on
         self.damage = self.hit_damage = self.dot_damage = self.overkill = 0.0
         self.main_uses = self.main_started = self.builder_uses = self.builder_whiffs = 0
         self.charged_uses = self.shocks_applied = self.curse_casts = self.cancelled = 0
@@ -856,6 +894,30 @@ class _Encounter:
             "mana_leech": mana_leech,
             "life_leech": life_leech,
         }
+
+    def _pace_spec(self, p: dict[str, Any], s: dict[str, Any]) -> dict[str, float] | None:
+        """Validate opt-in voluntary mana pacing; read nothing else unless scenario pace_main_by_mana is true."""
+        use = s.get("pace_main_by_mana", False)
+        if not isinstance(use, bool):
+            raise ValueError("pace_main_by_mana must be true or false")
+        if not use:
+            return None
+        if self.basic is None:
+            raise ValueError("pace_main_by_mana needs use_basic_attack true with a valid profile basic_attack")
+        cost, regen = p["mana_cost"], p["mana_regen"]
+        try:
+            cost, regen = float(cost), float(regen)
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError("pace_main_by_mana needs finite main mana_cost and mana_regen") from None
+        if not (math.isfinite(cost) and cost > 0):
+            raise ValueError("pace_main_by_mana needs a main skill with a positive finite mana_cost")
+        if not (math.isfinite(regen) and regen > 0):
+            raise ValueError("pace_main_by_mana needs positive finite passive mana_regen")
+        spacing = cost / regen
+        if not (math.isfinite(spacing) and spacing > 0):
+            raise ValueError(f"pace_main_by_mana spacing (mana_cost / mana_regen = {cost:g} / {regen:g}) "
+                             "is not a finite positive number of seconds")
+        return {"spacing": spacing, "mana_cost": cost, "mana_regen": regen}
 
     def _bite_spec(self, b: dict[str, Any]) -> dict[str, Any]:
         def real(d: dict[str, Any], key: str, lo: float, hi: float, required: bool = False) -> float:
@@ -1509,6 +1571,8 @@ class _Encounter:
         out: dict[str, float] = {}
         if act.kind == "main" and self.cooldown_ready > t + EPS:
             out["cooldown"] = self.cooldown_ready
+        if act.kind == "main" and self.pace and self.pace_ready > t + EPS:
+            out["pace"] = self.pace_ready
         if act.kind == "sigil":
             while self.sigil_recharges and self.sigil_recharges[0] <= t + EPS:
                 self.sigil_recharges.pop(0)
@@ -1578,6 +1642,11 @@ class _Encounter:
             self.main_started += 1
             if self.cooldown > 0:
                 self.cooldown_ready = self.t + self.cooldown
+            if self.pace:
+                if self.pace_held:
+                    self.pace_delayed_starts += 1
+                self.pace_held = False
+                self.pace_ready = self.t + self.pace["spacing"]
             if self.channel:
                 if not self._continuing():
                     self.channel_start = self.t
@@ -1981,9 +2050,17 @@ class _Encounter:
             act, blockers, wake = self._choose()
             if act is not None:
                 self._perform(act)
-            elif self.basic and ("mana" in blockers or "cooldown" in blockers):
+            elif self.basic and ("mana" in blockers or "cooldown" in blockers or "pace" in blockers):
+                real_block = "mana" in blockers or "cooldown" in blockers
+                # A swing started during a real cooldown can finish after the pacing timer.
+                # Count a delay only if we actually passed up an otherwise ready main.
+                if "pace" in blockers and len(blockers) == 1:
+                    self.pace_held = True
                 basic_blockers = self._basic_blockers()
                 if not basic_blockers:
+                    if "pace" in blockers:
+                        self.pace_basic_started += 1
+                        self.pace_basic_only += not real_block  # would not swing without the voluntary floor
                     self._perform_basic()
                 else:
                     # Wake for whichever comes first: the main skill or room for a basic attack.
@@ -2130,8 +2207,9 @@ class _Encounter:
             + (list(POISON_ASSUMPTIONS) if self.poison else [])
             + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else [])
             + (list(BITE_ASSUMPTIONS) if self.bite else [])
-            + (list(BASIC_ATTACK_ASSUMPTIONS) if self.basic else [])
-            + (list(START_RESOURCE_ASSUMPTIONS) if self.start_overridden else []),
+            + (list(_PACED_BASIC_ASSUMPTIONS if self.pace else BASIC_ATTACK_ASSUMPTIONS) if self.basic else [])
+            + (list(START_RESOURCE_ASSUMPTIONS) if self.start_overridden else [])
+            + (list(PACE_ASSUMPTIONS) if self.pace else []),
         }
         if self.start_overridden:
             out.update({
@@ -2160,6 +2238,29 @@ class _Encounter:
                 "basic_attack_mana_leech_gained": r6(self.basic_mana_leech),
                 "basic_attack_life_leech_gained": r6(self.basic_life_leech),
             })
+        if self.pace:
+            waited = r6(self.time[_PACE_BUCKET])
+            out[PACE_TIME_FIELD] = waited
+            out["mana_pacing"] = {
+                "enabled": True,
+                "spacing_seconds": r6(self.pace["spacing"]),
+                "spacing_basis": "main mana_cost / passive mana_regen",
+                "mana_cost": r6(self.pace["mana_cost"]),
+                "mana_regen": r6(self.pace["mana_regen"]),
+                "initial_delay_seconds": 0.0,
+                "timer": "from each main start; never reset by kills, travel or phase breaks",
+                "pace_wait_seconds": waited,
+                "main_starts_delayed": self.pace_delayed_starts,
+                "delay_basis": "Main starts after a decision where pacing alone prevented the main skill.",
+                "basic_attacks_started_while_paced": self.pace_basic_started,
+                "basic_attacks_started_only_for_pacing": self.pace_basic_only,
+                "next_main_allowed_seconds": r6(self.pace_ready) if math.isfinite(self.pace_ready) else None,
+                "basic_attack_swings_when": "the main skill is held by pacing, mana or cooldown and the swing "
+                                            "fits the movement window without overlapping a planned dodge",
+                "time_reconciliation": "TIME_FIELDS plus pace_wait_seconds sum to elapsed_seconds",
+                "omitted": ["flask_recovery", "main_and_basic_leech", "kill_rewards", "regeneration_changes",
+                            "rotation_optimisation", "human_timing_error"],
+            }
         if self.es_recharge is not None:
             out["energy_shield_recharged"] = r6(self.es_recharged)
             out["es_recharge"] = {
