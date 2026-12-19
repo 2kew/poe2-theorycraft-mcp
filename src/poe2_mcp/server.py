@@ -963,7 +963,8 @@ def draft_stage(
     for the next ones, so that the passive tree grows instead of starting over. `level` is the level the stage ends at.
     `price`: 'cheap', 'medium' or 'expensive'. Returns the live build_id, a grade, what is still wrong, and `guide_stage`,
     the filled-in entry for the guide's `stages`. The result is an ordinary build: improve it with the other tools.
-    It takes about a minute."""
+    When `defensive_swap` is present, explain the before/after damage, evasion, hit limits and mana budget. The selected
+    gear needs a full Energy Shield for those hit limits. Allow time to recharge between hits. Drafting takes a few minutes."""
     with _conn() as conn:
         return drafting.draft_stage(
             get_pob_client(), conn, main_skill, level, class_name=class_name, ascendancy=ascendancy, from_build_id=from_build_id,

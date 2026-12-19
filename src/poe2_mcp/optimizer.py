@@ -266,6 +266,7 @@ def optimize_supports(
     progression_profile: str | None = None,
     max_mana_cost: float | None = None,
     include_lineage: bool = False,
+    exclude_supports: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Evaluate compatible support gems in live PoB2 and optionally build a multi-support link.
 
@@ -352,7 +353,7 @@ def optimize_supports(
         tier_excluded=tier_excluded,
     )
     conflicts = _support_conflicts(client, conn, build_id, active_names, [*candidates, *[g["name"] for g in socketed if g.get("name")]])
-    candidates = [name for name in candidates if name not in conflicts]
+    candidates = [name for name in candidates if name not in conflicts and name not in exclude_supports]
     for g in socketed:
         if g.get("name") in conflicts:
             warnings.append(f"Socketed now: {conflicts[g['name']]}")
@@ -500,7 +501,7 @@ def optimize_supports(
                 )
                 # The fill takes candidates of its own, so the ones that work against the skill are left out here too.
                 fill_conflicts = _support_conflicts(client, conn, build_id, active_names, [n for n in step_cands if n not in conflicts])
-                step_cands = [n for n in step_cands if n not in conflicts and n not in fill_conflicts]
+                step_cands = [n for n in step_cands if n not in conflicts and n not in fill_conflicts and n not in exclude_supports]
                 conflicts.update(fill_conflicts)
                 if not step_cands:
                     fill_stop_reason = "No compatible support is left."

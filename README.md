@@ -73,6 +73,14 @@ If PoB reports negative Spirit after a refresh, compare its quest reward setting
 
 PoB2's **Import/Export → Character Import** lets you load **Passive Tree and Jewels** and **Items and Skills**. Save the build in your usual PoB2 window. Run `poe2-tc saves` and `poe2-tc simulate-save "BuildName"` or use `list_saved_builds` and `simulate_saved_build`. These commands reread the local XML on every request. The modification time tells you which snapshot was used. Set `POE2_BUILDS_DIR` for a custom Builds folder.
 
+## Check whether a build survives a hit
+
+Try asking **“Draft Charged Slash for a level 88 Duelist, Master at Arms, on a medium budget. Continue it to 95 on an expensive budget. Show the biggest physical hit I can take, damage and mana per second at each step.”**
+
+For a level 80+ attack draft that misses its stage's single-hit target, `draft_stage` can try a Life and Energy Shield setup on a copy. It keeps the weapons and skips builds with retained uniques. The alternative needs enough mana for the first attack and enough recovery to keep attacking, capped elemental resistances, and the stage's minimum damage and hit limits. The budgets describe item rolls. Check trade prices before buying.
+
+When the alternative passes, `defensive_swap` shows both sets of PoB2 numbers. Compare evasion as well as damage. The hit limit assumes a full shield and mana pool. Patient Barrier delays recharge, so a second hit can be lethal. Mana figures cover repeated uses of the main skill. Leave extra for curses and other active skills.
+
 ## For developers
 
 `python scripts/setup.py --dev` also installs the test tools.

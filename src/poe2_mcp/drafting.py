@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation, upgrades
+from poe2_mcp import damage_coverage, db, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation, safety, upgrades
 from poe2_mcp.pob_client import PoB2Client
 
 _SUPPORT_SOCKETS = {"campaign_early": 2, "campaign_late": 3, "early_maps": 4, "endgame": 5, "pinnacle": 5}
@@ -206,6 +206,11 @@ def _second_weapon(client: PoB2Client, conn: sqlite3.Connection, build_id: str, 
     return True
 
 
+# Ordinary guide damage assumes no flask use. A charge-consuming support can
+# inflate it for the first few attacks and leave an empty link on a long boss.
+_FLASK_SUPPORTS = frozenset({"Ambrosia I", "Ambrosia II", "Concoct I", "Concoct II"})
+
+
 def _link(
     client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: str, index: int, level: int, stage: str, *, extra: bool = False
 ) -> list[str]:
@@ -213,7 +218,8 @@ def _link(
     _set_skill(client, build_id, index, [skill], level)
     profile = profiles.campaign_state(level)[0] if level < 65 else None
     found = optimizer.optimize_supports(
-        client, conn, build_id, group_index=index, top_n=30, max_candidates=40 if extra else 90, fill_slots=_SUPPORT_SOCKETS[stage], progression_profile=profile
+        client, conn, build_id, group_index=index, top_n=30, max_candidates=40 if extra else 90, fill_slots=_SUPPORT_SOCKETS[stage], progression_profile=profile,
+        exclude_supports=_FLASK_SUPPORTS,
     )
     supports = [r["name"] for r in found.get("recommended_added_links") or []]
     # Where PoB2 measures no gain, a support whose damage it does not count is still better than an empty socket.
@@ -293,7 +299,7 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
     options = optimizer._filter_compatible_supports(conn, [skill], {s.lower() for s in supports}, {s.lower() for s in kept}, True, None, tier)
     lineage, blocked = optimizer._lineage_supports(conn), optimizer.load_usage_limits(conn)
     exact = optimizer._exact_link_sizes(conn)
-    options = [o for o in options if not o.startswith("Lifetap") and o.lower() not in lineage and o.lower() not in blocked and o.lower() not in exact]
+    options = [o for o in options if o not in _FLASK_SUPPORTS and not o.startswith("Lifetap") and o.lower() not in lineage and o.lower() not in blocked and o.lower() not in exact]
     rows = client.call("eval_supports", build_id=build_id, group_index=index, candidates=options, replace_index=weakest["gem_index"])["results"]
     rows = [r for r in rows if float(r.get("delta_life_cost") or 0) < 1]  # paying with Life instead is not a solution for a player who dies
     if not rows:
@@ -585,7 +591,7 @@ def _guide_stage(
     skills = [{"label": name, "gems": [name, *supports], "role": "Main", "weapon_set": "Both"}]
     if any(s.startswith("Concentrated Area") for s in supports):
         skills[0]["notes"] = "Concentrated Area is for bosses: it makes the area smaller. If packs survive at the edges while mapping, take it out."
-    skills += [{"label": a["skill"], "gems": [a["skill"]], "role": a.get("role", "Buff"), "weapon_set": "Both", "spirit_cost": a["spirit"], "notes": a["note"]} for a in auras]
+    skills += [{"label": a["skill"], "gems": [a["skill"], *a.get("supports", [])], "role": a.get("role", "Buff"), "weapon_set": "Both", "spirit_cost": a["spirit"], "notes": a["note"]} for a in auras]
     skills += [{"label": g["skill"], "gems": [g["skill"], *g.get("linked", [])], "role": "Buff", "weapon_set": "Both", "notes": f"<replace: when to press it, or that it works on its own. {g['what_it_does']}>"} for g in granted]
     boss = str(offence.get("enemy") or "None")
     enemy = {"None": "an ordinary monster of this level", "Boss": "a map boss", "Pinnacle": "a pinnacle boss", "Uber": "an uber pinnacle boss"}.get(boss, boss)
@@ -992,6 +998,16 @@ def draft_stage(
             anoint = {k: v for k, v in options[0].items() if not k.startswith("_")}
             upgrades._apply_anoint(client, build_id, options[0]["anoint"])
 
+    safer = None
+    if skill.get("attack") and not skill.get("minion") and not kept_gear:
+        safer = safety.defensive_draft(client, conn, build_id, stage, price, skill["name"], supports, gear, auras)
+    if safer:
+        client.call("delete_session", build_id=build_id)
+        build_id, gear, anoint = safer["build_id"], safer["gear"], safer["anoint"]
+        supports, auras = safer["supports"], safer["auras"]
+        notes = []
+        fitting = []  # the original options were checked on different gear
+
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     coverage = damage_coverage.summarize(audit)
     stats = client.call("get_stats", build_id=build_id)["stats"]
@@ -1004,6 +1020,8 @@ def draft_stage(
     guide_stage = _guide_stage(stats, build_id, stage, _level_range(previous, level, stage), gear, tree["taken_in_order"], unanswered, granted, supports, auras, order)
     if anoint:
         guide_stage["easy_upgrades"].append(f"Anoint the amulet with {anoint['anoint']} ({', '.join(anoint['oils'])}).")
+    if safer:
+        guide_stage["easy_upgrades"].append(safer["comparison"]["note"])
     if stage.startswith("campaign"):
         need = progression_validation.usable_from_level(skill["name"]) or 1
         before = previous_skill if previous else None
@@ -1045,6 +1063,8 @@ def draft_stage(
             "bossing lists (each step already names its stage) and make their wording fit the build. Fill in what is marked `<replace:`."
         ),
     }
+    if safer:
+        out["defensive_swap"] = safer["comparison"]
     if notes:
         out["changed_for_mana"] = notes
     free = float(stats["defense"].get("spirit_unreserved") or 0)
