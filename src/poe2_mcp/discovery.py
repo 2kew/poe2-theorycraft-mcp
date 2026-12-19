@@ -334,13 +334,16 @@ def _prior(terms):
 
 
 def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, *, weapon_type: str = "",
-             main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "") -> dict:
+             main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "", no_uniques: bool = False) -> dict:
     mode = mode.strip().lower()
     if mode not in MODES or not class_name.strip() or not 1 <= level <= 100:
         raise ValueError("Choose standard, creative or discovery, a class, and a level from 1 to 100.")
     count, budget, winners = MODES[mode]
+    kind = "minion" if main_skill.strip().casefold() in {"minions", "minion", "summoner", "minion army"} else None
+    if kind:
+        main_skill = ""
     rank = drafting.rank_main_skills(client, conn, class_name, level, ascendancy=ascendancy or None,
-                                     weapon_type=weapon_type, playstyle=playstyle, main_skill=main_skill, top=40)
+                                     weapon_type=weapon_type, playstyle=playstyle, main_skill=main_skill, top=40, **({"kind": kind} if kind else {}))
     rows = rank["skills"] + rank.get("with_weapons_unusual_for_the_class", [])
     constraints = dict(class_name=class_name, ascendancy=ascendancy, level=level, main_skill=main_skill,
                        weapon_type=rank.get("weapon_type", weapon_type), playstyle=rank.get("playstyle", ""))
@@ -358,6 +361,9 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
 
     plan = generate_concepts(conn, ranked_rows=rows, **constraints, mode=mode, limit=count, focus=focus)
     pool = plan["concepts"]
+    if no_uniques:
+        pool = [c for c in pool if not any(f.get("kind") == "unique" for f in
+                (c.get("interventions") or [c.get("intervention") or {}]))]
     candidates = _shortlist(pool, plan.get("prototype_ids", []), budget)
     indexed = {r["skill"]: r for r in rows}
     prior = _prior([focus, *[c["skill"] for c in candidates]])

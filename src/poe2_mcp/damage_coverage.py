@@ -62,7 +62,7 @@ _DEALS_RE = re.compile(
 _QUEST_REWARD_RE = re.compile(r"\+\d+ to Spirit|\+\d+% to (?:Fire|Cold|Lightning|Chaos) Resistance|\+\d+ to maximum (?:Life|Mana)|\d+% increased maximum (?:Life|Mana)", re.I)
 _FUELLED_RE = re.compile(r"infused|charged\b|empowered|perfect|vs frozen|combo", re.IGNORECASE)
 MAX_ENEMY_LEVEL = 85
-_LEVEL_CAP_RE = re.compile(r"does not apply to enemies above level (\d+)", re.IGNORECASE)
+_LEVEL_CAP_RE = re.compile(r"(?:does not apply to enemies above level|(?:cannot|can't) apply (?:elemental )?exposure to enemies of level higher than) (\d+)", re.IGNORECASE)
 _RULE_TERMS = (
     "Impale", "Spectral Impale", "Electrified Impale", "Neurotoxin", "Necrotic Poison", "Festering Wounds", "Surpassing Chance",
     "Ambushing", "Corrupted Blood", "Empowered", "Aftershocks", "Critical Weakness", "Withered", "Darkness", "Stolen Sight", "Blood Loss",
@@ -124,7 +124,7 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
             if int(cap.group(1)) < enemy_level:
                 no_effect.append(
                     f"{issue.get('gem_name')} does nothing to enemies above level {cap.group(1)}, but PoB2 counts it. "
-                    f"The enemy here is level {enemy_level}, so raise the gem to level 18, where this limit is gone, or turn it off."
+                    f"The enemy here is level {enemy_level}, so raise the gem level to cover this target or turn it off."
                 )
             continue
         main = int(issue.get("group_index") or 0) in counted
@@ -246,7 +246,7 @@ def for_build(client: Any, build_id: str) -> dict[str, Any]:
 
 
 NOTE = (
-    "PoB2 ignores these, so the DPS above leaves them out. Read the rule with explain_keywords before describing one, "
+    "These lines are not fully parsed. PoB may already include part of the effect. Check setup_check and explain_keywords, "
     "estimate it (estimate_impale_combo for Impale), and record each in the stage's damage_gaps. "
     "audit_unparsed_mods has the full list, including lines this summary leaves out because they do not look like damage."
 )

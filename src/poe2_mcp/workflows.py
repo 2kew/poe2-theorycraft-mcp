@@ -116,7 +116,8 @@ QUALITY_BAR = [
 ]
 
 
-def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative") -> dict[str, Any]:
+def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
+               player_limits: dict[str, Any] | None = None) -> dict[str, Any]:
     key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
     if key not in WORKFLOWS:
         return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": "Call start_here again with one of these."}
@@ -156,12 +157,28 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
             "Give the player one alternative and why it lost. "
             + ("Start a fresh progression for the winner." if leveling else "Build the winner from first maps.")
         ))
+    if main_skill.strip().casefold() in {"minions", "minion", "summoner", "minion army"}:
+        rank["kind"] = "minion"
+        draft.pop("main_skill", None)
+        steps.insert(0, "Choose a ranked minion gem as the main skill for draft_stage. Minions is a family of skills.")
+    if player_limits:
+        from poe2_mcp.player_limits import normalize_limits
+        limits = normalize_limits(player_limits)
+        for action in ("discover_builds", "draft_stage", "guide"):
+            if action in hints:
+                hints[action]["player_limits"] = limits
+                if action != "guide" and "level" in limits:
+                    hints[action]["level"] = limits["level"]
+        steps.insert(0, "Keep player_limits in every draft and the guide. The player's exact level takes priority "
+                     "over all suggested checkpoints. For a single requested stage use covers_only. Recheck the "
+                     "saved export against the request, including follow-ups. Compare total prices, not just per-slot caps.")
     return {
         "mode": mode,
         "task": key,
         "ask_once": {
             "how": "Ask only what the player has not said yet, all in one message. If they do not answer or do not know, use the default, say so, and go on.",
-            "questions": [_QUESTIONS[q] for q in flow["questions"] if q != "style" or not (rank or draft)],
+            "questions": [_QUESTIONS[q] for q in flow["questions"] if (q != "style" or not (rank or draft))
+                          and not (q == "budget" and player_limits and ("total_exalted" in player_limits or player_limits.get("self_found")))],
         },
         "preferences": hints,
         "steps": [f"{n}. {step}" for n, step in enumerate(steps, 1)],

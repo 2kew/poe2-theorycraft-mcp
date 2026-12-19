@@ -37,6 +37,8 @@ RULES
 9. Write for the person playing: item names, levels, numbers, buttons. No tool names. Explain game terms to new players.
 
 DETAILS
+- Preserve player_limits (level, spirit, max_buttons, no_swap, no_uniques, self_found, total_exalted) through start_here, discover_builds, draft_stage and guide_spec. Run a checkpoint at the exact requested level. Use covers_only for one requested version. Total prices in purchases are separate from per-item filters.
+- Check setup_check from get_build_stats before quoting damage. Manual debuffs belong in buffed, not added again. Count sustained pack Exposure using stage mapping_skills and mapping_uptime (0 to 1, share of main-skill uses, explain assumptions). Compare a lone boss from zero stacks against the same skill, gear, time and target. Never claim which wins if setup is unmeasured.
 - Build and verify live in PoB2: `create_build`, `set_skill_setup`, `equip_item`, `modify_passives`, `set_config`, `get_build_stats`. Check Spirit >= 0, resistances, attributes, mana (`estimate_rotation_cost`, `simulate_combat_loop`) and comfort (`audit_build_feel`).
 - Respect `unlock_requires` (hidden passives that need another notable first) and take anoint oils from `anoint_recipe` in `search_passives`.
 - A support, skill or item with no PoB2 gain can still be good: see `unmeasured_supports` in `optimize_supports`. Never infer a rule from a keyword's name.
@@ -173,13 +175,15 @@ def _shutdown_worker() -> None:
 
 
 @mcp.tool()
-def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative") -> dict[str, Any]:
+def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
+               player_limits: dict[str, Any] | None = None) -> dict[str, Any]:
     """Call this first when a player wants a build, a guide or advice on a character.
 
     `task`: leveling_guide, endgame_guide, improve_character or change_build. Returns the few questions worth asking (with
     defaults), and matching rank, draft and guide fields. Translate a player's idea to class_name, weapon_type, main_skill
-    and playstyle (clear, boss, balanced). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
-    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode)
+    and playstyle (clear, boss, balanced). Pass hard requirements in player_limits: level (exact checkpoint),
+    spirit (reservation ceiling), max_buttons, no_swap, no_uniques, self_found, total_exalted (all purchases). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
+    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode, player_limits)
 
 
 @mcp.tool()
@@ -792,9 +796,13 @@ def get_build_stats(
     build_id: str,
     include_allocated_node_ids: bool = False,
     include_item_mods: bool = False,
+    mapping_uptime: float | None = None,
+    mapping_skills: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return full PoB2 offense, defense, Spirit, EHP, max hit, resistances, skills, gear, and warnings.
 
+    setup_check compares manual effects on copies. Optional mapping_uptime (0 to 1) estimates the share of
+    main skill uses with the named mapping_skills active against normal monsters. Omission means unknown.
     Skill entries leave out default values: a gem without `enabled`, `quality` or `count` is enabled, has 0 quality and
     counts once. `include_item_mods` adds the stats on every equipped item.
 
@@ -803,8 +811,37 @@ def get_build_stats(
     client = get_pob_client()
     res = client.call("audit_unparsed_mods", build_id=build_id)  # carries the stats too, so PoB2 calculates once
     out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"], include_node_ids=include_allocated_node_ids, include_item_mods=include_item_mods)}
+    from poe2_mcp.condition_checks import measure_curses, measure_setup
+
     out["dps_to_quote"] = _dps_to_quote(out["stats"])
     missing = damage_coverage.summarize(res)
+    setup = measure_setup(client, build_id, res["stats"], measure_curses(client, build_id, res["stats"]),
+                          mapping_uptime, mapping_skills, coverage=missing)
+    if setup:
+        out["setup_check"] = setup
+        if setup.get("unverified"):
+            out["dps_to_quote"] = {"main_skill": None, "all_skills_together": None, "note": setup["unverified"]}
+        elif out["dps_to_quote"].get("main_skill") is not None:
+            out["dps_to_quote"] = {
+                "main_skill": round(setup["without_setup"], 1), "all_skills_together": None,
+                "with_setup": round(setup["with_setup"], 1),
+                "mapping_estimate": (setup.get("mapping") or {}).get("dps"),
+                "note": (f"Configured DPS includes {', '.join(setup['skills'])}. For ordinary damage use "
+                         f"{setup['without_setup']:,.1f} DPS without those skills. See setup_check for the button tests."),
+            }
+    name = res["stats"]["offense"].get("main_skill_name")
+    if name in ("Blade Vortex", "Duplicity"):
+        quote = out["dps_to_quote"]
+        quote.clear()
+        quote.update(snapshot_dps=res["stats"]["offense"].get("combined_dps"), main_skill=None, all_skills_together=None)
+        if name == "Blade Vortex":
+            producer = any(impale._INFLICTS_RE.search(line.get("line", "")) for line in res.get("gems", []))
+            quote["note"] = ("Check the selected Impale source and its actual hit rate. " if producer else
+                             "No Impale source detected for Extraction. ") + (
+                "PoB's Blade Vortex snapshot is not cycle DPS. Start from zero stacks on a lone boss. "
+                "Measure setup time, timed extractions and blade uptime before comparing it to ordinary attacks.")
+        else:
+            quote["note"] = "Duplicity requires incoming hits. Its snapshot cannot establish sustained damage."
     out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing} if missing else {"note": "Nothing: PoB2 counts every damage line it found on this build."}
     return out
 
@@ -873,13 +910,17 @@ def estimate_impale_combo(
     build_id: str,
     impale_group: int,
     extract_group: int,
-    impale_weapon_set: int = 1,
-    extract_weapon_set: int = 2,
+    impale_weapon_set: int | None = None,
+    extract_weapon_set: int | None = None,
     impales_extracted: float | None = None,
+    impale_stat_set: int | None = None,
+    extract_stat_set: int | None = None,
+    compare_versions: bool = True,
 ) -> dict[str, Any]:
     """Estimate stacking Impales with one skill and ripping them out with another, which PoB2 leaves out entirely.
 
-    Groups are skill `index` values from get_build_stats. Returns damage per combo (not DPS) for one use, half the stack
+    Groups are skill `index` values from get_build_stats. Uses the actual weapon sets and selected skill variants
+    unless overridden. Alternatives are separate. Timed extractions may withhold numbers. Returns damage per combo (not DPS) for one use, half the stack
     and the whole stack: weapon hits, extracted Impales, explosions and the Poison they feed. It is an estimate from the
     game's rules, not a PoB2 result, so say so in the guide."""
     return impale.estimate_impale_combo(
@@ -890,6 +931,7 @@ def estimate_impale_combo(
         impale_weapon_set=impale_weapon_set,
         extract_weapon_set=extract_weapon_set,
         impales_extracted=impales_extracted,
+        impale_stat_set=impale_stat_set, extract_stat_set=extract_stat_set, compare_versions=compare_versions,
     )
 
 
@@ -933,6 +975,7 @@ def find_upgrades(
 def discover_builds(
     class_name: str, level: int = 85, weapon_type: str = "", main_skill: str = "", playstyle: str = "",
     ascendancy: str = "", mode: str = "creative", focus: str = "", detailed: bool = False,
+    player_limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Explore before drafting. Keep all player choices. Use level 55 for campaign planning or 85 for maps.
 
@@ -941,10 +984,28 @@ def discover_builds(
     Use draft_stage to check real costs, defenses and playability. No saves, game installs or ledger writes.
     """
     from poe2_mcp.discovery import discover
+    from poe2_mcp.player_limits import normalize_limits
+
+    limits = normalize_limits(player_limits)
+    level = limits.get("level", level)
 
     with _conn() as conn:
         result = discover(get_pob_client(), conn, class_name, level, weapon_type=weapon_type, main_skill=main_skill,
-                        playstyle=playstyle, ascendancy=ascendancy, mode=mode, focus=focus)
+                        playstyle=playstyle, ascendancy=ascendancy, mode=mode, focus=focus, no_uniques=limits.get("no_uniques", False))
+    if limits:
+        result["player_limits"] = limits
+        kept = []
+        for finalist in result.get("finalists", []):
+            args = finalist["draft_args"]
+            if limits.get("no_uniques") and any(f["kind"] == "unique" for f in args.get("discovery_factors", [])):
+                continue
+            args["player_limits"] = limits
+            kept.append(finalist)
+        if "finalists" in result:
+            removed = len(result["finalists"]) - len(kept)
+            if removed:
+                result["finalist_shortfall"] = result.get("finalist_shortfall", 0) + removed
+            result["finalists"] = kept
     if not detailed:
         for c in result.get("concepts", []):
             c.pop("intervention", None)
@@ -1045,6 +1106,7 @@ def draft_stage(
     weapon_type: str | None = None,
     stage_type: str | None = None,
     discovery_factors: list[dict[str, Any]] | None = None,
+    player_limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one complete guide stage in one call: weapon, supports, passive tree, ascendancy, aura, runes, gear, flasks and anoint.
 
@@ -1054,13 +1116,14 @@ def draft_stage(
     for the next ones, so that the passive tree grows instead of starting over. `level` is the level the stage ends at.
     `price`: 'cheap', 'medium' or 'expensive'. Returns the live build_id, a grade, what is still wrong, and `guide_stage`,
     the filled-in entry for the guide's `stages`. The result is an ordinary build: improve it with the other tools.
+    Use start_here's player_limits. Resolve limit_findings before recommending a draft.
     Read damage_budget for sustained damage and resource costs. curse_check separates ordinary hits from cursed hits.
     When `defensive_swap` is present, explain the before/after damage, evasion, hit limits and mana budget. The selected
     gear needs a full Energy Shield for those hit limits. Allow time to recharge between hits. Drafting takes a few minutes."""
     with _conn() as conn:
         return drafting.draft_stage(
             get_pob_client(), conn, main_skill, level, class_name=class_name, ascendancy=ascendancy, from_build_id=from_build_id,
-            price=price, weapon_type=weapon_type, stage_type=stage_type, discovery_factors=discovery_factors,
+            price=price, weapon_type=weapon_type, stage_type=stage_type, discovery_factors=discovery_factors, player_limits=player_limits,
         )  # fmt: skip
 
 

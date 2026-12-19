@@ -7,7 +7,7 @@ import re
 import zlib
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 _GUIDE_CODE_RE = re.compile(r"POE2(?:GUIDE|VIEW)1:([A-Za-z0-9_-]+=*)")
@@ -74,7 +74,11 @@ class ProgressionStageSpec(BaseModel):
     damage_gaps: list[dict[str, Any]] = Field(default_factory=list)
     # Filled in by publishing: one trade site search per equipped item, keyed by PoB2 slot name.
     trade_searches: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    # Highest price per item in the trade links, in exalted orbs. Empty uses the usual price for this stage type.
+    purchases: list[dict[str, Any]] = Field(default_factory=list)
+    player_limits: dict[str, Any] = Field(default_factory=dict)
+    mapping_uptime: float | None = Field(default=None, ge=0, le=1, strict=True)
+    mapping_skills: list[str] = Field(default_factory=list)
+    # Highest price per item in trade links, independent of the total purchase budget.
     trade_budget: float | None = Field(default=None, gt=0)
     # True allows gear that cannot normally be obtained; every rendered output is marked as hypothetical.
     simulation_only: bool = False
@@ -117,6 +121,7 @@ class BuildGuideSpec(BaseModel):
     core_mechanic: str = ""
     patch: str = "1.0.0"
     base_class: str
+    player_limits: dict[str, Any] = Field(default_factory=dict)
     requested_weapon: str = ""  # Only set for a player who wants this weapon throughout.
     ascendancy: str
     endgame_pivot_ascendancy: str | None = None
@@ -134,6 +139,19 @@ class BuildGuideSpec(BaseModel):
     author: str = "poe2-theorycraft"
     # Written by publishing (see guide_preflight); anything supplied by an author is replaced.
     validation_findings: list[dict[str, Any]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _carry_limits(self) -> BuildGuideSpec:
+        from poe2_mcp.player_limits import normalize_limits
+
+        limits = normalize_limits(self.player_limits)
+        for stage in self.stages:
+            for key, value in normalize_limits(stage.player_limits).items():
+                if key in limits and limits[key] != value:
+                    raise ValueError(f"Conflicting player_limits.{key} on stage {stage.stage_id}")
+                limits[key] = value
+        self.player_limits = limits
+        return self
 
     @field_validator("schema_version", mode="before")
     @classmethod

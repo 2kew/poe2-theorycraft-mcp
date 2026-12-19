@@ -1245,6 +1245,7 @@ def _build_index_html(docs_dir: Path) -> Path:
         agentSnippet,
         howToPlay: normalizeHowToPlay(spec.how_to_play, spec.stages),
         tradeLeague: "{current_league()}",
+        selfFound: spec.player_limits?.self_found === true,
         stages: (spec.stages || []).map(normalizeStage),
         validationFindings: normalizeFindings(spec.validation_findings),
         verificationTests: spec.verification_tests || [],

@@ -304,30 +304,82 @@ def _damage_groups(stats: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def find_impale_combo(client: PoB2Client, build_id: str) -> dict[str, Any] | None:
-    """The pair of skills (one Impales, one extracts) with the most damage, or None if the build has no such pair."""
+    """The Impale combo of the build's main skill, measured with the versions and weapon sets the build uses.
+
+    With the main skill as the extractor, the best thrower is paired with it; with the main skill as the thrower, the best
+    extractor. Other pairs come back only in `alternatives`. `available` is False, with a `reason`, when the main skill's
+    pair cannot be estimated; the main skill is never swapped for another one. None when nothing in the build is part of
+    an Impale combo."""
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     impaling = list(dict.fromkeys(g["group_index"] for g in audit["gems"] if impale._INFLICTS_RE.search(g["line"])))
     stats = client.call("get_stats", build_id=build_id)["stats"]
     groups = {g["index"]: g for g in _damage_groups(stats)}
-    main = next((g["index"] for g in stats["skills"] if g.get("is_main")), None)
+    main_group = next((g for g in stats["skills"] if g.get("is_main")), None)
+    main = main_group["index"] if main_group else None
+    main_name = ((main_group or {}).get("gems") or [{}])[0].get("name") or "the main skill"
     others = sorted((i for i in groups if i not in impaling), key=lambda i: i != main)[:4]
+    throwers = sorted((i for i in impaling if i in groups), key=lambda i: i != main)[:3]
+    if not throwers:
+        if main in groups:
+            selected = groups[main]["gems"][0].get("stat_set_index")
+            needs = [
+                g["line"] for g in audit["gems"]
+                if g["group_index"] == main and g["gem_name"] == main_name and impale.NEEDS_IMPALED_RE.search(g["line"])
+                and (not g.get("stat_sets") or any(st.get("index") == selected for st in g["stat_sets"]))
+            ]  # fmt: skip
+            if needs:
+                return {
+                    "available": False, "main_skill": main_name, "alternatives": [],
+                    "reason": f"Nothing in the build inflicts Impale, but {main_name} needs Impaled targets ({needs[0].splitlines()[0]}). "
+                    "PoB2 measures it as if they were always there.",
+                }  # fmt: skip
+        return None
 
-    def weapon_set(index: int, default: int) -> int:
-        found = re.search(r"[12]", str(groups[index].get("weapon_set") or ""))
-        return int(found.group()) if found else default
+    def run(a: int, b: int) -> dict[str, Any]:
+        try:
+            res = impale.estimate_impale_combo(client, build_id, a, b, compare_versions=False)
+        except (ValueError, RuntimeError) as exc:
+            return {"impale_group": a, "extract_group": b, "unavailable": str(exc)}
+        row = {"impale_skill": res["impale_skill"], "extract_skill": res["extract_skill"], "extract_version": res["extract_version"]}
+        if not res["cases"]:
+            return {"impale_group": a, "extract_group": b, **row, "unavailable": res["numbers_withheld"]}
+        args = {
+            "impale_group": a, "extract_group": b,
+            "impale_weapon_set": res["weapon_sets"][0]["weapon_set"], "extract_weapon_set": res["weapon_sets"][1]["weapon_set"],
+            "impale_stat_set": res["impale_stat_set"]["index"], "extract_stat_set": res["extract_stat_set"]["index"],
+        }  # fmt: skip
+        return {
+            "args": args, "total": res["cases"]["one_use"]["total"], **row,
+            "whole_stack_total": res["cases"]["whole_stack"]["total"], "requirements": res["requirements"], "unknowns": res["unknowns"],
+        }  # fmt: skip
 
-    best: dict[str, Any] | None = None
-    for a in [i for i in impaling if i in groups][:3]:
-        for b in others:
-            args = {"impale_group": a, "extract_group": b, "impale_weapon_set": weapon_set(a, 1), "extract_weapon_set": weapon_set(b, 1)}
-            try:
-                res = impale.estimate_impale_combo(client, build_id, **args)
-            except (ValueError, RuntimeError):
-                continue  # this pair does not work together
-            total = res["cases"]["one_use"]["total"]
-            if best is None or total > best["total"]:
-                best = {"args": args, "total": total, "impale_skill": res["impale_skill"], "extract_skill": res["extract_skill"]}
-    return best
+    if main in throwers:
+        primary = [(main, b) for b in others]
+    elif main in groups:
+        primary = [(a, main) for a in throwers]
+    else:
+        primary = []
+    tried = [run(a, b) for a, b in primary]
+    rest = [run(a, b) for a in throwers for b in others if (a, b) not in primary]
+    # Two copies of the same skill give the same pair twice: list it once.
+    seen: set[tuple[Any, ...]] = set()
+    alternatives = [
+        r for r in sorted((r for r in rest if "args" in r), key=lambda r: -r["total"])
+        if not ((key := (r["impale_skill"], r["extract_version"], r["total"], r["whole_stack_total"])) in seen or seen.add(key))
+    ][:3]
+    for r in alternatives:
+        r["note"] = f"Does not use {main_name} the way the build does. Show it only as a named alternative."
+    working = [r for r in tried if "args" in r]
+    if not working:
+        reasons = list(dict.fromkeys(r["unavailable"] for r in tried))
+        return {
+            "available": False, "main_skill": main_name, "alternatives": alternatives,
+            "reason": " ".join(reasons) if reasons else f"{main_name} is not part of an Impale combo in this build.",
+        }  # fmt: skip
+    best = max(working, key=lambda r: r["total"])
+    if len(working) > 1:
+        best["chosen_by"] = f"the most damage per combo among the {len(working)} pairs that use {main_name}"
+    return {"available": True, "main_skill": main_name, **best, "alternatives": alternatives}
 
 
 def _remeasure_impale(client: PoB2Client, build_id: str, combo: dict[str, Any], rows: list[dict[str, Any]], apply: Any) -> None:
@@ -336,13 +388,21 @@ def _remeasure_impale(client: PoB2Client, build_id: str, combo: dict[str, Any], 
         work = client.call("clone_build", source_build_id=build_id)["build_id"]
         try:
             apply(work, row)
-            total = impale.estimate_impale_combo(client, work, **combo["args"])["cases"]["one_use"]["total"]
-            row["damage_pct"] = _pct(total, combo["total"])
+            cases = impale.estimate_impale_combo(client, work, **combo["args"], compare_versions=False)["cases"]
+            if not cases:
+                raise ValueError("no supported estimate")
+            row["damage_pct"] = _pct(cases["one_use"]["total"], combo["total"])
             row["damage_includes"] = "Impale"
         except (ValueError, RuntimeError):
             row["damage_includes"] = "not Impale"
         finally:
             client.call("delete_session", build_id=work)
+
+
+def _impale_report(combo: dict[str, Any]) -> dict[str, Any]:
+    """What find_upgrades says about the combo it used, or why it used none."""
+    keep = ("available", "main_skill", "reason", "impale_skill", "extract_skill", "extract_version", "args", "total", "whole_stack_total", "requirements", "unknowns", "chosen_by")
+    return {k: combo[k] for k in keep if k in combo} | {"alternatives": combo.get("alternatives") or []}
 
 
 def mana_use(stats: dict[str, Any]) -> tuple[float, float, float, float]:
@@ -562,7 +622,9 @@ def find_upgrades(
     level = int(stats["character"].get("level") or 1)
     stage = "endgame" if level >= 85 else "early_maps" if level >= 65 else "campaign_late" if level >= 34 else "campaign_early"
     missing = [m["mechanic"] for m in damage_coverage.for_build(client, build_id).get("mechanics") or [] if m["needs_answer"] and m["mechanic"] != "Damage"]
-    combo = find_impale_combo(client, build_id) if "Impale" in missing else None
+    found_combo = find_impale_combo(client, build_id) if "Impale" in missing else None
+    # Only a combo of the main skill, as the build uses it, replaces PoB2's damage. Anything else is reported, not used.
+    combo = found_combo if found_combo and found_combo.get("available") else None
 
     def weighed(r: dict[str, Any]) -> float:
         return _weight(r, goal)
@@ -596,6 +658,11 @@ def find_upgrades(
             for group in (g for i in indexes for g in _damage_groups(stats) if g["index"] == i):
                 dry = group.get("is_main") and runs_dry(stats)
                 found = support_upgrades(client, conn, build_id, group, level, combo, max_mana_cost=mana_use(stats)[0] if dry else None)
+                if found_combo and not combo:
+                    for r in found:
+                        r["warning"] = r.get("warning", "") + (" " if r.get("warning") else "") + (
+                            "Measured by PoB2 without the Impale setup, which is not modeled for this build (see impale_combo), so the gain may not hold."
+                        )
                 if found:
                     s = found[0]
                     change = f"{s['skill']}: " + (f"swap {s['replaces']} for {s['support']}" if s["replaces"] else f"add {s['support']}")
@@ -668,9 +735,11 @@ def find_upgrades(
         "gear_already_fine": gear["already_fine"],
         "gear_not_checked": gear["not_checked"],
         "damage_is": (
-            f"one full combo: {combo['impale_skill']} then {combo['extract_skill']}, Impale included" if combo
+            f"one full combo: {combo['impale_skill']} then {combo['extract_skill']}, Impale included, starting with Impales on the target" if combo
             else f"PoB2 damage of {stats['offense'].get('main_skill_name') or 'the main skill'}"
+            + (f". Impale is not included: {found_combo['reason']}" if found_combo else "")
         ),
+        **({"impale_combo": _impale_report(found_combo)} if found_combo else {}),
         "damage_not_counted": missing if not combo else [m for m in missing if m != "Impale"],
         "how_to_use": (
             "Each gain is one change on its own, measured on this build; they do not add up exactly. `toughness_pct` is the change in "

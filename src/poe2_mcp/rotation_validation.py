@@ -663,6 +663,10 @@ def _check_scenarios(report: _Report, stage: Any, path: str) -> None:
 def _check_figure(report: _Report, ppath: str, key: str, dps: float, profile: dict[str, Any], stage: Any) -> None:
     """A number has to agree with its own method and with what PoB2 measured for this stage."""
     method = _text(profile.get("method"))
+    from poe2_mcp.condition_checks import recorded_cycle_rate
+    name = _dict(_dict(getattr(stage, "live_stats", None)).get("offense")).get("main_skill_name") or profile.get("skill")
+    if key == "rotation" and recorded_cycle_rate(name, profile) is not None:
+        return  # Recorded damage subtotals sum to total damage, not damage per second.
     sums = [parts for m in _SUM_RE.finditer(method) if len(parts := _amounts(m.group())) > 1 and min(parts) >= 10 and max(parts) >= 100]
     if sums and not any(_close(dps, sum(parts), 0.05) for parts in sums):
         shown = " + ".join(f"{v:,.0f}" for v in sums[0])
@@ -794,6 +798,61 @@ def _check_setup(report: _Report, spec: Any, stage: Any, path: str) -> None:
     profiles = _dict(getattr(stage, "damage_profiles", None))
     ordinary = _dict(profiles.get("ordinary"))
     value = _number(ordinary.get("dps"))
+    offense = _dict(stats.get("offense"))
+    from poe2_mcp.condition_checks import CYCLE_SKILLS, recorded_cycle_rate
+    skill = offense.get("main_skill_name") or ordinary.get("skill")
+    if skill in CYCLE_SKILLS:
+        for key in ("ordinary", "buffed", "rotation"):
+            p = _dict(profiles.get(key))
+            if not (_number(p.get("dps")) or p.get("total_damage")):
+                continue
+            if key != "rotation" or recorded_cycle_rate(skill, p) is None:
+                requirement = "starting_impales=0" if skill == "Blade Vortex" else "a positive incoming_hits count"
+                code = "vortex_cycle_unverified" if skill == "Blade Vortex" else "duplicity_cycle_unverified"
+                report.add("error", code, path + ".damage_profiles." + key,
+                           f"A {skill} snapshot cannot establish a cycle. Use null DPS unless the rotation records "
+                           f"measurement_source=in_game, recorded_seconds, total_damage, matching dps, {requirement} and a text method "
+                           "describing the observation. Keep tooltip and PoB estimates separate from the recording.")
+    setup = _dict(stats.get("setup_check"))
+    mapping = _dict(setup.get("mapping"))
+    coverage = getattr(stage, "mapping_uptime", None)
+    if coverage is not None and (not mapping or setup.get("unverified")):
+        report.add("error", "mapping_unverified", path + ".mapping_uptime",
+                   setup.get("unverified") or "Remeasure the mapping setup before claiming its uptime.")
+    elif coverage and mapping:
+        steps = _rotation_steps(spec, "mapping", stage)
+        for skill in mapping.get("skills", []):
+            if not any(skill.casefold() in s.text.casefold() and not s.optional for s in steps):
+                report.add("error", "mapping_setup_missing", path + ".mapping_skills",
+                           f"Explain how you use {skill} on packs to reach {coverage:.0%} coverage, or omit mapping_uptime.")
+    elif getattr(stage, "mapping_skills", None) and coverage is None:
+        report.add("error", "mapping_coverage_missing", path + ".mapping_uptime",
+                   "Supply mapping_uptime from 0 to 1 for the named mapping skills.")
+    off, on = _number(setup.get("without_setup")), _number(setup.get("with_setup"))
+    if off is not None and on is not None and on > off + max(0.51, 0.01 * off):
+        manual = ", ".join(setup["skills"])
+        if value and value > off + max(0.51, 0.01 * off) and set(setup["skills"]) - set(check.get("curses", [])):
+            report.add("error", "ordinary_includes_setup", path + ".damage_profiles.ordinary.dps",
+                       f"PoB measured {off:.1f} without {manual}, {on:.1f} with setup. Use the first for ordinary, "
+                       "the second for buffed, and mapping_uptime for the share of main-skill uses on packs with setup.")
+    for name, without in _dict(setup.get("without_each")).items():
+        if on is not None and _number(without) is not None and abs(on - float(without)) < 0.05:
+            report.add("warning", "setup_no_measured_gain", path + ".skills",
+                       f"Disabling {name} did not change measured DPS. Explain its other benefit or free the button.")
+    bomb_off = _number(_dict(setup.get("without_each")).get("Frost Bomb"))
+    if bomb_off is not None and on is not None and on > bomb_off + 0.51:
+        for i, gap in enumerate(getattr(stage, "damage_gaps", []) or []):
+            if gap.get("mechanic") != "Exposure and Penetration":
+                continue
+            text = f"{gap.get('effect', '')} {gap.get('handled', '')}"
+            extra = gap.get("counted_in") not in (None, "none")
+            acknowledged = re.search(r"(?:already|partly) (?:included|counts?|counted|modelled|modeled)", text, re.I)
+            pulses_only = acknowledged and re.search(r"(?:extra|additional|subsequent|later) pulses?", text, re.I)
+            denied = re.search(r"not in any|not (?:counted|modelled|modeled|included)|left out|missing|excludes?", text, re.I)
+            if "frost bomb" in text.casefold() and ((extra and not pulses_only) or (denied and not acknowledged)):
+                report.add("error", "exposure_already_counted", f"{path}.damage_gaps[{i}]",
+                           f"Disabling Frost Bomb changes PoB DPS from {on:.1f} to {bomb_off:.1f}. "
+                           "Do not add the whole bonus again. Describe any unverified pulse scaling separately.")
     before, after = _number(check.get("without_curses")), _number(check.get("with_curses"))
     names = ", ".join(map(str, check.get("curses") or []))
     boss_steps = _rotation_steps(spec, "bossing", stage)
@@ -935,7 +994,7 @@ def _check_guide_rotation(report: _Report, spec: Any, stages: list[Any], substan
 def validate_rotations(spec: Any) -> list[dict[str, str]]:
     """Return findings as {severity: 'error'|'warning', code, path, message}, errors first.
 
-    Errors are limited to substantive endgame stages. Campaign, legacy and stub stages only get warnings.
+    All stages check setup claims. Full profile requirements apply to substantive endgame stages.
     """
     report = _Report()
     stages = list(getattr(spec, "stages", None) or [])

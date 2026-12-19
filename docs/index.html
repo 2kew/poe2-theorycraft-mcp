@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ReASgRP1mBgAqsOSiNUS7kQoDy7j95ubXbmEQhtcEYg='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-/RFyGO6Ofh6zDMonass6ZuCU65S+hg9kwr6EH2faoVE='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 :root {
@@ -3912,7 +3912,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   // Publishing measures what each stat is worth on this build and stores one search per item in trade_searches.
   // Guides without them can only be searched by name or item type.
   function buildPoE2TradeUrl(item) {
-    if (!item) return "";
+    if (!item || DATA.selfFound) return "";
     const own = safeTradeUrl(item.gp && item.gp.trade_url);
     if (own) return own;
     if (item.otherKind) return ""; // nothing was measured for it, and a search by type alone finds poor items
@@ -3945,6 +3945,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
   // The last stage's links chase the guide's own items. Every earlier stage's links are open to other bases.
   function tradeNote(stage) {
+    if (DATA.selfFound) return "Self-found gear. Use these stats to compare drops and crafts.";
     const searches = Object.values(stage.trade_searches || {}).filter(s => s && s.weights);
     if (!searches.length) return "Trade links need you logged in to pathofexile.com";
     const budget = Math.max(0, ...searches.map(s => Number(s.max) || 0));
@@ -4262,8 +4263,10 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const audit = st.feel_audit?.dps || {};
     const sustain = audit.sustained_summary ? '<div class="dmg-row"><strong>Resource check</strong> ' +
       esc(audit.sustained_summary) + '<div class="dmg-meta">' + asList(audit.sustained_assumptions).map(esc).join(' ') + '</div></div>' : '';
-    if (!rows.length && !sustain) return "";
-    return '<div class="subpanel"><h4>Damage Estimates</h4>' + sustain + rows.map(({ label, p }) => {
+    const mapNote = st.live_stats?.setup_check?.mapping?.summary;
+    const mapping = mapNote ? '<div class="dmg-row"><strong>Mapping</strong> ' + esc(mapNote) + '</div>' : '';
+    if (!rows.length && !sustain && !mapping) return "";
+    return '<div class="subpanel"><h4>Damage Estimates</h4>' + mapping + sustain + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
       return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
@@ -4426,6 +4429,8 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
       dpsBoxesHtml = dmgProfiles.map(({ label, p }) =>
         '<div class="stat-box"><div class="stat-k">' + label + (!hasDps(p.dps) && dmgRange(p.total_damage) ? ' Damage per Combo' : ' DPS') + '</div><div class="stat-v">' + (hasDps(p.dps) ? fmtDps(p.dps) : fmtRange(p.total_damage) || fmtDps(p.dps)) + '</div></div>'
       ).join("");
+    } else if (["Blade Vortex", "Duplicity"].includes(off.main_skill_name)) {
+      dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">Cycle DPS</div><div class="stat-v">Unverified</div></div>';
     } else if (mapS || bossS) {
       const clearDps = mapS ? mapS.combined_dps : null;
       const fullTrig = (mapS && mapS.full_dps && mapS.full_dps > clearDps * 1.05) ? (' <span style="font-size:11px;color:var(--muted-foreground);">(' + fmtNum(mapS.full_dps) + ' full)</span>') : '';
@@ -5319,6 +5324,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
         agentSnippet,
         howToPlay: normalizeHowToPlay(spec.how_to_play, spec.stages),
         tradeLeague: "Conquerors of Wraeclast",
+        selfFound: spec.player_limits?.self_found === true,
         stages: (spec.stages || []).map(normalizeStage),
         validationFindings: normalizeFindings(spec.validation_findings),
         verificationTests: spec.verification_tests || [],

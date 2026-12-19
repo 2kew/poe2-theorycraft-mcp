@@ -29,6 +29,10 @@ _SURPASSING_RE = re.compile(r"(\d+(?:\.\d+)?)% Surpassing chance to extract an a
 _CANNOT_EXTRACT_RE = re.compile(r"\b(?:cannot|can't|unable to)\b.*\bextract\b.*\bimpale", re.IGNORECASE)
 _INFLICTS_RE = re.compile(r"(?<!cannot )(?<!extract )(?<!additional )\bImpales? (?:targets|enemies|on Hit)\b|(?<!cannot )\binflicts? (?:an )?Impale", re.IGNORECASE)
 _EXTRA_RE = re.compile(r"(?:Extracts?|extract) (?:up to )?(an|\d+) additional Impales? on Hit")
+# An extracting version that works on its own timer, not once per press: "Hits one Impaled target per Attack time".
+_PERIODIC_RE = re.compile(r"\bper (?:Attack|Cast) time\b|\bevery [\d.]+ seconds?\b", re.IGNORECASE)
+# A version that only works on targets that already have Impales.
+NEEDS_IMPALED_RE = re.compile(r"\bImpaled (?:targets?|enem)", re.IGNORECASE)
 
 
 def _group(stats: dict[str, Any], index: int) -> dict[str, Any]:
@@ -71,7 +75,7 @@ GRANTED_ITEM_LINES: dict[str, tuple[str, ...]] = {
 
 def _active_lines(audit: dict[str, Any], weapon_set: int) -> list[tuple[str, str]]:
     """(slot or '', line) for the passives and items that work while this weapon set is out."""
-    other = _WEAPON_SLOTS[2 if weapon_set == 1 else 1]
+    other = (*_WEAPON_SLOTS[2 if weapon_set == 1 else 1], "Weapon 1 Set 3", "Weapon 2 Set 3")
     lines = [("", p["line"]) for p in audit["passives"] if int(p.get("weapon_set") or 0) in (0, weapon_set)]
     lines += [("", given) for _, line in lines for given in GRANTED_ITEM_LINES.get(line, ())]
     # The same dagger can sit in both weapon sets. It counts once per slot that is in use.
@@ -178,26 +182,122 @@ def _combine_use(stored: list[float], most: int, per_hit: list[float], count: fl
     return {key: sum(t[key] for t in turns) / len(turns) for key in turns[0]}
 
 
+def version_name(skill: str, label: str) -> str:
+    """How a version (stat set) of a skill is named in results: "Ethereal Knives (from Stealth)"."""
+    if label == "Stealth":
+        return f"{skill} (from Stealth)"
+    return f"{skill} ({'standard' if label in ('', 'Standard', skill) else label})"
+
+
+def _stat_set(group: dict[str, Any], asked: int | None, role: str) -> tuple[int, str]:
+    """(index, label) of the version to measure: the one the build selects, unless the caller names another."""
+    gem = group["gems"][0]
+    sets = {int(s["index"]): s.get("label") or "" for s in gem.get("available_stat_sets") or [] if s.get("index") is not None}
+    index = asked if asked is not None else int(gem.get("stat_set_index") or 1)
+    if asked is not None and sets and asked not in sets:
+        listed = ", ".join(f"{i} ({label})" for i, label in sorted(sets.items()))
+        raise ValueError(f"{gem['name']} has no stat set {asked} for {role}. Its versions are {listed}.")
+    label = sets.get(index) or (gem.get("stat_set_label") or "" if index == gem.get("stat_set_index") else "")
+    return index, label
+
+
+def _weapon_sets(thrower: dict[str, Any], ripper: dict[str, Any], asked: tuple[int | None, int | None]) -> list[dict[str, Any]]:
+    """The weapon set each skill is used from. A skill socketed for one set only stays there. A skill in both sets uses its
+    partner's set, so no swap is needed, or else the set the build has out."""
+    if any(g.get("weapon_set") == 3 or (not g.get("weapon_set") and g.get("effective_weapon_set") == 3)
+           for g in (thrower, ripper)):
+        raise ValueError("Weapon set 3 is not supported by the Impale estimator. No comparison made.")
+    pinned = [int(g["weapon_set"]) if g.get("weapon_set") in (1, 2) else None for g in (thrower, ripper)]
+    chosen: list[tuple[int, str] | None] = [None, None]
+    for n, (group, want, pin) in enumerate(zip((thrower, ripper), asked, pinned)):
+        if want is not None:
+            if pin is not None and pin != want:
+                name = group["gems"][0]["name"]
+                raise ValueError(
+                    f"{name} is socketed for weapon set {pin} only, so it cannot be used from set {want}. "
+                    f"Leave the weapon set out to use set {pin}, or move the skill to set {want} first."
+                )
+            chosen[n] = (want, "as asked")
+        elif pin is not None:
+            chosen[n] = (pin, f"socketed for weapon set {pin} only")
+    for n, group in enumerate((thrower, ripper)):
+        if chosen[n] is None:
+            partner = chosen[1 - n]
+            if partner is not None:
+                chosen[n] = (partner[0], f"in both weapon sets, so it is used from set {partner[0]} like the other skill")
+            else:
+                active = int(group.get("effective_weapon_set") or 1)
+                active = active if active in (1, 2) else 1
+                chosen[n] = (active, f"in both weapon sets, so it is used from the set the build has out ({active})")
+    return [{"skill": g["gems"][0]["name"], "weapon_set": c[0], "why": c[1]} for g, c in zip((thrower, ripper), chosen) if c]
+
+
 def estimate_impale_combo(
     client: PoB2Client,
     build_id: str,
     impale_group: int,
     extract_group: int,
-    impale_weapon_set: int = 1,
-    extract_weapon_set: int = 2,
+    impale_weapon_set: int | None = None,
+    extract_weapon_set: int | None = None,
     impales_extracted: float | None = None,
+    impale_stat_set: int | None = None,
+    extract_stat_set: int | None = None,
+    compare_versions: bool = True,
 ) -> dict[str, Any]:
+    """Estimate one combo with the versions (stat sets) and weapon sets the build uses. `impale_stat_set` and
+    `extract_stat_set` measure another version instead. With `compare_versions`, the thrower's other versions that also
+    Impale are measured separately in `other_versions`; they never replace the selected one."""
     for value in (impale_weapon_set, extract_weapon_set):
-        if value not in (1, 2):
+        if value is not None and value not in (1, 2):
             raise ValueError("A weapon set is 1 or 2.")
     if impales_extracted is not None and not (math.isfinite(impales_extracted) and impales_extracted >= 0):
         raise ValueError("impales_extracted is a number of Impales, 0 or more.")
     if impale_group == extract_group:
         raise ValueError("A hit that can Impale cannot extract Impales, so use two different skill groups.")
+    out = _estimate(client, build_id, impale_group, extract_group, (impale_weapon_set, extract_weapon_set), impales_extracted, impale_stat_set, extract_stat_set)
+    others = out.pop("_other_versions")
+    if compare_versions:
+        sets = (out["weapon_sets"][0]["weapon_set"], out["weapon_sets"][1]["weapon_set"])
+        rows = []
+        for index, label in others:
+            row: dict[str, Any] = {"impale_skill": version_name(out["_thrower"], label), "impale_stat_set": index}
+            try:
+                alt = _estimate(client, build_id, impale_group, extract_group, sets, None, index, out["extract_stat_set"]["index"])
+            except (ValueError, RuntimeError) as exc:
+                rows.append({**row, "unavailable": str(exc)})
+                continue
+            rows.append({
+                **row,
+                "status": alt["status"],
+                "requirements": alt["requirements"],
+                "one_use_total": (alt["cases"] or {}).get("one_use", {}).get("total"),
+                "whole_stack_total": (alt["cases"] or {}).get("whole_stack", {}).get("total"),
+                "guide_numbers": alt["guide_numbers"],
+                "note": "Not the version the build selects. Show it only as a named alternative, with its requirements.",
+            })  # fmt: skip
+        out["other_versions"] = rows
+    out.pop("_thrower")
+    return out
+
+
+def _estimate(
+    client: PoB2Client,
+    build_id: str,
+    impale_group: int,
+    extract_group: int,
+    weapon_sets: tuple[int | None, int | None],
+    impales_extracted: float | None,
+    impale_stat_set: int | None,
+    extract_stat_set: int | None,
+) -> dict[str, Any]:
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
     try:
         stats = client.call("get_stats", build_id=work)["stats"]
         thrower, ripper = _group(stats, impale_group), _group(stats, extract_group)
+        sets = _weapon_sets(thrower, ripper, weapon_sets)
+        impale_weapon_set, extract_weapon_set = sets[0]["weapon_set"], sets[1]["weapon_set"]
+        throw_set, throw_label = _stat_set(thrower, impale_stat_set, "Impaling")
+        rip_set, rip_label = _stat_set(ripper, extract_stat_set, "extracting")
         audit = client.call("audit_unparsed_mods", build_id=work)
         # PoB2 counts a curse on enemies above its level limit, where it does nothing.
         useless = damage_coverage.summarize(audit).get("counted_but_has_no_effect") or []
@@ -211,22 +311,27 @@ def estimate_impale_combo(
             for g in audit["gems"]
             for n, s in enumerate({s["index"]: s for s in g.get("stat_sets") or [{"index": None, "label": ""}]}.values())
         ]
-        impaling = [row for row in gem_lines if row[0] == impale_group and _INFLICTS_RE.search(row[2])]
-        if not impaling:
+        if not [row for row in gem_lines if row[0] == impale_group and _INFLICTS_RE.search(row[2])]:
             raise ValueError(f"Nothing in skill group {impale_group} inflicts Impale.")
         thrower_name = thrower["gems"][0]["name"]
-        # A version used from Stealth (Ethereal Knives) stores far more, and the combo is built around it.
-        stealth = next((row[4] for row in impaling if row[1] == "Stealth"), None)
-        throw = _measure(client, work, thrower, impale_weapon_set, stealth)
-        hits = _measure(client, work, ripper, extract_weapon_set, None)
+
+        def used(group: int, skill: str, stat_set: int) -> list[str]:
+            """Lines of the version that was measured, plus its supports."""
+            return [r[2] for r in gem_lines if r[0] == group and (r[4] == stat_set if r[3] == skill else r[5])]
+
+        # Versions of the thrower that Impale. The selected one is measured; another is only ever an alternative.
+        versions = {int(s["index"]): s.get("label") or "" for s in thrower["gems"][0].get("available_stat_sets") or [] if s.get("index") is not None}
+        impaling_versions = {i: label for i, label in versions.items() if any(_INFLICTS_RE.search(line) for line in used(impale_group, thrower_name, i))}
+        if versions and throw_set not in impaling_versions:
+            others = ", ".join(f"{version_name(thrower_name, label)} is stat set {i}" for i, label in impaling_versions.items())
+            hint = f" {others}: pass impale_stat_set to estimate it, or select it in the build." if others else " Choose another stat set."
+            raise ValueError(f"The selected version, {version_name(thrower_name, throw_label)}, does not inflict Impale.{hint}")
+        throw = _measure(client, work, thrower, impale_weapon_set, throw_set)
+        hits = _measure(client, work, ripper, extract_weapon_set, rip_set)
     finally:
         client.call("delete_session", build_id=work)
     ripper_name = ripper["gems"][0]["name"]
     owned = {gem.get("name") for group in stats["skills"] if group.get("enabled", True) for gem in group["gems"] if gem.get("enabled", True)}
-
-    def used(group: int, skill: str, stat_set: int) -> list[str]:
-        """Lines of the version that was measured, plus its supports."""
-        return [r[2] for r in gem_lines if r[0] == group and (r[4] == stat_set if r[3] == skill else r[5])]
 
     rip_gem_lines = used(extract_group, ripper_name, hits["stat_set_index"])
     throw_gem_lines = used(impale_group, thrower_name, throw["stat_set_index"])
@@ -285,22 +390,49 @@ def estimate_impale_combo(
         crit = _combine_use(with_crits, max_impales, per_hit, count, hits, spectral)
         total, total_crit = (sum(p.values()) - p["impales_extracted"] for p in (parts, crit))
         shown = {key: round(value, 1 if key == "impales_extracted" else None) for key, value in parts.items()}
-        return {**shown, "total": round(total), "total_if_impaling_hits_can_crit": round(total_crit)}
+        return {
+            **shown, "total": round(total), "total_if_impaling_hits_can_crit": round(total_crit),
+            "needs_impales_on_target": math.ceil(parts["impales_extracted"] - 1e-9),
+        }  # fmt: skip
 
-    cases = {"one_use": result(None), "half_the_stack": result(max_impales / 2), "whole_stack": result(max_impales)}
-    # From one use alone up to the whole stack taken by follow-up hits. `adds` is what the Impales are worth.
-    without = result(0)["total"]
-    in_guide = {
-        "total_damage": [cases["one_use"]["total"], cases["whole_stack"]["total_if_impaling_hits_can_crit"]],
-        "adds": [cases["one_use"]["total"] - without, cases["whole_stack"]["total_if_impaling_hits_can_crit"] - without],
+    # A skill that extracts on its own timer (Blade Vortex's Extraction) takes Impales between presses and its payoff is
+    # what it creates from them, so a per-use combo number would be made up.
+    periodic = next((line for group, _, line, skill, version, _ in gem_lines
+                     if group == extract_group and skill == ripper_name and version == hits["stat_set_index"]
+                     and re.search(r"\b(?:impal\w*|extract\w*)\b", line, re.I) and _PERIODIC_RE.search(line)), None)
+    rip_version = version_name(ripper_name, rip_label)
+    throw_version = version_name(thrower_name, throw_label)
+    requirements = [
+        f"{throw_version} applies only while you are in Stealth: the build needs a way to enter Stealth before each throw."
+        if throw_label == "Stealth" else "",
+        f"{throw_version} does not Hit: it deals no hit damage of its own, it only applies Impales."
+        if any(re.search(r"\bDoes not Hit\b", line) for line in throw_gem_lines) else "",
+        f"Swap from weapon set {impale_weapon_set} to {extract_weapon_set} between the two skills. The swap time is not counted."
+        if impale_weapon_set != extract_weapon_set else "",
+        f"{rip_version} extracts on its own timer ({periodic.splitlines()[0]}), not once per press." if periodic else "",
+    ]
+    unknowns = [
+        f"How many hits of {throw_version} land on one target per use (projectile overlap), so how many uses build the stack.",
+        f"How long building the stack takes in a fight, and how long Impales stay on the target before {ripper_name} takes them.",
+        f"How often {rip_version} extracts and how much damage what it creates deals." if periodic else "",
+    ]
+    stack_setup = {
+        "starts_with": "Each case assumes its `needs_impales_on_target` are already on the target. From zero Impales the "
+        f"first use of {ripper_name} extracts nothing: {throw_version} has to land first, and nothing here times that.",
+        "uses_to_fill_stack": None,
+        "why_unknown": "PoB2 reports no Impale chance for these skills and does not say how many of a skill's hits land on one target.",
     }
-    if impales_extracted is not None:
-        cases = {"as_asked": result(impales_extracted), **cases}
-    return {
+    base = {
         "build_id": build_id,
-        "status": "estimate_not_confirmed_in_game",
-        "impale_skill": f"{thrower_name} ({'from Stealth' if stealth else 'standard'})",
+        "impale_skill": throw_version,
         "extract_skill": ripper_name,
+        "extract_version": rip_version,
+        "impale_stat_set": {"index": throw["stat_set_index"], "label": throw_label},
+        "extract_stat_set": {"index": hits["stat_set_index"], "label": rip_label},
+        "weapon_sets": sets,
+        "requirements": [r for r in requirements if r],
+        "unknowns": [u for u in unknowns if u],
+        "stack_setup": stack_setup,
         "max_impales": max_impales,
         "increased_impale_magnitude": increased,
         "stored_per_impale": [round(v) for v in stored],
@@ -312,6 +444,45 @@ def estimate_impale_combo(
         "left_out": useless + [
             f"A support or passive stops {ripper_name} from dealing Chaos Damage, which is what Spectral Impales add, so they count as 0 here. Remove it and measure again."
         ] * bool(spectral and hits.get("deals_no_chaos")),
+        "_thrower": thrower_name,
+        "_other_versions": [(i, label) for i, label in impaling_versions.items() if i != throw["stat_set_index"]],
+    }  # fmt: skip
+    if periodic:
+        return {
+            **base,
+            "status": "no_supported_estimate",
+            "numbers_withheld": f"{rip_version} extracts on its own timer and its damage comes from what it creates, which this "
+            "estimate does not model. There is no supported per-combo number, so quote none and compare against a plain attack instead.",
+            "cases": None,
+            "guide_numbers": None,
+            "total_without_impales": None,
+            "per_extracting_hit": {
+                **result(None),
+                "note": f"One {rip_version} hit taking Impales from a full stack. Not a combo, not DPS, and it leaves out what the hit creates.",
+            },
+            "use_in_guide": "Do not quote a damage number for this combo. Set the rotation profile's dps and total_damage to null "
+            "and list the Impale entry in damage_gaps as not counted.",
+        }  # fmt: skip
+
+    cases = {"one_use": result(None), "half_the_stack": result(max_impales / 2), "whole_stack": result(max_impales)}
+    # From one use alone up to the whole stack taken by follow-up hits. `adds` is what the Impales are worth.
+    without = result(0)["total"]
+    in_guide = {
+        "total_damage": [cases["one_use"]["total"], cases["whole_stack"]["total_if_impaling_hits_can_crit"]],
+        "adds": [cases["one_use"]["total"] - without, cases["whole_stack"]["total_if_impaling_hits_can_crit"] - without],
+        "top_end_needs": f"{max_impales} Impales already on the target",
+    }
+    if impales_extracted is not None:
+        asked = result(impales_extracted)
+        asked["asked"] = impales_extracted
+        if impales_extracted > max_impales:
+            asked["capped_to"] = max_impales
+        if asked["impales_extracted"] > cases["one_use"]["impales_extracted"] + 1e-9:
+            asked["needs_follow_up_hits"] = True
+        cases = {"as_asked": asked, **cases}
+    return {
+        **base,
+        "status": "estimate_not_confirmed_in_game",
         "cases": cases,
         "total_without_impales": without,
         "guide_numbers": in_guide,
@@ -325,11 +496,11 @@ def estimate_impale_combo(
             *[f"{name}: {why}" for name, why in _UNCOUNTED_SKILLS.items() if name in owned],
         ],
         "assumptions": [
-            "The target has maximum Impales, with an equal share from each hand, and is not Poisoned yet. Spectral Impales explode for 60% of the damage extracted, which is `explosions`. Any Impale ripped out of a target that is already Poisoned also erupts for 20% of its stored damage, which is not counted.",
+            "Each case starts with its `needs_impales_on_target` already on the target (whole_stack: the maximum), with an equal share from each hand, and the target is not Poisoned yet. None of them is a cold start: see stack_setup. Spectral Impales explode for 60% of the damage extracted, which is `explosions`. Any Impale ripped out of a target that is already Poisoned also erupts for 20% of its stored damage, which is not counted.",
             "Totals are damage for one combo, not DPS. Poison is the damage over its full duration.",
             "Only the extracting skill's own hits feed the Poison. Impales beyond `one_use` need extra hits and add their own damage only.",
             "The build's current Config applies (boss type, curses).",
             "Increased Impale Magnitude on an item in the other weapon set is left out.",
         ],
-        "use_in_guide": "guide_numbers run from one use alone to the whole stack taken by follow-up hits. In the rotation profile set dps null and total_damage from guide_numbers (rounded), and say in method that it is an estimate from the game's rules. In the Impale entry of damage_gaps set counted_in rotation and adds from guide_numbers.",
+        "use_in_guide": "guide_numbers run from one use alone to the whole stack taken by follow-up hits, and the top end needs a full stack already applied. In the rotation profile set dps null and total_damage from guide_numbers (rounded), and say in method that it is an estimate from the game's rules that starts with Impales on the target. In the Impale entry of damage_gaps set counted_in rotation and adds from guide_numbers. List `requirements` in mechanic_upkeep.",
     }  # fmt: skip

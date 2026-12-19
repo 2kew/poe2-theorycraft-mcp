@@ -15,7 +15,8 @@ from typing import Any
 
 from poe2_mcp import damage_coverage, db, draft_preferences, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation, safety, upgrades
 from poe2_mcp.pob_client import PoB2Client
-from poe2_mcp.condition_checks import measure_curses, prepare_draft
+from poe2_mcp.condition_checks import CYCLE_SKILLS, measure_curses, measure_setup, prepare_draft
+from poe2_mcp.player_limits import normalize_limits, check_limits, stats_buttons
 
 _SUPPORT_SOCKETS = {"campaign_early": 2, "campaign_late": 3, "early_maps": 4, "endgame": 5, "pinnacle": 5}
 _LABELS = {"campaign_early": "Early campaign", "campaign_late": "Late campaign", "early_maps": "First maps", "endgame": "Endgame", "pinnacle": "Best gear"}
@@ -313,7 +314,18 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
     return f"{best['name']} instead of {weakest['name']}: less damage per use, more over a whole fight because the mana lasts longer."
 
 
-def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, stage: str, weapon_kinds: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+def _spirit_left(stats: dict, limit: float | None) -> float:
+    defense = stats["defense"]
+    free = float(defense.get("spirit_unreserved") or 0)
+    if limit is None:
+        return free
+    reserved = defense.get("spirit_reserved")
+    if reserved is None:
+        reserved = sum(g.get("spirit_reserved") or 0 for g in stats.get("skills", []))
+    return min(free, limit - float(reserved))
+
+
+def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, stage: str, weapon_kinds: list[str], spirit_limit: float | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     """Spend free Spirit on the persistent buffs that measure best, and name the ones that would fit but that PoB2 cannot measure."""
     added: list[dict[str, Any]] = []
     fitting: list[str] = []
@@ -323,7 +335,8 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
     for _ in range(3):
         stats = client.call("get_stats", build_id=build_id)["stats"]
         main = _main_group(stats)
-        free = float(stats["defense"].get("spirit_unreserved") or 0)
+        free = _spirit_left(stats, spirit_limit)
+        unavailable = _spirit_left(stats, None) - free
         have = {str(g.get("name")).lower() for grp in stats.get("skills") or [] for g in grp.get("gems") or []}
         options = [
             r["name"] for r in rows
@@ -344,7 +357,7 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
             index: int | None = None
             for name in options:
                 gem_level, row, index = _fit_gem(client, work, index, name, level, hit_matters=hit_matters)
-                if gem_level is None or row["spirit"] < 0:
+                if gem_level is None or row["spirit"] < unavailable:
                     continue
                 gain = 100 * (upgrades.score(row, base, weights) / upgrades.score(base, base, weights) - 1)
                 fitting.append(name)
@@ -363,7 +376,7 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
         cost = next((float(r["spirit_cost"]) for r in rows if r["name"] == name), 0)
         if name == "Herald of Thunder" and not weapon_kinds:
             continue  # it needs kills with attacks
-        if name not in fitting or not suits(stats["defense"], stats["offense"]) or cost > float(stats["defense"].get("spirit_unreserved") or 0):
+        if name not in fitting or not suits(stats["defense"], stats["offense"]) or cost > _spirit_left(stats, spirit_limit):
             continue
         level_that_fits = _level_within_attributes(client, build_id, name, level)
         if not level_that_fits:
@@ -377,7 +390,7 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
     return added, fitting
 
 
-def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, main_index: int, stage: str) -> list[dict[str, Any]]:
+def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, main_index: int, stage: str, spirit_limit: float | None = None, max_buttons: int | None = None) -> list[dict[str, Any]]:
     """A summoner runs several kinds of minion at once. Spend free Spirit on the ones that add the most damage, all counted together."""
     rows = conn.execute(
         # Offerings and Raise Zombie cost no Spirit and still add a lot, so every minion gem is measured.
@@ -395,10 +408,12 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
             client.call("set_skill_group", build_id=build_id, group_index=group["index"], only_full_dps=True)
     for _ in range(6):  # stops early once nothing left adds 5%
         stats = client.call("get_stats", build_id=build_id)["stats"]
-        free = float(stats["defense"].get("spirit_unreserved") or 0)
+        free = _spirit_left(stats, spirit_limit)
+        unavailable = _spirit_left(stats, None) - free
         have = {str(g.get("name")).lower() for grp in stats.get("skills") or [] for g in grp.get("gems") or []}
         # The stored Spirit cost is not what a gem of this level reserves, so every option is measured.
-        options = [r for r in rows if r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None]
+        allow_active = max_buttons is None or len(stats_buttons(stats)) < max_buttons
+        options = [r for r in rows if (allow_active or r["spirit_cost"]) and r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None]
         if not options:
             break
         base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
@@ -409,11 +424,11 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
             for r in options:
                 gem_level, row, index = _fit_gem(client, work, index, r["name"], level, full_dps=True)
                 gem = {"name": r["name"], "level": gem_level}
-                if gem_level is None or row["spirit"] < 0:
+                if gem_level is None or row["spirit"] < unavailable:
                     continue
                 gain = upgrades._pct(row["dps"], base["dps"])
                 if gain >= 5 and (best is None or gain > best[0]):
-                    best = (gain, gem, row, round(free - float(row["spirit"])))
+                    best = (gain, gem, row, round(free + unavailable - float(row["spirit"])))
         finally:
             client.call("delete_session", build_id=work)
         if best is None:
@@ -422,23 +437,25 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         index = _index_of(client, build_id, best[1]["name"])
         supports = _link(client, conn, build_id, best[1]["name"], index, level, stage, extra=True)  # selects it for a moment
         # Some supports raise the Spirit a minion reserves. Drop them from the end until it fits, or drop the minion.
-        while float(client.call("get_stats", build_id=build_id)["stats"]["defense"].get("spirit_unreserved") or 0) < 0 and supports:
+        while _spirit_left(client.call("get_stats", build_id=build_id)["stats"], spirit_limit) < 0 and supports:
             supports = supports[:-1]
             client.call("set_skill_group", build_id=build_id, group_index=index, gems=[best[1], *[_gem(s, level) for s in supports]], label="",
                         set_as_main=False, include_in_full_dps=True, main_active_skill=1)
-        if float(client.call("get_stats", build_id=build_id)["stats"]["defense"].get("spirit_unreserved") or 0) < 0:
+        if _spirit_left(client.call("get_stats", build_id=build_id)["stats"], spirit_limit) < 0:
             client.call("remove_skill_group", build_id=build_id, group_index=index)
             _reselect(client, build_id, _index_of(client, build_id, main_name) if main_name else main_index)
             break
         client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
         _reselect(client, build_id, main_index)
-        reserves = best[3] > 0
+        current = client.call("get_stats", build_id=build_id)["stats"]
+        paid = round(_spirit_left(stats, None) - _spirit_left(current, None))
+        reserves = paid > 0
         added.append({"supports": supports,
             "role": "Minion" if reserves else "Minion buff",
             "note": "Another kind of minion. Summon it once; it stays while its Spirit is reserved." if reserves
             else "Costs no Spirit, so it is cast during the fight, as its text says (on a corpse or one of your minions). Put it in the rotation.",
             "skill": best[1]["name"], "gem_level": best[1]["level"],
-            "spirit": best[3], "damage_pct": round(best[0], 1), "toughness_pct": 0.0,
+            "spirit": paid, "damage_pct": round(best[0], 1), "toughness_pct": 0.0,
         })  # fmt: skip
     return added
 
@@ -561,6 +578,8 @@ def _reselect(client: PoB2Client, build_id: str, index: int) -> None:
 
 
 def _level_range(previous: int, level: int, stage: str) -> str:
+    if previous == level:
+        return f"Lv {level}"
     if stage in ("endgame", "pinnacle"):
         return f"Lv {level}+"
     if stage == "early_maps" and not previous:
@@ -596,6 +615,9 @@ def _guide_stage(
         "dps": round(float(offence.get("combined_dps") or 0)) or None, "skill": name, "variant": str(offence.get("main_skill_stat_set_label") or "normal use"),
         "enemy": enemy, "assumptions": ["No flasks and no temporary buffs", "The skill is used without a pause", *_count_notes(offence)], "method": "PoB2 combined_dps",
     }  # fmt: skip
+    if name in CYCLE_SKILLS:
+        profile.update(dps=None, method="Unverified. Measure a complete cycle.",
+                       assumptions=["Extraction timing or incoming-hit frequency unknown."])
     unknown = {**profile, "dps": None, "method": "not modeled in PoB2"}
     out: dict[str, Any] = {
         "stage_id": f"{stage}-{stats['character'].get('level')}".replace("_", "-"),
@@ -672,6 +694,13 @@ def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main
             else:
                 detail = f"Nothing to press: it works by itself off your {kinds}." if needs else "Nothing to press: it works by itself."
             mapping.append({"skill": name, "stages": where, "optional": True, "detail": detail})
+            continue
+        if name == "Pain Offering":
+            detail = ("Skewer a spare Skeleton near the army before a hard fight. Keep your main attacker alive. "
+                      "Refresh when the spike dies or expires. Without a spare, skip the buff and use ordinary damage.")
+            for steps in (mapping, bossing):
+                steps.append({"skill": name, "detail": detail, "stages": where})
+            upkeep.append({"mechanic": name, "source": "A spare Skeleton", "action": detail, "when": "Before a hard fight"})
             continue
         if persistent and role != "Main":
             # A minion that stays, such as one a passive grants for no Spirit: nothing to press in a fight.
@@ -985,6 +1014,7 @@ def draft_stage(
     weapon_type: str | None = None,
     stage_type: str | None = None,
     discovery_factors: list[dict[str, Any]] | None = None,
+    player_limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if price not in gearing.PRICES:
         raise ValueError(f"price is one of {', '.join(gearing.PRICES)}.")
@@ -996,6 +1026,14 @@ def draft_stage(
     from poe2_mcp import discovery_setup
 
     factors = discovery_setup.validate(conn, discovery_factors or [])
+    limits = normalize_limits(player_limits)
+    if stage_type is None and "level" in limits and level >= 85 and stage == "early_maps":
+        stage = "endgame"
+    if limits.get("level", level) != level:
+        raise ValueError("Draft the exact level requested in player_limits.level.")
+    if limits.get("no_uniques") and any(f["kind"] == "unique" for f in factors):
+        raise ValueError("Pinned unique items conflict with player_limits.no_uniques.")
+    spirit_limit, buttons = limits.get("spirit"), limits.get("max_buttons")
     skill = _read_skill(conn, main_skill, level)
     config = {**profiles.campaign_state(level)[1], "enemyIsBoss": _ENEMY.get(stage, "None")}
     new_id = f"{re.sub('[^a-z0-9]+', '-', skill['name'].lower()).strip('-')}-{level}-{uuid.uuid4().hex[:4]}"
@@ -1044,9 +1082,11 @@ def draft_stage(
     tree = gearing.spend_passive_points(client, conn, build_id, stage=stage)
     tree["taken_in_order"][:0] = milestones
     gear = gearing.equip_realistic_gear(client, conn, build_id, price=price, replace=True, stage=stage)
-    minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage) if skill.get("minion") else []
-    auras, fitting = _add_auras(client, conn, build_id, level, stage, skill["weapon_types"])
-    curse = None if stage == "campaign_early" else _add_curse(client, conn, build_id, level, _index_of(client, build_id, skill["name"]))
+    minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage, spirit_limit, buttons) if skill.get("minion") else []
+    auras, fitting = _add_auras(client, conn, build_id, level, stage, skill["weapon_types"], spirit_limit)
+    need_button = skill["name"] == "Blade Vortex"
+    full = buttons is not None and len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"])) + need_button >= buttons
+    curse = None if stage == "campaign_early" or full else _add_curse(client, conn, build_id, level, _index_of(client, build_id, skill["name"]))
     auras = [*minions, *auras, *([curse] if curse else [])]
     notes: list[str] = []
     index = _index_of(client, build_id, skill["name"])
@@ -1070,7 +1110,7 @@ def draft_stage(
             upgrades._apply_anoint(client, build_id, options[0]["anoint"])
 
     safer = None
-    if skill.get("attack") and not skill.get("minion") and not kept_gear and not factors:
+    if skill.get("attack") and not skill.get("minion") and not kept_gear and not factors and spirit_limit is None and buttons is None:
         safer = safety.defensive_draft(client, conn, build_id, stage, price, skill["name"], supports, gear, auras)
     if safer:
         client.call("delete_session", build_id=build_id)
@@ -1079,6 +1119,16 @@ def draft_stage(
         notes = []
         fitting = []  # the original options were checked on different gear
 
+    source = None
+    if need_button and (buttons is None or buttons >= 2):
+        source = _level_within_attributes(client, build_id, "Ethereal Knives", level)
+        if source:
+            client.call("set_skill_group", build_id=build_id, group_index=None,
+                        gems=[{"name": "Ethereal Knives", "level": source, "stat_set_index": 1}],
+                        label="Impale source", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
+            _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
+            auras.append({"skill": "Ethereal Knives", "role": "Setup", "spirit": 0, "gem_level": source,
+                          "note": "Apply Impales before channelling. No Stealth or full stacks assumed."})
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     coverage = damage_coverage.summarize(audit)
     stats = client.call("get_stats", build_id=build_id)["stats"]
@@ -1089,10 +1139,11 @@ def draft_stage(
             client.call("delete_session", build_id=build_id)
             raise
     curses = measure_curses(client, build_id, stats)
-    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=curses.get("without_curses"))
+    setup = measure_setup(client, build_id, stats, curses, coverage=coverage)
+    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=setup.get("without_setup", curses.get("without_curses")))
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
     granted = _granted_skills(conn, stats, [skill["name"], *[a["skill"] for a in auras]])
-    first_level = previous + 1 if previous else 1
+    first_level = min(level, previous + 1) if previous else 1
     order = [*_ASCENDANCY_ORDER.get(from_build_id or "", []), *[t["passive"] for t in tree["taken_in_order"] if t.get("ascendancy")]]
     _ASCENDANCY_ORDER[build_id] = order
     guide_stage = _guide_stage(stats, build_id, stage, _level_range(previous, level, stage), gear, tree["taken_in_order"], unanswered, granted, supports, auras, order)
@@ -1116,6 +1167,11 @@ def draft_stage(
             _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
             guide_stage["skills"].append({"label": f"{before} (until level {need - 1})", "gems": [before], "role": "Leveling", "weapon_set": "Both"})
     how_to_play, upkeep = _rotation(conn, guide_stage, bool(skill.get("minion")))
+    if source:
+        for phase in ("mapping", "bossing"):
+            steps = how_to_play[phase]
+            steps[:] = [s for s in steps if s.get("skill") != "Ethereal Knives"]
+            steps.insert(0, {"skill": "Ethereal Knives", "detail": auras[-1]["note"], "stages": [guide_stage["stage_id"]]})
     if upkeep:
         guide_stage["mechanic_upkeep"] = upkeep
     fixes = upgrades.fix_first(client, conn, build_id, stage_type=stage)
@@ -1124,7 +1180,8 @@ def draft_stage(
         "grade": feel["grade"],
         "damage_budget": feel["dps"],
         "remediation": feel["remediation"],
-        "measured": {**gearing._shown(gearing._state(client, build_id)), "spirit_free": stats["defense"].get("spirit_unreserved")},
+        "measured": {**gearing._shown(gearing._state(client, build_id)), "spirit_free": _spirit_left(stats, spirit_limit),
+                     "spirit_reserved": stats["defense"].get("spirit_reserved")},
         "not_good_yet": [
             *([f"{skill['name']} and the buffs need {-spirit:.0f} more Spirit than the character has at level {level}, so the game switches something off. "
                "Spirit comes from quest rewards, a sceptre and some body armours: draft this skill at a later level, or choose another one."]
@@ -1153,7 +1210,20 @@ def draft_stage(
         out["changed_for_mana"] = notes
     if skill.get("asked_as"):
         out["skill_name_resolved"] = f"'{skill['asked_as']}' is not a gem name, so {skill['name']} was drafted. Check that it is the skill the player meant."
-    free = float(stats["defense"].get("spirit_unreserved") or 0)
+    if limits:
+        guide_stage["player_limits"] = out["player_limits"] = limits
+        if spirit_limit is not None:
+            out["measured"]["spirit_available_on_gear_and_tree"] = stats["defense"].get("spirit")
+            out["measured"]["spirit_limit"] = spirit_limit
+        if limits.get("total_exalted") is not None:
+            out["price_check"] = "Unpriced gear targets. List all purchases and quantities before claiming this fits the total budget."
+        findings = out["limit_findings"] = check_limits(limits, None, stats)
+        out["not_good_yet"].extend(f["message"] for f in findings if f["severity"] == "error")
+    if need_button:
+        out["not_good_yet"].append("Extraction needs Impales. " + (
+            "Measure the full cycle including time to apply them before comparing DPS." if source else
+            "Missing an Impale source. Choose another skill or allow a setup button."))
+    free = _spirit_left(stats, spirit_limit)
     if free >= 30 and (buffs := _buffs_to_consider(conn, free, fitting, skill["name"], stats["offense"], str(((stats.get("equipment") or {}).get("Weapon 2") or {}).get("base_name") or ""))):
         out["spirit_unused"] = {
             "what": f"{free:.0f} Spirit is free. PoB2 measured no gain from a persistent buff the character can use, but it leaves many effects out. Pick one by its text, add it with set_skill_setup and to the stage's `skills`, or tell the player which one.",
@@ -1169,12 +1239,20 @@ def draft_stage(
         out["damage_not_counted"] = {"note": damage_coverage.NOTE, **coverage}
     if level >= _ASCENDANCY_FROM_LEVEL and (stats["character"].get("ascendancy_name") or "None") == "None":
         out["ascendancy_missing"] = f"Players choose an ascendancy around level 22. Draft this stage again with `ascendancy`: {' or '.join(_ascendancies(conn, str(stats['character'].get('class_name'))))}."
-    if feel["grade"] == "D":
+    if feel["grade"] == "D" and skill["name"] not in CYCLE_SKILLS:
         out["too_weak"] = (
             f"{skill['name']} is too weak for this stage even with supports, passives and gear, and a guide with it will be refused. "
             "Draft the stage again with another main skill (rank_main_skills) and compare. A leveling guide may use one skill early and another later."
         )
-    return prepare_draft(out, curses)
+    prepare_draft(out, curses, setup)
+    if skill["name"] in CYCLE_SKILLS:
+        requirement = ("Measure knife hits, extraction timing and blade uptime from zero Impales." if need_button
+                       else "Record the incoming hits that enable Duplicity during the measurement.")
+        for profile in guide_stage["damage_profiles"].values():
+            profile.update(dps=None, method="Unverified. PoB2 does not model the complete cycle.", assumptions=[requirement])
+        out["measured"]["snapshot_damage"] = out["measured"].pop("damage", None)
+        out["measured"]["damage"] = None
+    return out
 
 
 __all__ = ["draft_stage", "rank_main_skills"]

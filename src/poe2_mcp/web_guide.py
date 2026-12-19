@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from poe2_mcp import damage_coverage, privacy
-from poe2_mcp.condition_checks import measure_curses
+from poe2_mcp.condition_checks import CYCLE_SKILLS, measure_curses, measure_setup, recorded_cycle_rate
 from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
 from poe2_mcp.guide_preflight import (
@@ -804,6 +804,7 @@ def _compact_stage_for_ui(st: Any) -> dict[str, Any]:
             },
             "offense": ls.get("offense") or {},
             "defense": ls.get("defense") or {},
+            **({"setup_check": ls["setup_check"]} if ls.get("setup_check") else {}),
         }
     return d
 
@@ -4148,7 +4149,7 @@ __EXTRA_CSS__
   // Publishing measures what each stat is worth on this build and stores one search per item in trade_searches.
   // Guides without them can only be searched by name or item type.
   function buildPoE2TradeUrl(item) {
-    if (!item) return "";
+    if (!item || DATA.selfFound) return "";
     const own = safeTradeUrl(item.gp && item.gp.trade_url);
     if (own) return own;
     if (item.otherKind) return ""; // nothing was measured for it, and a search by type alone finds poor items
@@ -4181,6 +4182,7 @@ __EXTRA_CSS__
 
   // The last stage's links chase the guide's own items. Every earlier stage's links are open to other bases.
   function tradeNote(stage) {
+    if (DATA.selfFound) return "Self-found gear. Use these stats to compare drops and crafts.";
     const searches = Object.values(stage.trade_searches || {}).filter(s => s && s.weights);
     if (!searches.length) return "Trade links need you logged in to pathofexile.com";
     const budget = Math.max(0, ...searches.map(s => Number(s.max) || 0));
@@ -4498,8 +4500,10 @@ __EXTRA_CSS__
     const audit = st.feel_audit?.dps || {};
     const sustain = audit.sustained_summary ? '<div class="dmg-row"><strong>Resource check</strong> ' +
       esc(audit.sustained_summary) + '<div class="dmg-meta">' + asList(audit.sustained_assumptions).map(esc).join(' ') + '</div></div>' : '';
-    if (!rows.length && !sustain) return "";
-    return '<div class="subpanel"><h4>Damage Estimates</h4>' + sustain + rows.map(({ label, p }) => {
+    const mapNote = st.live_stats?.setup_check?.mapping?.summary;
+    const mapping = mapNote ? '<div class="dmg-row"><strong>Mapping</strong> ' + esc(mapNote) + '</div>' : '';
+    if (!rows.length && !sustain && !mapping) return "";
+    return '<div class="subpanel"><h4>Damage Estimates</h4>' + mapping + sustain + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
       return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
@@ -4662,6 +4666,8 @@ __EXTRA_CSS__
       dpsBoxesHtml = dmgProfiles.map(({ label, p }) =>
         '<div class="stat-box"><div class="stat-k">' + label + (!hasDps(p.dps) && dmgRange(p.total_damage) ? ' Damage per Combo' : ' DPS') + '</div><div class="stat-v">' + (hasDps(p.dps) ? fmtDps(p.dps) : fmtRange(p.total_damage) || fmtDps(p.dps)) + '</div></div>'
       ).join("");
+    } else if (["Blade Vortex", "Duplicity"].includes(off.main_skill_name)) {
+      dpsBoxesHtml = '<div class="stat-box"><div class="stat-k">Cycle DPS</div><div class="stat-v">Unverified</div></div>';
     } else if (mapS || bossS) {
       const clearDps = mapS ? mapS.combined_dps : null;
       const fullTrig = (mapS && mapS.full_dps && mapS.full_dps > clearDps * 1.05) ? (' <span style="font-size:11px;color:var(--muted-foreground);">(' + fmtNum(mapS.full_dps) + ' full)</span>') : '';
@@ -5544,6 +5550,7 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "agentSnippet": "" if agent_prefix else eff_snippet,
         "howToPlay": getattr(spec, "how_to_play", {}) or {},
         "tradeLeague": current_league(),
+        "selfFound": bool(spec.player_limits.get("self_found")),
         "stages": [_compact_stage_for_ui(st) for st in spec.stages],
         "verificationTests": [vt.model_dump() for vt in spec.verification_tests],
         "validationFindings": spec.validation_findings,
@@ -5657,6 +5664,8 @@ def _damage_markdown(st: Any) -> list[str]:
     if audit.get("sustained_summary"):
         resource.append("- **Resource check** " + _md_text(audit["sustained_summary"]))
         resource.extend("  - " + _md_text(note) for note in audit.get("sustained_assumptions") or [])
+    if note := (((st.live_stats or {}).get("setup_check") or {}).get("mapping") or {}).get("summary"):
+        resource.append("- **Mapping** " + _md_text(note))
     profiles = [(k, st.damage_profiles[k]) for k in DAMAGE_PROFILE_KEYS if st.damage_profiles.get(k)]
     if profiles:
         lines = ["- **Damage Estimates:**"]
@@ -5671,6 +5680,8 @@ def _damage_markdown(st: Any) -> list[str]:
             lines.append(f"    - Method: {_md_text(p.get('method')) or 'not stated'}")
         return lines + resource
     off = (st.live_stats or {}).get("offense", {})
+    if off.get("main_skill_name") in CYCLE_SKILLS:
+        return ["- **Cycle DPS** Unverified. A timed rotation is required."] + resource
     metrics = [
         f"{label} `{off[key]:,.1f}`"
         for key, label in (
@@ -5864,7 +5875,7 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
             for g in st.damage_gaps:
                 mechanic, effect, handled = (_md_text(g.get(k)) for k in GAP_FIELDS[:3])
                 lines.append(f"  - **{mechanic}:** {effect} {_md_gap_status(g, st.damage_profiles)} {handled}")
-        if map_s or boss_s or amb_s:
+        if (map_s or boss_s or amb_s) and ((st.live_stats or {}).get("offense") or {}).get("main_skill_name") not in CYCLE_SKILLS:
             scen_parts: list[str] = []
             if map_s:
                 scen_parts.append(f"Mapping Clear {_md_dps(map_s.get('combined_dps'))}" + (f" (Full w/ triggers `{map_s['full_dps']:,.1f}`)" if is_valid_dps(map_s.get("full_dps")) else ""))
@@ -6101,12 +6112,17 @@ def _shown_stats(stats: dict[str, Any]) -> dict[str, Any]:
     return {**{k: stats[k] for k in keys}, "inferred_base_flags": stats.get("inferred_base_flags", []), "unused_slots": stats.get("unused_slots") or []}
 
 
-def _measured_stats(client: PoB2Client, build_id: str, stats: dict[str, Any]) -> dict[str, Any]:
+def _measured_stats(client: PoB2Client, build_id: str, stats: dict[str, Any], st: Any = None) -> dict[str, Any]:
     shown = _shown_stats(stats)
     if check := measure_curses(client, build_id, stats):
         shown["curse_check"] = check
+    coverage = damage_coverage.for_build(client, build_id)
+    setup = measure_setup(client, build_id, stats, check, getattr(st, "mapping_uptime", None),
+                          getattr(st, "mapping_skills", []), coverage=coverage)
+    if setup:
+        shown["setup_check"] = setup
     shown["warnings"] = [*(shown["warnings"] or []), *other_set_warnings(client, build_id, stats)]
-    return {**shown, "damage_not_counted": damage_coverage.for_build(client, build_id)}
+    return {**shown, "damage_not_counted": coverage}
 
 
 def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list[dict[str, Any]]) -> bool:
@@ -6123,7 +6139,7 @@ def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list
             temp = opened["build_id"]
             try:
                 # The code is what gets published, so its own measurements replace whatever stats came with the guide.
-                st.live_stats = _measured_stats(client, temp, opened["stats"])
+                st.live_stats = _measured_stats(client, temp, opened["stats"], st)
             finally:
                 client.call("delete_session", build_id=temp)
             return True
@@ -6183,7 +6199,7 @@ def _hydrate_guide(
             else:
                 exp["xml"] = strip_identifiers(drop_unequipped_items(exp["xml"]))
                 st.pob_code = encode_pob_code(exp["xml"])
-                st.live_stats = _measured_stats(client, st.build_id, exp["stats"])
+                st.live_stats = _measured_stats(client, st.build_id, exp["stats"], st)
                 refreshed = True
                 xml_by_stage[st.stage_id] = exp["xml"]
         elif refresh_live:
@@ -6193,18 +6209,41 @@ def _hydrate_guide(
         for sk in st.skills:
             if sk.gems and (measured := spirit.get(str(sk.gems[0]).strip().lower())):
                 sk.spirit_cost = float(measured)
+        main = (st.live_stats.get("offense") or {}).get("main_skill_name")
+        if not main and not refreshed:
+            main = next((p.get("skill") for p in st.damage_profiles.values()
+                         if isinstance(p.get("skill"), str) and p["skill"] in CYCLE_SKILLS), None)
+            if main:
+                st.live_stats.setdefault("offense", {})["main_skill_name"] = main
+        if main in CYCLE_SKILLS and not refreshed:
+            # A pre-upgrade import can have both a cached grade and unsupported profile numbers.
+            st.feel_audit = {}
+            st.scenarios = {}
+            st.live_stats.pop("setup_check", None)
+            for key, p in st.damage_profiles.items():
+                if key == "rotation" and recorded_cycle_rate(main, p) is not None:
+                    continue
+                if p.get("dps") or p.get("total_damage"):
+                    p.pop("total_damage", None)
+                    p.update(dps=None, method="Unverified. Recheck this skill over a measured rotation.")
+                    findings.append(finding("warning", "legacy_cycle_unverified", f"stages[{i}].damage_profiles.{key}",
+                                            f"Withheld cached {main} damage without an observed cycle."))
         if st.live_stats and (refreshed or not st.feel_audit):
             kwargs: dict[str, Any] = {}
             # Authored scenarios and old scorecards are for display. They cannot override
             # measured costs, recovery, skill tags or damage in the published grade.
             rotation = (st.damage_profiles or {}).get("rotation") or {}
             ordinary = (st.damage_profiles or {}).get("ordinary") or {}
-            if is_valid_dps(rotation.get("dps")):
+            if st.live_stats.get("offense", {}).get("main_skill_name") in CYCLE_SKILLS:
+                kwargs["cycle_profile"] = rotation
+            elif is_valid_dps(rotation.get("dps")):
                 kwargs["guide_dps"] = (float(rotation["dps"]), "DPS over the whole rotation")
             elif is_valid_dps(ordinary.get("dps")):
                 kwargs["ordinary_dps"] = float(ordinary["dps"])
             else:
-                before_curse = (st.live_stats.get("curse_check") or {}).get("without_curses")
+                before_curse = (st.live_stats.get("setup_check") or {}).get("without_setup")
+                if before_curse is None:
+                    before_curse = (st.live_stats.get("curse_check") or {}).get("without_curses")
                 if before_curse is not None:
                     kwargs["ordinary_dps"] = float(before_curse)
             buttons = _rotation_buttons(spec, st)
@@ -6348,7 +6387,7 @@ def _check_and_render(
         if errors == {"not_playable"} and refresh_live and client is not None:
             findings.extend(_check_weak_points(spec, client))
         return xml_by_stage, findings, None
-    if trade_searches and client is not None:
+    if trade_searches and client is not None and not spec.player_limits.get("self_found"):
         findings.extend(_add_trade_searches(spec, client, remeasure=refresh_live))
     if refresh_live and client is not None:
         findings.extend(_check_weak_points(spec, client))

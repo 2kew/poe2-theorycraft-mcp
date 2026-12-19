@@ -488,13 +488,24 @@ def test_combo_rejects_a_version_that_cannot_extract(pob: PoB2Client, stat_set: 
         pob.call("delete_session", build_id="vortex")
 
 
-def test_stealth_knives_impale_without_a_support(pob: PoB2Client) -> None:
+def test_selected_knives_version_is_kept_and_stealth_is_only_an_alternative(pob: PoB2Client) -> None:
     knives, strike = _index(pob, "Ethereal Knives"), _index(pob, "Viper Strike")
     pob.call("clone_build", source_build_id="inf", new_build_id="bare")
-    pob.call("set_skill_group", build_id="bare", group_index=knives, gems=[{"name": "Ethereal Knives", "level": 20}], weapon_set=1)
-    out = impale.estimate_impale_combo(pob, "bare", knives, strike)
-    assert out["impale_skill"] == "Ethereal Knives (from Stealth)"
-    pob.call("delete_session", build_id="bare")
+    try:
+        pob.call("set_skill_group", build_id="bare", group_index=knives, gems=[{"name": "Ethereal Knives", "level": 20, "stat_set_index": 1}], weapon_set=1)
+        out = impale.estimate_impale_combo(pob, "bare", knives, strike)
+        assert out["impale_skill"] == "Ethereal Knives (standard)"
+        assert out["impale_stat_set"] == {"index": 1, "label": "Standard"}
+        assert not any("Stealth" in r for r in out["requirements"])
+        (stealth,) = out["other_versions"]
+        assert stealth["impale_skill"] == "Ethereal Knives (from Stealth)" and stealth["impale_stat_set"] == 2
+        assert any("Stealth" in r for r in stealth["requirements"])
+        asked = impale.estimate_impale_combo(pob, "bare", knives, strike, impale_stat_set=2, compare_versions=False)
+        assert asked["impale_skill"] == "Ethereal Knives (from Stealth)" and "other_versions" not in asked
+        with pytest.raises(ValueError, match="no stat set 9"):
+            impale.estimate_impale_combo(pob, "bare", knives, strike, impale_stat_set=9)
+    finally:
+        pob.call("delete_session", build_id="bare")
 
 
 def test_throwaway_copies_leave_the_open_build_as_default(pob: PoB2Client) -> None:

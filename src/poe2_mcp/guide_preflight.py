@@ -28,7 +28,7 @@ Finding = dict[str, Any]
 DAMAGE_PROFILE_KEYS = ("ordinary", "buffed", "rotation")
 DAMAGE_PROFILE_FIELDS = ("dps", "skill", "variant", "enemy", "assumptions", "method")
 # Damage of one whole combo, a number or [low, high], for a burst that has no honest DPS.
-DAMAGE_PROFILE_OPTIONAL = ("total_damage",)
+DAMAGE_PROFILE_OPTIONAL = ("total_damage", "recorded_seconds", "starting_impales", "incoming_hits", "measurement_source")
 UPKEEP_FIELDS = ("mechanic", "source", "action", "when")
 GAP_FIELDS = ("mechanic", "effect", "handled", "counted_in")
 GAP_FIGURES = ("ordinary", "buffed", "rotation", "none")
@@ -249,6 +249,9 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
         "template": guide_template(kind),
         "accepted_values": {
             "stage_type": list(STAGE_TYPES),
+            "player_limits": ["level", "spirit", "max_buttons", "no_swap", "no_uniques", "self_found", "total_exalted"],
+            "purchases fields": ["item", "cost_exalted", "quantity"],
+            "mapping_uptime": "0 to 1 of main skill uses, with mapping_skills active",
             "weapon_set": ["Set 1", "Set 2", "Both"],
             "damage_profiles keys": list(DAMAGE_PROFILE_KEYS),
             "damage_profiles fields": list(DAMAGE_PROFILE_FIELDS),
@@ -265,9 +268,12 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
         )
         + " Each stage is its own build with supports, passives and gear for its level. Publishing refuses a stage where they are missing.",
         "notes": [
+            "Carry player_limits through unchanged. level is exact, spirit caps reservations, max_buttons counts active skills. Other keys are no_swap, no_uniques, self_found and total_exalted. List each stage's purchases as item, cost_exalted and optional quantity. Use covers_only for one requested checkpoint.",
+            "For mapping, set mapping_skills (e.g. Frost Bomb) and mapping_uptime (0 to 1 share of main-skill uses with the effects active). Describe how you maintain it in mapping steps. Keep ordinary damage free of manual setup.",
             f"Replace every '{PLACEHOLDER} ...>' marker. Publishing with one left in is refused.",
+            "Blade Vortex and Duplicity need a measured rotation. Leave ordinary and buffed DPS null. For a recorded rotation include measurement_source=in_game, recorded_seconds, total_damage, dps, method and either starting_impales=0 or incoming_hits for Duplicity.",
             "dps is a positive number, or null with a method such as 'not modeled in PoB2'. Never 0. For a one-use burst, leave dps null and put the damage of the whole combo in `total_damage` (a number or [low, high]).",
-            "damage_gaps needs one entry per mechanic in get_build_stats damage_not_counted, using that exact name. counted_in names the damage_profiles figure that contains your estimate, with `adds` = how much of that figure comes from the mechanic, or none. PoB2's own number never contains it. The page prints counted_in and adds next to your text, so `handled` does not need to say whether it is counted. Look the rule up with explain_keywords; a keyword's name does not tell you what it does (Neurotoxin is not a Poison: it paralyses and adds Chaos damage taken).",
+            "damage_gaps needs one entry per mechanic in get_build_stats damage_not_counted, using that exact name. counted_in names the damage_profiles figure that contains your estimate, with `adds` = how much of that figure comes from the mechanic, or none. Check setup_check first. PoB2 may already include part of an effect, such as Exposure. The page prints counted_in and adds next to your text, so `handled` does not need to say whether it is counted. Look the rule up with explain_keywords; a keyword's name does not tell you what it does (Neurotoxin is not a Poison: it paralyses and adds Chaos damage taken).",
             "ordinary = no temporary buffs. buffed = listed conditions on. rotation = averaged over the real button sequence, setup time included. Map stages (early_maps, endgame, pinnacle) need all three; campaign stages need only ordinary. Run estimate_rotation_cost with every button of the sequence first: it gives the shortest round the mana and cooldowns allow.",
             "Rotation steps may carry \"stages\": [stage_id] to limit a step to those stages, and \"optional\": true for buttons that are not core.",
             "gem_levels and gear_bases describe what the player uses at the START of a leveling step.",
@@ -1014,7 +1020,17 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
         dps = float(((st.live_stats or {}).get("offense") or {}).get("combined_dps") or 0)
         floor = STAGE_TARGETS[kind]["dps_floor"]
         claimed = max((float(p.get("dps") or 0) for p in (st.damage_profiles or {}).values() if isinstance(p, dict)), default=0)
-        if skills is not None and dps < 0.1 * floor and claimed < floor:
+        from poe2_mcp.condition_checks import CYCLE_SKILLS, recorded_cycle_rate
+        name = ((st.live_stats or {}).get("offense") or {}).get("main_skill_name")
+        if name in CYCLE_SKILLS:
+            cycle = recorded_cycle_rate(name, (st.damage_profiles or {}).get("rotation") or {})
+            if cycle is None:
+                add("cycle_required", "damage_profiles", f"{name} damage is unverified.",
+                    "Record a timed rotation with the starting conditions and total damage before recommending this stage.")
+            elif cycle < 0.1 * floor:
+                add("no_damage", "damage_profiles", f"The recorded cycle deals {cycle:,.0f} DPS.",
+                    "Improve the setup or choose another skill.")
+        elif skills is not None and dps < 0.1 * floor and claimed < floor:
             add("no_damage", "damage_profiles", f"the main skill deals {dps:,.0f} damage per second, and {floor:,.0f} is the least that works here.",
                 f"Check the main skill and its weapon on {build} (get_build_stats). If PoB2 cannot count this build's damage, give your estimate in damage_profiles with its method. Otherwise choose another skill (rank_main_skills, then draft_stage).")
         spirit = ((st.live_stats or {}).get("defense") or {}).get("spirit_unreserved")
@@ -1058,7 +1074,8 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
 
 def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
     """Run every check against a hydrated spec. Reads only; a pobb.in link in pob_code is not fetched."""
-    out = [*check_authored_fields(spec), *check_finished(spec)]
+    from poe2_mcp.player_limits import check_guide_limits, check_limits, stats_level
+    out = [*check_authored_fields(spec), *check_finished(spec), *check_guide_limits(spec)]
     weapon = ""
     if spec.requested_weapon.strip():
         try:
@@ -1069,6 +1086,8 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
     for i, st in enumerate(spec.stages):
         base = f"stages[{i}]"
         stats = st.live_stats or {}
+        if stats and spec.player_limits:
+            out.extend(check_limits(spec.player_limits, st, stats, spec=spec, path=base))
         actual = (stats.get("character") or {}).get("class_name")
         if actual and str(actual).casefold() != spec.base_class.strip().casefold():
             out.append(finding("error", "wrong_player_class", base + ".build_id",
@@ -1104,6 +1123,8 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
             for free in [f for f in (st.live_stats or {}).get("unused_slots") or [] if not kept_on_purpose(st, f.split(":")[0])]:
                 out.append(finding("warning", "unused_slot", f"{base}.live_stats.unused_slots", f"{free}. Fill it, or tell players what goes there."))
         spare = (((st.live_stats or {}).get("defense") or {}).get("spirit_unreserved")) or 0
+        if "spirit" in spec.player_limits and spec.player_limits.get("level", stats_level(stats)) == stats_level(stats):
+            spare = min(spare, spec.player_limits["spirit"] - ((stats.get("defense") or {}).get("spirit_reserved") or 0))
         if spare >= 30 and not st.simulation_only and not kept_on_purpose(st, "spirit"):
             out.append(finding("warning", "unused_spirit", f"{base}.skills", f"{st.label}: {spare:.0f} Spirit is not used. A persistent buff costs nothing else, so add one, or say what it is kept for in kept_on_purpose: {{\"spirit\": \"...\"}}."))
         out.extend(check_damage_gaps(st, base))
