@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from poe2_mcp import damage_coverage, privacy
-from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, POB2_DIR, USER_POB2_BUILDS_DIR, ensure_directories
+from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
 from poe2_mcp.guide_preflight import (
     BLOCKING_CODES,
@@ -53,7 +53,7 @@ from poe2_mcp.pob_client import PoB2Client, get_pob_client
 from poe2_mcp.pob_codec import check_build_xml, decode_pob_code, drop_unequipped_items, encode_pob_code, strip_code_identifiers, strip_identifiers
 from poe2_mcp.rotation_cost import other_set_warnings
 from poe2_mcp.trade_search import build_trade_searches, current_league
-from poe2_mcp.tree_layout import build_guide_tree_payload
+from poe2_mcp.tree_layout import build_guide_tree_payload, web_tree_assets
 
 
 _RADAR_AXES = [
@@ -86,7 +86,7 @@ def _icon_path_to_cdn_url(icon_path: str) -> str:
 
 def _stage_tree_assets(out_dir: Path, base_class: str) -> None:
     """Copy real PoE2 passive sprite sheets (frame.webp, skills.webp, class medallion) beside published HTML guides."""
-    src_dir = POB2_DIR / "src" / "TreeData" / "1_0"
+    src_dir = web_tree_assets()
     if not src_dir.is_dir():
         return
     dst_dir = out_dir / "assets" / "tree"
@@ -108,7 +108,7 @@ def _stage_tree_assets(out_dir: Path, base_class: str) -> None:
 
 def _inline_tree_asset_data_uri(filename: str) -> str:
     """Inline a PoE2 TreeData/1_0 .webp sprite sheet as a base64 data URI for zero-dependency standalone HTML."""
-    fp = POB2_DIR / "src" / "TreeData" / "1_0" / filename
+    fp = web_tree_assets() / filename
     if not fp.is_file():
         return ""
     try:

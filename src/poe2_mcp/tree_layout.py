@@ -47,6 +47,14 @@ def _default_tree_lua_path() -> Path:
     return (POB2_DIR / "src" / "TreeData" / "1_0" / "tree.lua").resolve()
 
 
+def web_tree_assets() -> Path:
+    """Use one matching set of WebP sheets and coordinates, even on PoB2's DDS export."""
+    vendor = _default_tree_lua_path().parent
+    if (vendor / "skills.webp").is_file() and (vendor / "frame.webp").is_file():
+        return vendor
+    return Path(__file__).resolve().parents[2] / "docs" / "assets" / "tree"
+
+
 @lru_cache(maxsize=2)
 def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
     """Parse PoB2 Patch 1_0 `tree.lua` geometry, connections, and class-switchable options."""
@@ -117,6 +125,15 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
             key = sm.group(1) or sm.group(2)
             bg_sprites[key] = [int(sm.group(5)), int(sm.group(6)), int(sm.group(4)), int(sm.group(3))]
 
+    # Recent PoB2 uses DDS textures. The viewer already ships WebP sheets. Look
+    # up their rectangles by art path, keeping all gameplay data in the new tree.
+    atlas = web_tree_assets() / "atlas.json"
+    if not skill_sprites and not frame_sprites and atlas.is_file():
+        coords = json.loads(atlas.read_text(encoding="utf-8"))
+        frame_sprites = coords["frames"]
+        bg_sprites = coords["backgrounds"]
+        skill_sprites = {key + ext: rect for key, rect in coords["icons"].items() for ext in (".dds", ".png")}
+
     asc_backgrounds: dict[str, dict[str, Any]] = {}
     class_backgrounds: dict[str, dict[str, Any]] = {}
     m_cls_blk = re.search(r"^\tclasses=\{(.*?)\n\t\},", txt, re.M | re.S)
@@ -170,6 +187,10 @@ def load_tree_layout(tree_lua_path: str | None = None) -> dict[str, Any]:
             if not m_id:
                 continue
             if "\n\t\t\tisOnlyImage=true" in ch or "\n\t\t\tisProxy=true" in ch:
+                continue
+            # Quest rewards are free and have no graph edges. Some real
+            # ascendancy choices are also free, so keep those on the tree.
+            if '\n\t\t\tstringId="QuestFlagRewardPassive' in ch:
                 continue
             nid = int(m_id.group(1))
             m_g = re.search(r"\n\t\t\tgroup=(\d+)", ch)

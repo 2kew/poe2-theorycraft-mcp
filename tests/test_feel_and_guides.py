@@ -375,6 +375,30 @@ def test_tree_layout_geometry_and_pob_overrides() -> None:
         assert len(tp["stages"][1]["order"]) >= 28
 
 
+def test_tree_art_survives_the_dds_export_and_quest_rewards_stay_off_the_map(tmp_path: Path) -> None:
+    import json
+
+    layout = tree_layout.load_tree_layout()
+    assert layout["frame_sprites"] and layout["bg_sprites"]["BGTree"]
+    assert layout["nodes"][49220]["options"]["Shadow"]["icon_rect"]
+    assert layout["asc_backgrounds"]["Assassin"]["rect"]
+    assert 7753 not in layout["nodes"]  # Uhtred's Boon is a quest reward
+    assert 8415 in layout["nodes"]  # free ascendancy choice
+    web_guide._stage_tree_assets(tmp_path, "Shadow")
+    for name in ("skills.webp", "frame.webp", "group-background.webp", "background-shadow.webp"):
+        assert (tmp_path / "assets" / "tree" / name).read_bytes()[8:12] == b"WEBP"
+        assert web_guide._inline_tree_asset_data_uri(name).startswith("data:image/webp;base64,")
+
+    public = json.loads((Path(__file__).resolve().parents[1] / "docs/data/tree_1_0.json").read_text(encoding="utf-8"))
+    nodes = [*public["main"]["nodes"], *(node for asc in public["ascendancies"].values() for node in asc["nodes"])]
+    assert {node[0] for node in nodes} == set(layout["nodes"])
+    for node in nodes:
+        local = layout["nodes"][node[0]]
+        if local["icon_key"]:
+            assert node[6] >= 0
+            assert public["spriteIcons"][node[6]] == local["icon_rect"]
+
+
 def test_showcase_embeds_fit_size_budget() -> None:
     import json
 

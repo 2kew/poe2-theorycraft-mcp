@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from poe2_mcp import privacy, tree_layout, web_guide
-from poe2_mcp.config import DB_PATH, GUIDES_DIR, POB2_DIR
+from poe2_mcp.config import DB_PATH, GUIDES_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec, PUBLIC_VIEWER_BASE_URL, decode_guide_share_code, encode_guide_share_code, format_guide_share_url
 from poe2_mcp.guide_preflight import build_report, check_private_data, run_preflight
 from poe2_mcp.pob_codec import strip_code_identifiers
@@ -39,17 +39,19 @@ UNLISTED_SLUGS = ("shadow-infiltrator-spectral-impale-dagger",)
 
 
 def _copy_tree_assets(docs_dir: Path) -> list[str]:
-    src_dir = POB2_DIR / "src" / "TreeData" / "1_0"
+    src_dir = tree_layout.web_tree_assets()
     dst_dir = docs_dir / "assets" / "tree"
     dst_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for name in ("frame.webp", "skills.webp", "group-background.webp"):
         src = src_dir / name
         if src.exists():
-            shutil.copy2(src, dst_dir / name)
+            if src.resolve() != (dst_dir / name).resolve():
+                shutil.copy2(src, dst_dir / name)
             copied.append(name)
     for src in sorted(src_dir.glob("background-*.webp")):
-        shutil.copy2(src, dst_dir / src.name)
+        if src.resolve() != (dst_dir / src.name).resolve():
+            shutil.copy2(src, dst_dir / src.name)
         copied.append(src.name)
     return copied
 
@@ -122,7 +124,7 @@ def _export_full_tree_json(docs_dir: Path) -> dict[str, Any]:
         dstats = list(n.get("stats") or [])
         # Some passives are different for each class: {class: [name, stats, icon]}
         by_class = {
-            cls: [opt["name"], opt["stats"], _icon_idx(opt)]
+            cls: [opt["name"], opt["stats"], _icon_idx(opt) if opt.get("icon_rect") else ic_idx]
             for cls, opt in (n.get("options") or {}).items()
             if cls in class_starts and (opt["name"], opt["stats"]) != (dname, dstats)
         }
