@@ -1,0 +1,160 @@
+# Testing a build against actual play
+
+## Ask the agent for a fight
+
+> Take this build and compare a lone boss with five packs. I can attack for one second in four on the boss. Use the mana flask I have equipped. Show how many times I drink, time lost waiting for mana, and how the answer changes without a flask. Tell me which inputs you had to assume.
+
+Use `simulate_encounter` with a live PoB2 `build_id`. The tool measures the main skill on a temporary copy. The following scenario is a **hypothetical** single boss.
+
+```json
+{
+  "build_id": "example",
+  "scenario": {
+    "kind": "boss", "target_life": 50000, "seconds": 45,
+    "active_seconds": 1, "period_seconds": 4,
+    "incoming_hit": 800, "incoming_interval": 3,
+    "dodge_chance": 0.65, "dodge_seconds": 0.6
+  },
+  "trials": 50, "seed": 7, "trace_limit": 30
+}
+```
+
+Time starts at first action opportunity. The example gives the player one second to act, followed by three seconds moving, on a repeating four-second schedule. Incoming hits are raw physical damage. Omit them for a pure damage and resource test. That test tells you nothing about surviving the boss. Specify the enemy life independently. Do not backsolve life from the very kill time being tested.
+
+| Kind | PoB2 enemy | Limit in seconds | Default opportunity |
+| --- | --- | ---: | --- |
+| mapping | Normal | 60 | continuous, five packs with 1.5 seconds between packs |
+| rare | Normal | 15 | 3 seconds in 4 |
+| boss | Boss | 45 | 3 seconds in 4 |
+| pinnacle | Pinnacle | 120 | 2 seconds in 4 |
+| emergency | Boss | 10 | 1 second in 4 |
+
+The presets are editable assumptions. Mapping treats each pack as one target with `target_life` and credits `kills_per_pack` kills on clear. To compare six weak enemies hit simultaneously against six fought in sequence you would need different effective pack life. Geometry, monster AI, individual rare modifiers and server timing are outside this model.
+
+### Boss phases and Uber encounters
+
+For an Uber fight set `kind` to `pinnacle` and `uber` to `true`. PoB2 applies its Uber damage reduction. Enter raw life to avoid counting the reduction twice. Confirm the boss, difficulty, patch and modifiers independently. The preset alone cannot identify a specific boss.
+
+A hypothetical two-phase encounter might use the following scenario.
+
+```json
+{
+  "kind": "pinnacle", "uber": true, "seconds": 90,
+  "target_life": 200000,
+  "phases": [{"life": 90000, "pause_after": 5}, {"life": 110000}]
+}
+```
+
+Boss and pinnacle encounters accept two to eight life bars. Their life must add up to `target_life`. A phase break discards overkill and clears effects on the target, including ongoing burns. Only the final phase awards a kill. During the pause, player recovery, flask timers, degeneration and cooldowns continue. No attacks land on either side. DPS and the time limit include pauses. Set `trace_limit` above zero to inspect individual phase timings in `example.phases`. Use this model only for transitions that behave like fresh targets. It cannot describe a boss that retains debuffs through invulnerability.
+
+### Incinerate
+
+The default assumes a player starts with full fuel. Set `start_fuel_seconds` to test another starting amount. PoB2 supplies gem stats including effective quality. Mana spent casting a simulated curse or Sigil of Power can refill fuel. A free cast adds none. Each pulse costs its duration in fuel, paid at the start even if the target dies mid-pulse. A fresh channel needs both the minimum starting amount and enough fuel and time for the shortest channel rounded up to whole pulses.
+
+With the local game text, keyword, PoB2 calculation and Ignite chance checks satisfied, the model applies Compounding Ignite at the interval in the extracted text. The first application is one interval after the start. Damage uses PoB2’s average unmitigated damage per application multiplied by the target effect and divided by Ignite duration. The simulator refuses separate Ignite stacks. It resets the saved channelling time on a copy and samples whole-second damage changes through the usable fuel range. Each application replaces the previous Ignite of that channel. On restart the count resets and the strongest lingering Ignite deals damage. Casting speed affects channel pulses separately. This assumes every application ignites, which may overstate opening damage. Without the supporting data the result warns and uses a single refreshing Ignite. Fire Infusion, Ignited Ground and other manual mana spenders remain outside the model. Check `prediction.fuel_wait_seconds` to see how much available attack time the player lost to insufficient fuel.
+
+### Viper Strike
+
+This forecasts repeated direct stabs in melee range. Each press rolls hit and poison chance separately for each hand. Both hands deal their direct damage together. The main hand applies poison first. Only the first successful application against an unpoisoned target receives the opening bonus. Each poison continues during movement and expires on its own clock. Only the strongest poisons up to the measured stack limit contribute damage.
+
+PoB2 supplies the opening and subsequent poison magnitudes. The profile checks the per-hand damage ranges against PoB2 and samples a uniform roll within the normal or critical range for each poison. Direct hits use their average damage on landing. The simulator reports mean applications, openings, peak stacks and poison damage in `prediction.poison`. A long break can let every poison expire and restore the opening bonus.
+
+Distance, Virulent Burst, Stealth, Ambush and other skills’ poisons are outside this model. Avoid using direct stabs to predict a rotation that relies on those effects. Treat the forecasts as simulations until an independent recording matches the build, encounter and actions.
+
+### Sigil of Power
+
+Start from the unbuffed skill. The simulator reads the cast rate before PoB2 caps it at the cooldown and measures hit and lingering damage separately at every stage. It checks that the stage bonuses also work with the curse disabled. PoB2 supplies the leech rate for each stage with and without the curse. Stored uses start full and recharge in sequence. When the linked Second Wind support doubles the single native use, the simulator gives two casts. Extra life recovery from Second Wind III is left out. The simulation spends time and resources to cast the Sigil before the curse when an opening allows it. If the cast uses another weapon set, supply the combined round trip in `sigil_swap_seconds` or select `use_sigil: false`. The simulator uses the main set for defences and maximum mana and starts the circle after returning.
+
+Compare `prediction` with `alternatives.without_sigil`. Check `sigil_casts`, `sigil_max_stage` and `sigil_uptime_seconds` alongside total damage. Each is a mean across trials. The default `sigil_position` of `return` assumes the player returns to the circle after every movement and counts the movement itself in uptime. With `leave`, a dodge or forced movement ends the benefit. Once the cooldown ends a fresh cast can replace the old circle, starting over at stage one. Phase breaks and new packs also clear the circle.
+
+Hits use the stage when they land. Lingering damage retains the multiplier at application. Stage gains require mana spent inside and at least one second since the previous stage. The simulator assumes at most one gain per spending action and carries at most one stage of spare mana. These positioning and timing rules are modelling assumptions.
+
+### Flasks, skills and comparisons
+
+Inspect `profile` before using a result. Where readings are unavailable, supply the label and starting charges in `flask_overrides`. For example, an unmodified Grand Mana Flask with a full start and no credited charge gain can be represented by the following input.
+
+```json
+{"mana_flask":{"charges":75,"capacity":75,"cost":10,"recovery":110,"seconds":2.5,"per_kill":0,"per_second":0}}
+```
+
+Set `per_kill` and `per_second` only with evidence for the encounter. A missing flask gives no recovery. A partly filled flask needs explicit starting charges. Use `life_flask` in the same way. Set `mana_threshold` or `life_threshold` in the scenario as a fraction between zero and one. Use `use_curse` and `use_flasks` to turn a behavior off.
+
+`prediction` gives the most frequent outcome and median elapsed time among trials with that outcome. Ties favor death then timeout. Other quantities are averages across all trials. `alternatives` compares removing flasks, the curse or the Sigil with everything else fixed. The optional trace shows one example trial. A trial count of 100 reduces sampling noise. It says nothing about how closely the model matches the game.
+
+For Essence Drain, look for both hit and debuff readings and the curse delay. Resonating Shield uses complete pulses with life and mana paid at the start of each pulse. The raised shield and changing enemy armour are approximations. A Falling Thunder `combo` is an explicit hypothesis with `shock_chance` per attack, `shock_seconds`, `builder_seconds`, `builder_hit`, `builder_mana_cost`, `builder_life_cost` and `extra_hit` for the charged attack. Confirm a legal zero-charge Shock source and Siphoning Strike with `review_build` first. Never assume every projectile hits the boss. Use `simulate_combat_loop` separately for trigger energy and cooldown studies. Never add its DPS to this forecast.
+
+## Measure gameplay accuracy locally
+
+Keep benchmark files under an ignored directory such as `_scratch/playtest/run01`. This workflow uses a local PoB2 export, a video player for manual annotation and `ffprobe` on PATH. It does not drive the game or upload recordings. Use ordinary gameplay captured with your own recorder. Keep clips, character exports and predictions private.
+
+1. Save each matching PoB2 XML or plain export code in the run directory. Check that gear, gem variants, points, enemy setting, area level and game patch correspond to the player you will record. Use the same starting resources and flask charges. Include map modifiers and difficulty in the target description.
+2. Create `plan.json` there. Give each attempt its own ID even when repeating a setup. Use a stable session ID for all footage from a sitting, including trims and re-encodes. Start with calibration runs. Tune any movement and flask assumptions on **calibration only**. Then prepare a new set of held-out fights with fixed inputs before playing them. Keep whole recordings and play sessions on one side of the split. Save the JSON score output from each run. When scoring the next run, include each earlier report with `--prior path/to/report.json` to flag reused session IDs and clip bytes. Re-encodes with a false new session ID cannot be detected. Include poor attempts.
+3. Run the prepare command below. It saves `predictions.json` and an empty `observations.json` without overwriting existing files. Save the prediction checksum independently before recording. A checksum catches accidental changes. It cannot authenticate the player, gameplay, prediction date or declared patch.
+4. Record continuous footage with visible mana, life, flasks and enemy death. Put local MP4, MKV or WebM files in the same folder. Fill the observation template from the footage. Keep identity fields intact. Use seconds from the start of the clip. Mark the first controllable combat frame and the first kill or death frame, or stop at the preset horizon for a timeout. Count actual flask activations. Mark `mana_wait` only if insufficient mana delayed an intended use. Review the annotation against the clip before setting `confirmed_in_game` to true. If the attempt differs from the planned setup, record the mismatch and repeat the entire evaluation with a corrected plan.
+5. Run the score command. It checks video presence, duration, content duplicates, overlapping intervals, split reuse, exact roster and build identifiers. It relies on human judgement for what happened on screen. Do not use synthetic clips, PoB2 screenshots, tooltips or simulations as evidence of play.
+
+Example **calibration** plan with illustrative numbers, to replace before collecting data.
+
+```json
+{
+  "patch": "1.0.0",
+  "fights": [
+    {
+      "id": "bow01", "session": "session01", "split": "calibration", "build": "bow.xml",
+      "target": "Replace with boss, area level and modifiers",
+      "scenario": {"kind":"boss","target_life":50000,"seconds":45,"active_seconds":3,"period_seconds":4}
+    }
+  ]
+}
+```
+
+```powershell
+.venv/Scripts/python.exe -m poe2_mcp.gameplay prepare _scratch/playtest/run01
+.venv/Scripts/python.exe -m poe2_mcp.gameplay score _scratch/playtest/run01
+```
+
+### Using Twitch, YouTube and other public gameplay
+
+Start by checking whether the creator shared the **actual loadout in the fight**. A guide can contain several skill sets, item sets and passive trees. A present-day ladder character can differ from the recorded character. Keep alternate setups, later updates and anonymized copies used to turn off buffs in development.
+
+Stage a development candidate with a public build link and a source. The parent directory must exist and the destination must be new.
+
+```powershell
+.venv/Scripts/python.exe -m poe2_mcp.gameplay_sources _scratch/guide-candidate https://pob.codes/b/WnPuy9SivZ4 --source 'https://www.youtube.com/watch?v=GM6iCYxc9B8'
+```
+
+This downloads the PoB code only. It also accepts `https://pobb.in/<id>`. The command saves cleaned `build.xml` and `candidate.json` with the source, digest, active selections and other loadouts. The XML main skill is a hint. Verify the actual active effect in PoB2 because a gem can grant more than one effect. The intake command never scores the video. Check the file for remaining personal details before sharing. Only use footage you have permission to process. A title, chapter length, sparse preview or creator's reported time is insufficient to annotate a fight. Measure the first controllable frame, outcome, resources and flask uses from continuous footage.
+
+- Use `calibration` for tuning and for any footage used to choose settings.
+- Use `retrospective` for previously viewed public recordings with scoreable fights. Do not measure time across a cut. Keep an incomplete or unmatched candidate in the screening log.
+- For `holdout`, select whole unseen recordings before seeing outcomes. Have a curator verify the game patch, encounter, build and initial resources without revealing titles, comments, timers or outcomes to the predictor. Fix the roster and forecast first. Have a separate annotator mark fights without access to predictions. Record all attempts in the selected interval, including deaths. Keep a log of exclusions. Never infer target health, attack windows or player skill from the test outcome.
+
+Add a `source` object to each public entry in `fights`. This illustrative example is for a previously viewed clip. Replace every identity and evidence field with the actual details. Use a stable public creator ID rather than a display name. Reuse the same session ID for all cuts from one sitting.
+
+```json
+{
+  "video_id": "youtube:example1234", "creator": "example_channel",
+  "upload_date": "2026-12-15", "target_life_basis": "datamined_table",
+  "target_life_reference": "Table and row for this area, difficulty and modifier set",
+  "patch_evidence": "Recording shows the patch in the login screen",
+  "build_evidence": "creator_pob_link", "build_matched": true,
+  "unedited_vod": false, "has_cuts": true, "exposure": "highlight_or_clip",
+  "outcome_blind": false, "preselected": false
+}
+```
+
+For Twitch use `twitch:<VOD number>`. A public holdout requires `unedited_vod`, `build_matched`, `outcome_blind` and `preselected` to be true, `has_cuts` false, `exposure` set to `unseen` and a matching source of build evidence. These declarations depend on human verification. For a new evaluation list one preselected fight ID per public creator or private session in the plan's top-level `independent_units` array. This prevents one long VOD dominating the confidence check.
+
+Keep a text file of previously screened platform IDs, one per line, and include it along with all earlier score reports. Neither file is discovered automatically.
+
+```powershell
+.venv/Scripts/python.exe -m poe2_mcp.gameplay score _scratch/playtest/run02 --prior _scratch/playtest/run01/report.json --exclude-sources _scratch/playtest/seen.txt
+```
+
+The reported `reliability_90_supported` applies only to the declared benchmark. It requires the sample and session checks below, the same scoring rules, and a 95% Wilson lower bound of at least 90% on the preselected independent fights. Even a perfect record needs at least 35 independent units. A checksum cannot establish independence, prove the date of a prediction or verify that the annotator supplied all prior reports. Older predictions without the new roster and scoring version remain diagnostic. Keep footage, personal data and exported characters out of git.
+
+### Reading the result
+
+The primary measure is the fraction of all held-out attempts that predict both the right outcome and the time to kill or death within 10% of the observed duration. A wrong outcome or a timeout scores a miss. A correct timeout still counts for outcome accuracy. The benchmark also reports per-encounter results, absolute flask-count error and Brier scores for death and mana waits. A Brier score of zero means perfect probability predictions. Lower is better.
+
+`sample_target_met` needs at least 90% success, 30 held-out fights, three distinct measured main skills and three held-out recordings, with at least five fights of each kind. These are project thresholds. A sample of 27 successes in 30 attempts meets the point estimate, but the uncertainty is large. The fight-level interval, `unadjusted_fight_wilson_95`, assumes independent fights and can be too narrow when attempts share a session. Inspect the independent session count and failures by build. The stricter `session_lower_bound_met` also requires the 95% Wilson lower bound on the proportion of entirely correct sessions to reach 90%. Even 30 perfect attempts in a single sitting count as just one successful session. Repeated fights from one session may be correlated. Do not generalize to other builds, patches or players. An independent reviewer should inspect the footage and check for selection bias. If you change the model after seeing a failure, those runs become development data. Freeze new predictions and reserve fresh footage for the next evaluation.

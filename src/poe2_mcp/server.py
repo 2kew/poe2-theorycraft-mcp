@@ -1331,6 +1331,56 @@ def rank_uniques_for_slot(
 
 
 @mcp.tool()
+def simulate_encounter(
+    build_id: str,
+    scenario: dict[str, Any],
+    flask_overrides: dict[str, Any] | None = None,
+    combo: dict[str, Any] | None = None,
+    trials: int = 20,
+    seed: int = 0,
+    trace_limit: int = 0,
+) -> dict[str, Any]:
+    """Test a player's actual attack windows, flask decisions and curse timing on a copy of a PoB2 build.
+
+    Example scenario={"kind":"boss","target_life":50000,"active_seconds":1,"period_seconds":4}.
+    Supply target_life per enemy or pack. Label estimates. Never infer it from the fight being tested.
+    kind is mapping, rare, boss, pinnacle or emergency. Optional seconds (max 300), use_flasks, use_curse,
+    mana_threshold, life_threshold, incoming_hit (raw physical, default 0), incoming_interval, dodge_chance,
+    dodge_seconds. Mapping also takes packs, kills_per_pack and travel_seconds. Probabilities range from 0 to 1.
+    For pinnacle, uber=true uses PoB2 Uber defenses. Boss and pinnacle can specify phases, a list of
+    2-8 objects with life and optional pause_after in seconds. Phase life must sum to target_life.
+    Incinerate accepts start_fuel_seconds. Assume full fuel only when the player can prepare it.
+    Viper Strike models direct close-range stabs and timed poisons. Ambush, distance-triggered
+    Virulent Burst and other skills are omitted. Check prediction.poison before comparing with play.
+    For Sigil of Power set sigil_position to return (default) or leave after movement. If the skill
+    uses another weapon set supply sigil_swap_seconds for both swaps combined or set use_sigil=false.
+    flask_overrides accepts mana_flask or life_flask with charges, capacity, cost, recovery, seconds, per_kill
+    and per_second. Use measured values. No free refills. For Falling Thunder only, optional combo hypotheses
+    need shock_chance, shock_seconds, builder_seconds, builder_hit, builder_mana_cost, builder_life_cost, extra_hit.
+    Compare prediction with alternatives on identical settings. trace_limit (0..200) shows the first trial.
+    These are simulations. Never present them as gameplay observations or as verified accuracy.
+    """
+    from pydantic import ValidationError
+    from poe2_mcp.encounter_runner import forecast
+
+    try:
+        return forecast(get_pob_client(), build_id, scenario, flask_overrides=flask_overrides,
+                        combo=combo, trials=trials, seed=seed, trace_limit=trace_limit)
+    except ValidationError as exc:
+        errors = []
+        for issue in exc.errors()[:6]:
+            location = ".".join(map(str, issue["loc"])) or exc.title
+            errors.append(f"{location}: {issue['msg']}")
+        return {"ok": False, "error": "invalid_encounter", "message": ". ".join(errors)}
+    except (RuntimeError, KeyError) as exc:
+        if "Unknown build_id" in str(exc):
+            return {"ok": False, "error": "unknown_build", "message": "Create or import the build first."}
+        raise
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_encounter", "message": str(exc)}
+
+
+@mcp.tool()
 def simulate_combat_loop(
     duration_s: float = 15.0,
     tick_ms: int = 33,

@@ -1,0 +1,414 @@
+"""Measure a PoB2 build once, then replay bounded, seeded player policies offline."""
+from __future__ import annotations
+
+import math
+from collections import Counter
+from statistics import mean, median
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class Inputs(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    """Keep unknown fields and accidental strings out of the simulation."""
+
+
+Amount = Annotated[float, Field(ge=0, le=1e15)]
+Positive = Annotated[float, Field(gt=0, le=1e15)]
+Interval = Annotated[float, Field(ge=0.01, le=3600)]
+Probability = Annotated[float, Field(ge=0, le=1)]
+
+
+class Flask(Inputs):
+    capacity: Positive
+    charges: Amount
+    cost: Positive
+    recovery: Positive
+    seconds: Interval
+    per_kill: Amount = 0
+    per_second: Amount = 0
+
+    @model_validator(mode="after")
+    def check_pool(self):
+        if max(self.charges, self.cost) > self.capacity:
+            raise ValueError("Flask charges and cost cannot exceed capacity.")
+        return self
+
+
+class Combo(Inputs):
+    """An explicit hypothesis. No implied projectile overlaps or free charges."""
+    shock_chance: Probability
+    shock_seconds: Interval
+    builder_seconds: Interval
+    builder_hit: Amount
+    builder_mana_cost: Amount
+    builder_life_cost: Amount
+    extra_hit: Amount
+
+
+class Curse(Inputs):
+    action_seconds: Interval
+    delay: Amount
+    seconds: Interval
+    mana_cost: Amount
+    life_cost: Amount
+    hit: Amount
+    dot_dps: Amount = 0
+    life_leech: Amount | None = None
+    mana_leech: Amount | None = None
+
+
+class RampStep(Inputs):
+    """Damage of one pulse after channelling for ``seconds``, each value read from PoB2 at that channel time."""
+    seconds: Annotated[float, Field(ge=0, le=60)]
+    hit: Amount
+    dot_dps: Amount
+    curse_hit: Amount | None = None
+    curse_dot_dps: Amount | None = None
+
+
+class CompoundingIgnite(Inputs):
+    """Ignites of one uninterrupted channel compound: the n-th application is n times the step's Ignite dps."""
+    interval_seconds: Annotated[float, Field(ge=0.01, le=10)]
+
+
+class Channel(Inputs):
+    """A channel limited by a stored resource (Incinerate's fuel), all in seconds of channelling."""
+    fuel_seconds: Amount
+    max_fuel_seconds: Positive
+    min_fuel_seconds: Amount
+    min_channel_seconds: Amount = 0
+    fuel_per_mana: Amount
+    ramp: list[RampStep] = Field(min_length=1, max_length=61)
+    compounding_ignite: CompoundingIgnite | None = None
+
+    @model_validator(mode="after")
+    def check_fuel(self):
+        if self.fuel_seconds > self.max_fuel_seconds or self.min_fuel_seconds > self.max_fuel_seconds:
+            raise ValueError("Fuel and the fuel needed to start cannot exceed maximum fuel.")
+        seconds = [step.seconds for step in self.ramp]
+        if seconds[0] != 0 or seconds != sorted(set(seconds)):
+            raise ValueError("Ramp steps must start at 0 seconds and increase.")
+        return self
+
+
+class StageLeech(Inputs):
+    life: Amount
+    mana: Amount
+    curse_life: Amount
+    curse_mana: Amount
+
+
+class Sigil(Inputs):
+    action_seconds: Interval
+    mana_cost: Amount
+    life_cost: Amount
+    cooldown: Interval
+    seconds: Interval
+    mana_per_stage: Positive
+    stage_delay: Interval
+    multipliers: list[Positive] = Field(min_length=1, max_length=8)
+    dot_multipliers: list[Positive] = Field(min_length=1, max_length=8)
+    stored_uses: int = Field(ge=1, le=10, default=1)
+    leech: list[StageLeech] | None = None
+
+    @model_validator(mode="after")
+    def check_stages(self):
+        if len(self.multipliers) != len(self.dot_multipliers):
+            raise ValueError("Sigil of Power needs a hit and damage-over-time measurement for each stage.")
+        if self.leech is not None and len(self.leech) != len(self.multipliers):
+            raise ValueError("Sigil of Power needs leech readings for each stage.")
+        return self
+
+
+class PoisonRoll(Inputs):
+    low: Amount
+    high: Positive
+    crit_low: Amount
+    crit_high: Amount
+    crit_chance: Probability
+
+    @model_validator(mode="after")
+    def check_roll(self):
+        if self.low > self.high or self.crit_low > self.crit_high or (self.crit_chance and not self.crit_high):
+            raise ValueError("Invalid poison roll range.")
+        return self
+
+
+class PoisonHand(Inputs):
+    hit_chance: Probability
+    poison_chance: Probability
+    hit: Amount
+    first_dps: Positive
+    repeat_dps: Positive
+    mana_on_hit: Amount = 0
+    life_on_hit: Amount = 0
+    roll: PoisonRoll | None = None
+
+
+class Poison(Inputs):
+    seconds: Interval
+    limit: int = Field(ge=1, le=8)
+    hands: list[PoisonHand] = Field(min_length=1, max_length=2)
+
+
+class Profile(Inputs):
+    skill: str = Field(min_length=1)
+    hit: Amount
+    action_seconds: Interval
+    mana_cost: Amount
+    life_cost: Amount
+    mana: Amount
+    life: Positive
+    energy_shield: Amount
+    mana_regen: Amount
+    life_regen: float = Field(ge=-1e15, le=1e15)
+    mana_leech: Amount
+    life_leech: Amount
+    phys_max_hit: Amount
+    block_chance: Probability
+    cooldown: Amount = 0
+    dot_dps: Amount = 0
+    dot_seconds: Amount = 0
+    curse: Curse | None = None
+    combo: Combo | None = None
+    mana_flask: Flask | None = None
+    life_flask: Flask | None = None
+    channel: Channel | None = None
+    sigil: Sigil | None = None
+    poison: Poison | None = None
+
+    @model_validator(mode="after")
+    def check_parts(self):
+        if self.poison:
+            if self.skill != "Viper Strike" or any((self.combo, self.channel, self.sigil, self.curse,
+                                                    self.dot_dps, self.dot_seconds)):
+                raise ValueError("Only direct Viper Strike stabs support timed poison here.")
+            expected = sum(h.hit * h.hit_chance for h in self.poison.hands)
+            if not math.isclose(expected, self.hit, rel_tol=1e-6):
+                raise ValueError("The expected Viper Strike hit must match the weapon readings.")
+        if (self.dot_dps or (self.curse and self.curse.dot_dps)) and not self.dot_seconds:
+            raise ValueError("Missing debuff duration.")
+        if self.combo and self.skill != "Falling Thunder":
+            raise ValueError("The optional Shock and charge loop requires Falling Thunder.")
+        if self.channel:
+            first = self.channel.ramp[0]
+            if self.skill != "Incinerate":
+                raise ValueError("The fuel-limited channel describes Incinerate only.")
+            if (first.hit, first.dot_dps) != (self.hit, self.dot_dps):
+                raise ValueError("The first ramp step must equal the profile's hit and dot_dps.")
+            if self.combo or self.cooldown:
+                raise ValueError("A fuel-limited channel cannot be combined with a combo loop or cooldown.")
+            if self.curse and any(s.curse_hit is None or s.curse_dot_dps is None for s in self.channel.ramp):
+                raise ValueError("With a curse, every ramp step needs its cursed hit and dot_dps.")
+        return self
+
+
+class Phase(Inputs):
+    """One life bar of a phased boss, with the pause (no target, no actions) before the next phase."""
+    life: Positive
+    pause_after: Annotated[float, Field(ge=0, le=300)] = 0
+
+
+class Scenario(Inputs):
+    kind: Literal["mapping", "rare", "boss", "pinnacle", "emergency"]
+    target_life: Positive
+    uber: bool = False
+    seconds: float = Field(ge=0.1, le=300)
+    packs: int = Field(ge=1, le=100)
+    kills_per_pack: int = Field(ge=1, le=100)
+    travel_seconds: float = Field(ge=0, le=60)
+    active_seconds: Interval
+    period_seconds: Interval
+    incoming_hit: Amount = 0
+    incoming_interval: float = Field(ge=0.1, le=300, default=2)
+    dodge_chance: Probability = 0
+    dodge_seconds: Interval = 0.6
+    use_flasks: bool = True
+    use_curse: bool = True
+    use_sigil: bool = True
+    sigil_position: Literal["return", "leave"] = "return"
+    sigil_swap_seconds: Annotated[float, Field(gt=0, le=10)] | None = None
+    life_threshold: Probability = 0.55
+    mana_threshold: Probability = 0.35
+    start_fuel_seconds: Annotated[float, Field(ge=0, le=60)] | None = None
+    phases: list[Phase] | None = Field(default=None, min_length=2, max_length=8)
+
+    @model_validator(mode="after")
+    def check_timing(self):
+        if self.uber and self.kind != "pinnacle":
+            raise ValueError("Use uber only with kind=pinnacle.")
+        if self.active_seconds > self.period_seconds:
+            raise ValueError("active_seconds cannot exceed period_seconds.")
+        if self.kind != "mapping" and (self.packs != 1 or self.kills_per_pack != 1 or self.travel_seconds):
+            raise ValueError("Pack kills and travel are for mapping only.")
+        if self.phases is not None:
+            if self.kind not in ("boss", "pinnacle"):
+                raise ValueError("Phases are for boss and pinnacle fights only.")
+            if self.phases[-1].pause_after:
+                raise ValueError("The final phase cannot have a pause after it.")
+            total = math.fsum(phase.life for phase in self.phases)
+            if not math.isclose(total, self.target_life, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError("Phase lives must add up to target_life.")
+        return self
+
+
+# Kind, target and timing are scenario inputs, never inferred from measured kill times.
+# Each preset defines the enemy setting, horizon, seconds available to act, and period.
+PRESETS = {
+    "mapping": ("Normal", 60, 4, 4),
+    "rare": ("Normal", 15, 3, 4),
+    "boss": ("Boss", 45, 3, 4),
+    "pinnacle": ("Pinnacle", 120, 2, 4),
+    "emergency": ("Boss", 10, 1, 4),
+}
+
+
+def scenario_inputs(scenario: dict) -> dict:
+    if not isinstance(scenario, dict):
+        raise ValueError("Provide an encounter object with kind and target_life.")
+    kind = scenario.get("kind", "boss")
+    if not isinstance(kind, str) or kind not in PRESETS:
+        raise ValueError("Choose mapping, rare, boss, pinnacle or emergency.")
+    _, horizon, active, period = PRESETS[kind]
+    mapping = kind == "mapping"
+    defaults = dict(kind=kind, seconds=horizon, active_seconds=active, period_seconds=period,
+                    packs=5 if mapping else 1, kills_per_pack=6 if mapping else 1,
+                    travel_seconds=1.5 if mapping else 0)
+    return Scenario.model_validate({**defaults, **scenario}).model_dump()
+
+
+def _summary(rows):
+    counts = Counter(row["outcome"] for row in rows)
+    # Ties go to the conservative outcome. Never report the fastest kill as typical.
+    outcome = max(("death", "timeout", "kill"), key=lambda key: counts[key])
+    matches = [row for row in rows if row["outcome"] == outcome]
+    return {
+        "outcome": outcome,
+        "elapsed_seconds": median(row["elapsed_seconds"] for row in matches),
+        "outcome_counts": dict(counts),
+        "death_probability": counts["death"] / len(rows),
+        "mana_wait_probability": mean(row["mana_wait_seconds"] > 0 for row in rows),
+        **({"poison": {key: round(mean(row["poison"][key] for row in rows), 4)
+                       for key in ("applications", "first_applications", "peak_stacks", "damage")}}
+           if "poison" in rows[0] else {}),
+        **({key: round(mean(row[key] for row in rows), 4)
+            for key in ("sigil_casts", "sigil_uptime_seconds", "sigil_max_stage")}
+           if "sigil_casts" in rows[0] else {}),
+        **({"fuel_wait_seconds": round(mean(row["fuel_wait_seconds"] for row in rows), 4)}
+           if "fuel_wait_seconds" in rows[0] else {}),
+        **({"phases_completed": round(mean(row["phases_completed"] for row in rows), 4),
+            "phase_wait_seconds": round(mean(row["phase_wait_seconds"] for row in rows), 4),
+            "target_life_remaining": round(mean(row["target_life_remaining"] for row in rows), 4)}
+           if "phases" in rows[0] else {}),
+        **{key: round(mean(row[key] for row in rows), 4) for key in (
+            "damage", "dps", "main_uses", "mana_flask_uses", "life_flask_uses",
+            "end_life", "end_mana", "mana_wait_seconds",
+        )},
+    }
+
+
+def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | None = None,
+             combo: dict | None = None, trials: int = 20, seed: int = 0,
+             trace_limit: int = 0, compare: bool = True) -> dict:
+    from poe2_mcp.encounter import simulate
+    from poe2_mcp.encounter_profile import measure_profile
+
+    inputs = scenario_inputs(scenario)
+    for name, value, low, high in (("trials", trials, 1, 100), ("seed", seed, 0, 2**31 - 1),
+                                   ("trace_limit", trace_limit, 0, 200)):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{name} must be an integer between {low} and {high}.")
+    overrides = {} if flask_overrides is None else flask_overrides
+    if not isinstance(overrides, dict) or set(overrides) - {"life_flask", "mana_flask"}:
+        raise ValueError("Only mana_flask and life_flask can be overridden.")
+    if combo is not None:
+        Combo.model_validate(combo)
+    for flask in overrides.values():
+        if flask is not None:
+            Flask.model_validate(flask)
+    kind = inputs["kind"]
+    enemy = "Uber" if inputs["uber"] else PRESETS[kind][0]
+    measurement = measure_profile(client, build_id, enemy=enemy)
+    profile = Profile.model_validate({**measurement["profile"], **overrides, "combo": combo}).model_dump(exclude_none=True)
+    if inputs["incoming_hit"] and not profile["phys_max_hit"]:
+        raise ValueError("Incoming hits require a measured physical hit limit.")
+
+    warnings = list(measurement.get("warnings", []))
+    swap = inputs["sigil_swap_seconds"]
+    needs_swap = measurement.get("measured", {}).get("sigil", {}).get("requires_swap")
+    if profile.get("sigil") and inputs["use_sigil"] and needs_swap:
+        if swap is None:
+            raise ValueError("Sigil of Power uses the other weapon set. Supply sigil_swap_seconds for the "
+                             "round trip or set use_sigil=false.")
+        profile["sigil"]["action_seconds"] += swap
+        warnings.append(f"Sigil of Power includes {swap:g} s for both weapon swaps. Its duration starts after "
+                        "returning. Resources and defences during the swaps use the main set.")
+    elif swap is not None:
+        raise ValueError("sigil_swap_seconds only applies when casting Sigil of Power from another weapon set.")
+    if not inputs["incoming_hit"]:
+        warnings.append("No incoming hits specified. Survival under pressure is untested.")
+    if kind in ("rare", "mapping"):
+        warnings.append("Uses PoB2 Normal defenses. Pack life represents a single shared damage budget. "
+                        "Rare modifiers, target spread and overlaps are not inferred.")
+    if overrides:
+        warnings.append("Effective profile values supersede the original equipped flask readings below.")
+        warnings.append("Flask overrides are player assumptions. Confirm the labels and starting charges.")
+    if profile.get("channel"):
+        if inputs["start_fuel_seconds"] is None:
+            warnings.append("Incinerate starts the fight with the profile's fuel (full by default): an assumption that you "
+                            "arrive fuelled. Set start_fuel_seconds to test an empty or partial start.")
+        if not any(inputs["use_" + key] and profile.get(key, {}).get("mana_cost") for key in ("curse", "sigil")):
+            warnings.append("No simulated skill spends mana, so Incinerate gains no fuel after its starting fuel.")
+    if inputs["uber"]:
+        warnings.append("PoB2's Uber preset already reduces damage taken. Supply raw boss life, since effective "
+                        "life that includes this reduction would count it twice.")
+    if inputs["phases"]:
+        warnings.append("DPS and the time limit include phase pauses. Check phases_completed for a timeout.")
+        if sum(ph["pause_after"] for ph in inputs["phases"]) >= inputs["seconds"]:
+            warnings.append("Planned pauses alone reach the time limit. The final phase cannot be completed.")
+        warnings.append("Phase lives and pauses are your inputs, not measured boss data. Damage over time, curses, "
+                        "Shock, channels and the incoming hit clock reset at every phase break; overkill is lost.")
+    if combo:
+        warnings.append("The Shock loop is a supplied hypothesis. Check its source, chance, costs and overlaps in game.")
+    if inputs["use_flasks"] and not profile.get("mana_flask"):
+        warnings.append("No measured mana flask. Supply its stats to test refills.")
+    if profile["action_seconds"] > inputs["active_seconds"] and inputs["active_seconds"] < inputs["period_seconds"]:
+        warnings.append("The action is longer than the available attack window.")
+
+    def runs(settings, trace=0):
+        simulations = []
+        for i in range(trials):
+            row = simulate(profile, settings, seed=seed+i, trace_limit=trace if i == 0 else 0)
+            if (row["operation_limit_reached"] or row["clamped_inputs"]
+                    or row.get("poison", {}).get("capped_entries")):
+                raise ValueError("Encounter exceeded the model limits. Check costs, action times and encounter length.")
+            simulations.append(row)
+        return simulations
+
+    rows = runs(inputs, trace_limit)
+    if profile.get("sigil") and inputs["use_sigil"] and not any(row["sigil_casts"] for row in rows):
+        warnings.append("No Sigil of Power cast finished. Check resources, weapon swaps and available action time.")
+    if profile.get("channel") and any(r["fuel_wait_seconds"] > 0 for r in rows):
+        warnings.append("Incinerate lost attack time while waiting for fuel. Only mana spent by the simulated "
+                        "curse or Sigil of Power refuels it. Check the player's other mana spenders before comparing kill times.")
+    alternatives = {}
+    if compare:
+        for name, key, present in (
+            ("without_flasks", "use_flasks", profile.get("mana_flask") or profile.get("life_flask")),
+            ("without_curse", "use_curse", profile.get("curse")),
+            ("without_sigil", "use_sigil", profile.get("sigil")),
+        ):
+            if inputs[key] and present:
+                alternatives[name] = _summary(runs({**inputs, key: False}))
+    return {
+        "ok": True, "source": "pob2_simulation", "gameplay_accuracy": None,
+        "enemy": enemy, "scenario": inputs, "profile": profile, "overrides": sorted(overrides),
+        "seed": seed, "trials": trials, "prediction": _summary(rows), "alternatives": alternatives,
+        "measured": measurement.get("measured", {}),
+        "assumptions": [*measurement.get("assumptions", []), *rows[0]["assumptions"],
+                        "Outcome is the most frequent result. Time is its median. Other quantities are trial means.",
+                        "Repeated windows model repositioning. Incoming damage is periodic physical hits only.",
+                        "Timing, target life and hit patterns are scenario inputs. Trial spread is not gameplay accuracy."],
+        "warnings": warnings, **({"example": rows[0]} if trace_limit else {}),
+    }

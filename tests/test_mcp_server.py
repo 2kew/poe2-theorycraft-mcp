@@ -50,6 +50,7 @@ async def _run_mcp_smoke() -> None:
                 "estimate_impale_combo",
                 "optimize_supports",
                 "simulate_combat_loop",
+                "simulate_encounter",
                 "audit_build_feel",
                 "publish_build_guide",
                 "review_build",
@@ -113,6 +114,13 @@ async def _run_mcp_smoke() -> None:
             )
             sk_data = json.loads(sk_res.content[0].text)
             assert sk_data["stats"]["offense"]["combined_dps"] > 0
+
+            forecast = await session.call_tool("simulate_encounter", {
+                "build_id": bid, "scenario": {"target_life": 10000, "seconds": 10}, "trials": 2,
+            })
+            simulated = json.loads(forecast.content[0].text)
+            assert simulated["ok"] and simulated["prediction"]["damage"] > 0
+            assert simulated["gameplay_accuracy"] is None
 
             replay = await session.call_tool("review_build", {"build_id": bid, "player_limits": {"no_uniques": True}})
             check = json.loads(replay.content[0].text)

@@ -6,6 +6,8 @@ Keep exports local. Use `install_to_game=true` only on an explicit request to in
 
 Separate uninterrupted damage from what the player can afford to keep casting. Check the mana and life budgets, leech and shield recovery. For a curse, use the measured pre-curse number as ordinary damage and describe when to reapply it. Verify which button consumes Glory and which skills can actually trigger refills.
 
+Use `simulate_encounter` to test supported attacks with finite flask charges, movement and downtime before replacing a damage support for mana. Compare packs and a lone boss with the same gear. State the assumed target life, incoming hits and attack windows. Check the measured profile and warnings first. With no incoming hits the result cannot establish survivability. Do not turn the simulation into an in-game observation or a damage profile presented as measured. See ENCOUNTERS.md for the local gameplay benchmark.
+
 **Do not wait for the player to notice what is missing.** Most players do not know that a build needs an anoint, that a buff has to be kept up while mapping, or that a damage number leaves something out. Every check below exists because an experienced player once had to point it out.
 
 ## 1. Anti-Hallucination Rules (Strict)

@@ -58,6 +58,12 @@ _GUIDE_FINISH = [
     "Only install into the game or write to the mechanics ledger when the player explicitly asks.",
 ]
 
+_ENCOUNTER_STEP = (
+    "Use simulate_encounter to compare flask use with no flasks, movement, and curse timing on supported builds. "
+    "State assumed enemy life, attack windows and incoming hits. Use the actual flask and available charges. "
+    "Test packs and a lone boss separately. Keep simulated estimates separate from recorded fights."
+)
+
 _DAMAGE_STEP = (
     "Read `damage_not_counted` in get_build_stats. Look each mechanic up with explain_keywords and estimate it "
     "(estimate_impale_combo for Impale, simulate_mechanic_hypothesis otherwise). Quote a damage number only together with what it leaves out."
@@ -73,6 +79,7 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
             "draft_stage with price=\"cheap\" for each part of the way, from low to high: level 15 (class_name), then 32, 60 and 72, each with from_build_id of the one before and the ascendancy. Each call returns a finished build and a filled-in `guide_stage`.",
             "A stage graded D cannot be published. Fix gear, supports and defenses first. Keep the requested skill, class and weapon. Only change a skill the player left open. Read `still_to_fix` and `not_good_yet` on the others and fix what is cheap.",
             _DAMAGE_STEP,
+            _ENCOUNTER_STEP,
             "Split the drafted `leveling_steps` into two to four per campaign stage: at which level to pick which gem, what to socket, which passives next, what to buy from vendors. Set gem_levels and gear_bases to what the player has at the START of the step, so level requirements are checked.",
             *_GUIDE_FINISH,
         ],
@@ -85,8 +92,9 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
             "get_patch_info, then rank_main_skills at level 85, and suggest_pivots, find_synergies and find_scaling_stacks for the class. draft_stage two or three ideas at level 85 and compare their grade, damage and toughness before choosing one.",
             "Make a ladder, not one perfect build, with draft_stage: level 75 price cheap (early_maps), level 88 price medium (endgame), level 95 price expensive (pinnacle). For a player with little currency use price cheap at 75 and 88 and medium at 95. Give the ascendancy from the first stage on. Use from_build_id for the second and third. Each returns a finished build and a filled-in `guide_stage`.",
             "Then improve each stage beyond the draft: keystones and jewel sockets (optimize_passives), jewels, uniques that fit (rank_uniques_for_slot), and a second skill if the build needs one for bosses.",
-            "If `still_to_fix` says the skill runs out of mana, solve that before anything else. The damage shown is not real otherwise.",
+            "If `still_to_fix` flags mana, test whether ordinary pauses and limited flask charges cover it before swapping supports.",
             _DAMAGE_STEP,
+            _ENCOUNTER_STEP,
             "find_upgrades on each stage, and apply what it finds until the remaining gains are small or too expensive for that stage.",
             "audit_build_feel and estimate_rotation_cost: enough mana, resistances at 75%, Spirit not negative, few buttons.",
             *_GUIDE_FINISH,
@@ -99,6 +107,7 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
             "refresh_pob_character with the name (list_pob_characters if unsure, pob_login only when sign_in_required), or import_build for a code or link. Tell the player about `import_warnings` first.",
             "find_upgrades on the returned build_id with the matching goal (damage, survival or balanced) and their budget (10 exalted per item if they start from nothing). It checks unused slots, every worn rare, every anoint, supports and passives by measuring them.",
             "If one gain looks too good, try it on a clone_build and measure again. Combine the top three on the clone, because gains do not add up exactly.",
+            _ENCOUNTER_STEP,
             "Run review_build on the upgraded copy with baseline_build_id set to the original. Discard any over-budget tree and repeat the comparison at the same level and target.",
             "Answer in this order: what is free to fix now; then three to five upgrades with the gain in percent and the trade link; then what is already good. Say what the numbers leave out.",
         ],

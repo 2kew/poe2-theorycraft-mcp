@@ -4,6 +4,8 @@ Ask an AI for Path of Exile 2 builds, guides and upgrades, and have it check its
 
 **See what it makes:** [example guides](https://2kew.github.io/poe2-theorycraft-mcp/)
 
+**Test a fight.** Ask the agent to compare a lone boss and a pack with your available mana flask, time to dodge and real attack windows. The new `simulate_encounter` tool gives conditional forecasts. [The encounter guide](ENCOUNTERS.md) shows how to compare them with held-out gameplay video. Real-game accuracy has not been established.
+
 MIT licensed (see [LICENSE](LICENSE)). This project is independent of Grinding Gear Games and the Path of Building maintainers. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
 
 ## Set up (about 5 minutes, Windows)

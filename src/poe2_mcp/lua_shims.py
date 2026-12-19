@@ -633,6 +633,65 @@ local function _tc_trap_share(out, skill)
 	return share, lost
 end
 
+local function _tc_sigil_data(skill, ss, alt, out)
+	local ae = skill and skill.activeEffect
+	local ge = ae and ae.grantedEffect
+	if not ge or ge.name ~= "Sigil of Power" or not (ge.statSets or {})[ss] then return nil end
+	local stats = calcLib.buildSkillInstanceStats(ae, ge, ge.statSets[ss], alt)
+	-- CastRate includes action speed and precedes cooldown capping in CalcOffence.
+	local rate = tonumber(out.CastRate) or 0
+	-- This PoB2 revision applies Second Wind's cooldown penalty but lacks a stat map
+	-- for its doubled uses. Only count supports PoB actually linked to this skill.
+	local doubled, life_on_use = false, false
+	for _, effect in ipairs(skill.effectList or {}) do
+		for _, set in ipairs(effect.grantedEffect.statSets or {}) do
+			for _, stat in ipairs(set.stats or {}) do
+				if stat == "support_double_number_of_cooldown_uses" then doubled = true end
+			end
+			for _, pair in ipairs(set.constantStats or {}) do
+				if pair[1] == "restore_%_life_on_skill_use_per_1000_ms_cooldown" then life_on_use = true end
+			end
+		end
+	end
+	return {
+		cast_seconds = rate > 0 and 1 / rate or nil,
+		stored_uses = tonumber(out.StoredUses),
+		doubled_uses = doubled,
+		life_on_use = life_on_use,
+		weapon_set = build.itemsTab.activeItemSet.weaponSet,
+		max_stages = stats.circle_of_power_max_stages,
+		mana_pct = stats["base_circle_of_power_mana_%_spend_per_upgrade"],
+		delay_flag = stats.display_sigil_of_power_stage_gain_delay,
+	}
+end
+
+-- Use the same level and quality calculation as PoB2, including Gemling's alternate quality stats.
+local function _tc_channel_fuel(skill, ss, alt)
+	local ae = skill and skill.activeEffect
+	local ge = ae and ae.grantedEffect
+	if not ge or ge.name ~= "Incinerate" then return nil end
+	local set = (ge.statSets or {})[ss]
+	if not set then return nil end
+	local stats = calcLib.buildSkillInstanceStats(ae, ge, set, alt)
+	local cfg, mods = skill.skillCfg, skill.skillModList
+	return {
+		gain_ms_per_mana = stats.incinerate_fuel_gain_per_mana_spent,
+		max_ms = stats.incinerate_maximum_fuel,
+		min_ms = stats.incinerate_minimum_fuel_to_use,
+		min_channel_ms = stats.base_minimum_channel_time_ms,
+		stage_ms = stats.incinerate_gain_stage_every_x_ms,
+		max_stages = mods and mods:Sum("BASE", cfg, "Multiplier:IncinerateMaxStages") or nil,
+		consumes_infusion = (function()
+			for _, stat in ipairs(set.stats or {}) do
+				if stat == "active_skill_consumes_a_fire_infusion" then return true end
+			end
+			return false
+		end)(),
+		quality = tonumber(skill.activeEffect.quality) or 0,
+		level = tonumber(skill.activeEffect.level) or nil,
+	}
+end
+
 local function _tc_time_hitting(out, skill)
 	local uses = _tc_num(out.Speed)
 	-- Other skills with a cooldown are held to one use per cooldown; a trap's explosion is held to the same here.
@@ -2523,6 +2582,48 @@ function tc_audit_unparsed_mods()
 	})
 end
 
+-- Capture a *single* poison, before PoB selects the strongest rolls of repeated attacks.
+-- CalcOffence overwrites PoisonUnmitigatedDamage on each weapon pass. The last pass
+-- anchors the scale, while the actual hand ranges come from the individual outputs.
+local function _tc_stab_pass(out, skill, enemyDB)
+	local hands = {}
+	for _, hand in ipairs({ "MainHand", "OffHand" }) do
+		local h = out[hand]
+		-- PoB leaves an empty OffHand table when only one dagger is equipped.
+		if h and h.AverageHit ~= nil then
+			local dot = hand == "MainHand" and skill.poisonCfg or skill.OHpoisonCfg
+			local cfg = hand == "MainHand" and skill.weapon1Cfg or skill.weapon2Cfg
+			local mods = skill.skillModList
+			local faster = (calcLib.mod(mods, cfg, "PoisonFaster") + enemyDB:Sum("INC", nil, "SelfPoisonFaster") / 100)
+				/ calcLib.mod(mods, cfg, "PoisonSlower")
+			local function sum(suffix)
+				return _tc_num(h["Physical"..suffix]) + _tc_num(h["Chaos"..suffix])
+			end
+			table.insert(hands, {
+				name = hand, hit = h.AverageHit, hit_chance = h.HitChance,
+				mana_on_hit = _tc_num(h.ManaOnHit), life_on_hit = _tc_num(h.LifeOnHit),
+				rate_mod = faster, effect_mod = dot and calcLib.mod(mods, dot, "AilmentEffect"),
+				can_crit = not mods:Flag(cfg, "AilmentsAreNeverFromCrit"),
+				hand_magnitude = dot and calcLib.mod(mods, dot, "AilmentMagnitude"),
+				poison_hit = h.PoisonChanceOnHit, poison_crit = h.PoisonChanceOnCrit,
+				low = sum("StoredHitMin"), high = sum("StoredHitMax"),
+				crit_low = sum("StoredCritMin"), crit_high = sum("StoredCritMax"),
+				crit_chance = h.CritChance, source = sum("StoredCombinedAvg"),
+				poison_low = _tc_num(h.PoisonPhysicalMin) + _tc_num(h.PoisonChaosMin),
+				poison_high = _tc_num(h.PoisonPhysicalMax) + _tc_num(h.PoisonChaosMax),
+			})
+		end
+	end
+	return {
+		hands = hands, duration = out.PoisonDuration, limit = out.PoisonStacksMax,
+		application = out.PoisonUnmitigatedDamage, taken = out.PoisonEffMult,
+		mana_leech = _tc_num(out.ManaLeechRateTotal), life_leech = _tc_num(out.LifeLeechRateTotal),
+		magnitude = out.PoisonMagnitudeEffect, base = data.misc.PoisonPercentBase,
+		total = out.TotalDotDPS, poison = out.TotalPoisonDPS or out.PoisonDPS,
+		ground = out.CausticGroundFromPoison or false, rate = out.Speed,
+	}
+end
+
 -- What one use of the main skill deals per hand before mitigation, and how its hits turn into Poison.
 function tc_skill_hits()
 	_tc_flush()
@@ -2588,7 +2689,88 @@ function tc_skill_hits()
 		poison_duration = _tc_num(out.PoisonDuration),
 		poison_taken = _tc_num(out.PoisonEffMult, 1),
 		poisons_at_once = _tc_num(out.PoisonStacksMax, 1),
+		stab = skill.activeEffect.grantedEffect.name == "Viper Strike" and _tc_stab_pass(out, skill, enemyDB) or nil,
 	})
+end
+
+-- Life and Mana flasks in their slots, from the item's own flask data and the character's flask modifiers, read with
+-- every flask and charm switched off so a flask's own effect or a "while using a flask" bonus cannot feed back in.
+-- The slots' switches are put back before returning. PoB2 has no kill-charge data, so none is reported.
+local function _tc_flask_readings()
+	local tab = build.itemsTab
+	local saved = {}
+	for _, slot in pairs(tab.slots or {}) do
+		local it = tab.items[slot.selItemId or 0]
+		if it and (it.type == "Flask" or it.type == "Charm") then
+			table.insert(saved, { slot = slot, active = slot.active })
+			slot.active = false
+		end
+	end
+	local found = {}
+	local function read()
+		_tc_flush()
+		local env = build.calcsTab and build.calcsTab.mainEnv
+		local db = env and env.player and env.player.modDB
+		if not db then return end
+		for _, name in ipairs({ "Flask 1", "Flask 2", "Flask 3", "Flask 4", "Flask 5" }) do
+			local slot = tab.slots[name]
+			local it = slot and tab.items[slot.selItemId or 0]
+			local fd = it and it.flaskData
+			local base = it and it.base and it.base.flask
+			if it and it.type == "Flask" and fd and base and (base.life or base.mana) then
+				local kind = base.life and "Life" or "Mana"
+				local lk = kind:lower()
+				local rec_inc = db:Sum("INC", nil, "Flask" .. kind .. "Recovery")
+				local rec_more = db:More(nil, "Flask" .. kind .. "Recovery")
+				local dur_inc = db:Sum("INC", nil, "FlaskDuration")
+				local rate_inc = db:Sum("INC", nil, "FlaskRecoveryRate")
+				local kind_rate_inc = db:Sum("INC", nil, "Flask" .. kind .. "RecoveryRate")
+				local used_inc = db:Sum("INC", nil, "FlaskChargesUsed", kind .. "FlaskChargesUsed")
+				local gained_inc = db:Sum("INC", nil, "FlaskChargesGained", kind .. "FlaskChargesGained") + _tc_num(fd.gainInc)
+				local generated = db:Sum("BASE", nil, "FlaskChargesGenerated", kind .. "FlaskChargesGenerated") + _tc_num(fd.gainBase)
+				local item_total = _tc_num(fd[lk .. "Base"])
+				-- Match ItemsTab: duration and global recovery rate affect only the gradual portion.
+				local instant = _tc_num(fd.instantPerc) + db:Sum("BASE", nil, "FlaskInstantRecovery", kind .. "FlaskInstantRecovery")
+				local share = math.max(0, math.min(instant / 100, 1))
+				local effect = 1 + db:Sum("INC", { actor = "player" }, "FlaskEffect") / 100
+				local rate = _tc_num(build.calcsTab.mainOutput[kind .. "RecoveryRateMod"], 1)
+				local total = item_total * (1 + rec_inc / 100) * rec_more * effect
+					* (share + (1 - share) * (1 + dur_inc / 100) * rate)
+				local seconds = _tc_num(fd.duration) * (1 + dur_inc / 100) / (1 + rate_inc / 100) / (1 + kind_rate_inc / 100)
+				table.insert(found, {
+					slot = name,
+					kind = lk,
+					name = it.name or "",
+					base_name = it.baseName or "",
+					rarity = it.rarity or "",
+					base_recovery = _tc_num(base[lk]),
+					base_seconds = _tc_num(base.duration),
+					base_capacity = _tc_num(base.chargesMax),
+					base_cost = _tc_num(base.chargesUsed),
+					item_recovery = item_total,
+					item_seconds = _tc_num(fd.duration),
+					instant_percent = instant,
+					recovery = total,
+					seconds = seconds,
+					capacity = _tc_num(fd.chargesMax),
+					cost = math.floor(_tc_num(fd.chargesUsed) * (1 + used_inc / 100)),
+					per_second = generated * (1 + gained_inc / 100) * _tc_num(fd.gainMod, 1),
+					gained_inc = gained_inc,
+					chance_not_consumed = db:Sum("BASE", nil, "FlaskChanceNotConsumeCharges"),
+					low_life_more = (lk == "life") and db:More(nil, "FlaskLifeRecoveryLowLife") or 1,
+					cannot_recover = (lk == "life" and db:Flag(nil, "CannotRecoverLifeOutsideLeech")) or db:Flag(nil, kind .. "FlaskDoesNotApply") or db:Flag(nil, "FlasksDoNotApplyToPlayer") or false,
+					also_energy_shield = db:Flag(nil, kind .. "FlaskAppliesToEnergyShield") or false,
+					also_life = db:Flag(nil, kind .. "FlaskAppliesToLife") or false,
+					effect_not_removed = (fd[lk .. "EffectNotRemoved"] == true or _tc_num(fd[lk .. "EffectNotRemoved"]) ~= 0) or db:Flag(nil, kind .. "FlaskEffectNotRemoved") or false,
+				})
+			end
+		end
+	end
+	local ok, err = pcall(read)
+	for _, s in ipairs(saved) do s.slot.active = s.active end
+	_tc_flush()
+	if not ok then error(err, 0) end
+	return found
 end
 
 -- Timings and damage of the main skill's stat sets and of the curses the build casts, each read from PoB2 with that
@@ -2678,7 +2860,22 @@ function tc_skill_windows(payload_json)
 					charges[name] = tonumber(out[name .. "Charges"])
 				end
 				local label = ge.statSets and ge.statSets[t.ss] and ge.statSets[t.ss].label
+				-- How the skill is used, so a caller can refuse what one timed use per press cannot describe.
+				local flags = (skill and skill.skillFlags) or {}
+				local types = (skill and skill.skillTypes) or {}
+				local sdata = (skill and skill.skillData) or {}
 				table.insert(rows, {
+					triggered = (flags.triggered or sdata.triggered) and true or false,
+					minion = (flags.minion or out.Minion ~= nil) and true or false,
+					totem = flags.totem and true or false,
+					trap = flags.trap and true or false,
+					mine = flags.mine and true or false,
+					channelled = types[SkillType.Channel] and true or false,
+					shows_average = sdata.showAverage and true or false,
+					impale_dps = _tc_num(out.ImpaleDPS),
+					hit_chance = _tc_num(out.HitChance),
+					es_cost = _tc_num(out.ESCost),
+					curse_delay_known = (t.role == "curse") and (out.CurseDelay ~= nil) or nil,
 					group = t.gi,
 					group_label = grp.label or "",
 					role = t.role,
@@ -2689,8 +2886,11 @@ function tc_skill_windows(payload_json)
 					stat_set_label = label and tostring(label) or nil,
 					current = t.current,
 					action_time = time > 0 and time or nil,
+					life_leech_rate = _tc_leech_rate(out, "Life"),
+					mana_leech_rate = _tc_leech_rate(out, "Mana"),
 					uses_per_second = speed > 0 and speed or nil,
 					charges = charges,
+					time_hitting = _tc_time_hitting(out, skill),
 					shock_chance = _tc_hand_stat(out, "ShockChanceOnHit"),
 					duration = _tc_num(out.Duration) > 0 and _tc_num(out.Duration) or nil,
 					curse_delay = (t.role == "curse") and _tc_num(out.CurseDelay) or nil,
@@ -2701,6 +2901,19 @@ function tc_skill_windows(payload_json)
 					combined_dps = _tc_num(out.CombinedDPS),
 					mana_cost = _tc_num(out.ManaCost),
 					life_cost = _tc_num(out.LifeCost),
+					ignite_dps = _tc_num(out.IgniteDPS),
+					-- CalcOffence computes UnmitigatedDamage from one average application before
+					-- selecting the strongest roll or multiplying by active ailments.
+					ignite_application_dps = out.IgniteUnmitigatedDamage and out.IgniteEffMult
+						and _tc_num(out.IgniteDuration) > 0
+						and out.IgniteUnmitigatedDamage * out.IgniteEffMult / out.IgniteDuration or nil,
+					ignite_chance_on_hit = _tc_hand_stat(out, "IgniteChanceOnHit"),
+					ignite_stacks_max = tonumber(out.IgniteStacksMax),
+					ignite_can_stack = flags.igniteCanStack and true or false,
+					ignite_duration = _tc_num(out.IgniteDuration) > 0 and _tc_num(out.IgniteDuration) or nil,
+					burning_dps = _tc_num(out.TotalDot),
+					channel_fuel = _tc_channel_fuel(skill, t.ss, build.calcsTab.mainEnv.useAltGemQualityStats),
+					sigil_data = _tc_sigil_data(skill, t.ss, build.calcsTab.mainEnv.useAltGemQualityStats, out),
 				})
 			end
 		end
@@ -2724,7 +2937,16 @@ function tc_skill_windows(payload_json)
 	local disabled_list = {}
 	for gi in pairs(disabled) do table.insert(disabled_list, gi) end
 	table.sort(disabled_list)
+	local flasks
+	if args.flasks then
+		local fok, found = pcall(_tc_flask_readings)
+		if not fok then
+			return _tc_err("Reading flasks failed: " .. tostring(found))
+		end
+		flasks = found
+	end
 	return _tc_ok({
+		flasks = flasks,
 		main_group = main_idx,
 		skill = main_ge.name,
 		current_stat_set_index = main_cur,
