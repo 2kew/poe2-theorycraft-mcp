@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp import damage_coverage, privacy
+from poe2_mcp import build_review, damage_coverage, privacy
 from poe2_mcp.condition_checks import CYCLE_SKILLS, measure_curses, measure_setup, recorded_cycle_rate
 from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
@@ -6158,7 +6158,8 @@ def _check_saved_code(client: PoB2Client | None, st: Any, i: int, findings: list
 
 
 def _hydrate_guide(
-    spec: BuildGuideSpec, client: PoB2Client | None, refresh_live: bool = True
+    spec: BuildGuideSpec, client: PoB2Client | None, refresh_live: bool = True,
+    reviews: list[dict] | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Fill stage PoB codes, stats and scorecards in memory. Returns ({stage_id: xml}, findings); writes no files."""
     xml_by_stage: dict[str, str] = {}
@@ -6246,6 +6247,26 @@ def _hydrate_guide(
                     before_curse = (st.live_stats.get("curse_check") or {}).get("without_curses")
                 if before_curse is not None:
                     kwargs["ordinary_dps"] = float(before_curse)
+            off = st.live_stats.get("offense") or {}
+            if "ordinary_dps" in kwargs and build_review.already_limited(ordinary, off):
+                kwargs["ordinary_is_sustained"] = True
+                kwargs["resource_base_dps"] = (st.live_stats.get("setup_check") or {}).get(
+                    "without_setup", (st.live_stats.get("curse_check") or {}).get("without_curses"))
+            if reviews is not None and client is not None and refreshed and main and st.pob_code:
+                target = st.scorecard_enemy or ("Pinnacle" if _stage_kind(st) == "pinnacle" else "Boss")
+                try:
+                    review, boss, issues = build_review.replay(
+                        client, st.pob_code, st.live_stats, enemy=target, path=f"stages[{i}]",
+                        active_seconds=st.active_seconds, period_seconds=st.period_seconds)
+                except Exception as exc:
+                    findings.append(finding("error", "check_not_run", f"stages[{i}].second_pass",
+                                            f"Could not replay the exported stage ({type(exc).__name__}).",
+                                            repair="Reopen the export and retry validation before publishing."))
+                else:
+                    reviews.append(review)
+                    findings.extend(issues)
+                    if boss and main not in CYCLE_SKILLS:
+                        kwargs = build_review.boss_grade_inputs(review, boss, ordinary, rotation, kwargs)
             buttons = _rotation_buttons(spec, st)
             if buttons:
                 kwargs["active_buttons"] = buttons
@@ -6378,9 +6399,10 @@ def _check_and_render(
     input_warnings: list[dict[str, Any]] | None = None,
     render_despite_errors: bool = False,
     trade_searches: bool = False,
+    reviews: list[dict] | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]], dict[str, str] | None]:
     """Hydrate, check and render in memory. Returns ({stage_id: xml}, findings, outputs or None); writes no guide files."""
-    xml_by_stage, hydration = _hydrate_guide(spec, client, refresh_live)
+    xml_by_stage, hydration = _hydrate_guide(spec, client, refresh_live, reviews=reviews)
     findings = _preflight_hydrated(spec, hydration)
     if not render_despite_errors and (errors := {f["code"] for f in findings if f["severity"] == "error"}):
         # A stage that is only too weak gets the gear and anoint fixes too: they are how it gets better.
@@ -6423,6 +6445,7 @@ def validate_guide(guide_spec: BuildGuideSpec | dict[str, Any], client: PoB2Clie
     spec, findings = parse_guide_spec(guide_spec)
     live_checks_run = False
     to_compare: list[dict[str, Any]] = []
+    reviews: list[dict] = []
     if spec is not None:
         spec = spec.model_copy(deep=True)
         authored = check_authored_fields(spec)
@@ -6431,7 +6454,7 @@ def validate_guide(guide_spec: BuildGuideSpec | dict[str, Any], client: PoB2Clie
         else:
             try:
                 # Rendering too means ok=true is a guide that publish_build_guide can write.
-                exports, checked, _ = _check_and_render(spec, client)
+                exports, checked, _ = _check_and_render(spec, client, reviews=reviews)
                 findings = checked + findings
                 to_compare = [{"stage": st.stage_id, "gaps": rows} for st in spec.stages if (rows := compare_with_rules(st))]
                 audited = any(st.pob_code for st in spec.stages) and not any(f["code"] == "damage_not_checked" for f in checked)
@@ -6440,6 +6463,7 @@ def validate_guide(guide_spec: BuildGuideSpec | dict[str, Any], client: PoB2Clie
                 findings = [_unreadable_guide(exc), *findings]
     report = build_report(findings)
     report["files_written"] = False
+    report["second_pass"] = build_review.report(reviews, findings)
     if to_compare:
         report["compare_with_game_rules"] = {"do": "Read each rule and correct what you wrote if it says something else. This is not checked for you.", "stages": to_compare}
     report["live_checks_run"] = live_checks_run and not report["checks_not_run"]
@@ -6476,15 +6500,19 @@ def publish_guide(
         authored = [f for f in check_authored_fields(spec) if f["code"] in BLOCKING_CODES]
         if authored:
             raise GuidePreflightError(authored)
+    reviews: list[dict] = []
     try:
         xml_by_stage, findings, outputs = _check_and_render(
-            spec, client, refresh_live, input_warnings, render_despite_errors=not strict, trade_searches=True
+            spec, client, refresh_live, input_warnings, render_despite_errors=not strict, trade_searches=True,
+            reviews=reviews if strict and refresh_live else None,
         )
     except Exception as exc:
         raise GuidePreflightError([_unreadable_guide(exc)]) from exc
     if outputs is None:
         raise GuidePreflightError(findings)
     report = build_report(findings)
+    if strict and refresh_live:
+        report["second_pass"] = build_review.report(reviews, findings)
 
     ensure_directories()
     out_dir = Path(guides_dir or GUIDES_DIR)

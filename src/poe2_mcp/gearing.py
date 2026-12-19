@@ -122,6 +122,33 @@ def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str
     return options[best] if res["results"][best]["dps"] > 0 else None
 
 
+def equip_best_shield(client: PoB2Client, conn: sqlite3.Connection, build_id: str) -> str | None:
+    """Wear the plain shield base that gives the main skill the most damage (then toughness) in the off hand, and return its name.
+
+    Shield attacks take their damage from the shield's Armour, so a base is measured, not assumed. None if no shield fits the level."""
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    level = int(stats["character"].get("level") or 1)
+    have = {a: float((stats.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int")}
+    rows = conn.execute(
+        "SELECT name, sub_type, req_str, req_dex, req_int FROM bases WHERE item_class = 'Shield' AND req_level <= ? "
+        "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name",
+        (max(level, 1),),
+    ).fetchall()
+    newest: dict[str, str] = {}
+    for r in rows:
+        newest.setdefault(str(r["sub_type"]), r["name"])
+    holdable = [r["name"] for r in rows if all((r[f"req_{a}"] or 0) <= have[a] for a in have)]
+    options = list(dict.fromkeys([*newest.values(), *holdable[:3]]))
+    if not options:
+        return None
+    res = client.call("measure_changes", build_id=build_id, drafting=True, changes=[{"slot": "Weapon 2", "raw": _plain(conn, "Weapon 2", b, level)} for b in options])["results"]
+    short = [sum((r.get("unmet") or {}).values()) for r in res]
+    fits = [i for i in range(len(options)) if short[i] <= min(short)]
+    best = max(fits, key=lambda i: (round(float(res[i]["dps"]), 1), float(res[i].get("ehp") or 0)))
+    client.call("equip_item", build_id=build_id, slot_name="Weapon 2", raw_text=_plain(conn, "Weapon 2", options[best], level))
+    return options[best]
+
+
 def _sockets(conn: sqlite3.Connection, slot: str, base: str) -> tuple[int, set[str]]:
     """(usual number of rune sockets, names of the rune tables that apply)"""
     row = conn.execute("SELECT item_class, sub_type, raw_json FROM bases WHERE name = ? LIMIT 1", (base,)).fetchone()
@@ -610,4 +637,4 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     return out
 
 
-__all__ = ["PRICES", "WEAPON_KINDS", "best_weapon_base", "equip_realistic_gear", "spend_passive_points", "stage_for"]
+__all__ = ["PRICES", "WEAPON_KINDS", "best_weapon_base", "equip_best_shield", "equip_realistic_gear", "spend_passive_points", "stage_for"]

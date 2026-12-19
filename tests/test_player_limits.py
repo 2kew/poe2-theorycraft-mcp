@@ -223,6 +223,9 @@ def test_no_swap_flags_set_two_skills_and_steps() -> None:
     assert ("limit_swap_used", "stage.skills", "error") in by_path  # Viper Strike from stats, not repeated from the stage list
     assert ("limit_swap_used", "stage.skills[1].weapon_set", "error") in by_path
     assert ("limit_swap_passives", "stage.weapon_set_2", "warning") in by_path
+    numeric = _spec([stage], how={"bossing": [{"skill": "Ice Shot", "weapon_set": 2}]})
+    assert any(f["code"] == "limit_swap_used" and "bossing[0]" in f["path"] and f["severity"] == "error"
+               for f in check_limits({"no_swap": True}, stage, _stats(), spec=numeric))
     assert ("limit_swap_used", "how_to_play.bossing[0]", "error") in by_path
     assert ("limit_swap_used", "how_to_play.mapping[0]", "warning") in by_path
     assert len([f for f in out if f["path"] == "stage.skills"]) == 1

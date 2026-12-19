@@ -132,6 +132,74 @@ def family_blocked(conn: sqlite3.Connection, name: str, gems: list[dict[str, Any
     return None
 
 
+# Falling Thunder's slam is the usual Shock starter of the Siphoning Strike loop (Siphon consumes Shock for a Power
+# Charge, Falling Thunder spends it on projectiles), so its Shock is protected unless the caller says otherwise.
+DEFAULT_SHOCK_STARTERS = frozenset({"falling thunder"})
+_CHARGE_SPENDERS = frozenset(
+    {"ConsumesCharges", "SkillConsumesPowerChargesOnUse", "SkillConsumesFrenzyChargesOnUse", "SkillConsumesEnduranceChargesOnUse"}
+)
+# Support stats that stop a skill from consuming what it spends, and the skill types that spend it.
+_SPEND_BLOCKERS = {
+    "cannot_consume_power_frenzy_endurance_charges": (_CHARGE_SPENDERS, "Charges"),
+    "cannot_consume_infusions": (frozenset({"ConsumesInfusion"}), "Infusions"),
+}
+_NEVER = {"Shock": "never_shock", "Ignite": "never_ignite", "Freeze": "never_freeze"}
+
+
+def _skill_traits(conn: sqlite3.Connection, active_names: list[str]) -> dict[str, Any]:
+    """Text, tags and skill types of the active gems, read once for the conflict checks."""
+    rows = [
+        conn.execute(
+            "SELECT description, stats_text, tags_json, skill_types_json FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' LIMIT 1",
+            (str(n or "").lower(),),
+        ).fetchone()
+        for n in active_names
+    ]
+    rows = [r for r in rows if r]
+    return {
+        "skill": active_names[0] if active_names else "",
+        "names": {str(n or "").lower() for n in active_names},
+        "text": " ".join(f"{r[0] or ''} {r[1] or ''}" for r in rows),
+        "stats": " ".join(str(r[1] or "") for r in rows),
+        "tags": {t for r in rows for t in json.loads(r[2] or "[]")},
+        "types": {t for r in rows for t in json.loads(r[3] or "[]")},
+    }
+
+
+def _denied_ailments(stats_text: str) -> set[str]:
+    return {a for flag, ails in _DENIES.items() if flag in stats_text for a in ails}
+
+
+def _inflicts(traits: dict[str, Any], ailment: str) -> bool:
+    """False when the skill itself can never inflict the ailment (Siphoning Strike never Shocks): stopping it changes nothing."""
+    flag = _NEVER.get(ailment)
+    return not (flag and re.search(rf"\b{flag}\b", traits["stats"]))
+
+
+def _intrinsic_conflict(traits: dict[str, Any], support: str, stats_text: str, shock_source: bool | None = None) -> str | None:
+    """A conflict that follows from the skill and support alone, with no live build: the support stops the skill spending
+    the Charges or Infusions its payoff needs, or stops the Shock of a default Shock starter."""
+    skill = traits["skill"]
+    for flag, (spenders, what) in _SPEND_BLOCKERS.items():
+        if re.search(rf"\b{flag}\b", stats_text) and spenders & traits["types"]:
+            return (
+                f"{support} stops {skill} from consuming {what}, and {skill} spends them for its payoff"
+                + (" (no Power Charges spent means no projectiles)" if "zero_projectiles_if_no_power_charges" in traits["stats"] else "")
+                + ". PoB2 still counts its damage bonus."
+            )
+    if (
+        shock_source is not False
+        and "Shock" in _denied_ailments(stats_text)
+        and _inflicts(traits, "Shock")
+        and (shock_source or traits["names"] & DEFAULT_SHOCK_STARTERS)
+    ):
+        return (
+            f"{support} stops Shock, and {skill} is the build's Shock starter (Siphoning Strike consumes the Shock for a Power Charge). "
+            "PoB2 still counts its damage. If another skill applies the Shock, this does not matter."
+        )
+    return None
+
+
 def _rank_compatible_supports(
     conn: sqlite3.Connection,
     active_gem_names: list[str],
@@ -141,6 +209,8 @@ def _rank_compatible_supports(
     max_candidates: int | None,
     max_support_tier: int | None = None,
     tier_excluded: list[str] | None = None,
+    shock_source: bool | None = None,
+    conflict_excluded: dict[str, str] | None = None,
 ) -> tuple[list[str], int]:
     active_skill_types: set[str] = set()
     active_tags: set[str] = set()
@@ -174,6 +244,7 @@ def _rank_compatible_supports(
     ).fetchall()
 
     tiers = _support_tier_map(conn) if max_support_tier is not None else {}
+    traits = _skill_traits(conn, active_gem_names)
     scored: list[tuple[int, str]] = []
     for r in rows:
         name = r["name"]
@@ -201,6 +272,11 @@ def _rank_compatible_supports(
                 continue
             if req and not req.intersection(active_skill_types):
                 continue
+        # Left out of every ranking and draft fill, not only of the live optimizer, because PoB2 still shows the bonus.
+        if why := _intrinsic_conflict(traits, name, r["stats_text"] or "", shock_source):
+            if conflict_excluded is not None:
+                conflict_excluded[name] = why
+            continue
 
         # Prioritize actual damage/ailment/speed/crit/gem-level supports so max_candidates never drops top links
         st_lower = (r["stats_text"] or "").lower()
@@ -239,6 +315,7 @@ def _filter_compatible_supports(
     enforce_unique_supports: bool,
     max_candidates: int | None,
     max_support_tier: int | None = None,
+    shock_source: bool | None = None,
 ) -> list[str]:
     selected, _ = _rank_compatible_supports(
         conn,
@@ -248,6 +325,7 @@ def _filter_compatible_supports(
         enforce_unique_supports=enforce_unique_supports,
         max_candidates=max_candidates,
         max_support_tier=max_support_tier,
+        shock_source=shock_source,
     )
     return selected
 
@@ -267,8 +345,15 @@ def optimize_supports(
     max_mana_cost: float | None = None,
     include_lineage: bool = False,
     exclude_supports: frozenset[str] = frozenset(),
+    shock_source: bool | None = None,
+    support_sockets: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate compatible support gems in live PoB2 and optionally build a multi-support link.
+
+    ``support_sockets`` is how many support sockets the skill really has (None: the most a gem can have). With every
+    socket filled, candidates are measured as swaps, never as an extra support. ``shock_source`` True protects this
+    skill's Shock, False says another skill Shocks, None decides from the skill (Falling Thunder) and the build (a skill
+    that consumes Shock).
 
     ``max_candidates`` None (default) evaluates every compatible support. ``max_support_tier`` or a
     campaign ``progression_profile`` excludes supports above the obtainable Uncut Support tier.
@@ -311,7 +396,8 @@ def optimize_supports(
     warnings: list[str] = []
     # A support that is switched off for calculation still fills its socket.
     socketed = [g for g in target_grp.get("gems", []) if g.get("support")]
-    open_sockets = max(0, MAX_SUPPORTS_PER_SKILL - len(socketed))
+    sockets = MAX_SUPPORTS_PER_SKILL if support_sockets is None else max(len(socketed), min(MAX_SUPPORTS_PER_SKILL, int(support_sockets)))
+    open_sockets = max(0, sockets - len(socketed))
     current_supports: list[dict[str, Any]] = []
     replaced: dict[str, Any] | None = None
     if socketed:
@@ -324,7 +410,7 @@ def optimize_supports(
             existing_supports.discard(replaced["name"].lower())
             all_used.discard(replaced["name"].lower())
             warnings.append(
-                f"All {MAX_SUPPORTS_PER_SKILL} support sockets are full, so each candidate was measured in place of "
+                f"All {sockets} support sockets are full, so each candidate was measured in place of "
                 f"'{replaced['name']}', the support whose removal costs the least {objective}."
             )
         for r in current_supports:
@@ -351,8 +437,13 @@ def optimize_supports(
         max_candidates=max_candidates,
         max_support_tier=tier_cap,
         tier_excluded=tier_excluded,
+        shock_source=shock_source,
+        conflict_excluded=(intrinsic := {}),
     )
-    conflicts = _support_conflicts(client, conn, build_id, active_names, [*candidates, *[g["name"] for g in socketed if g.get("name")]])
+    conflicts = _support_conflicts(
+        client, conn, build_id, active_names, [*candidates, *[g["name"] for g in socketed if g.get("name")]], shock_source=shock_source
+    )
+    conflicts = {**intrinsic, **conflicts}
     candidates = [name for name in candidates if name not in conflicts and name not in exclude_supports]
     for g in socketed:
         if g.get("name") in conflicts:
@@ -498,9 +589,12 @@ def optimize_supports(
                     enforce_unique_supports=enforce_unique_supports,
                     max_candidates=max_candidates,
                     max_support_tier=tier_cap,
+                    shock_source=shock_source,
                 )
                 # The fill takes candidates of its own, so the ones that work against the skill are left out here too.
-                fill_conflicts = _support_conflicts(client, conn, build_id, active_names, [n for n in step_cands if n not in conflicts])
+                fill_conflicts = _support_conflicts(
+                    client, conn, build_id, active_names, [n for n in step_cands if n not in conflicts], shock_source=shock_source
+                )
                 step_cands = [n for n in step_cands if n not in conflicts and n not in fill_conflicts and n not in exclude_supports]
                 conflicts.update(fill_conflicts)
                 if not step_cands:
@@ -594,6 +688,7 @@ def optimize_supports(
         **({"left_out_for_mana": mana_rejected[:10]} if mana_rejected else {}),
         "baseline": baseline,
         "open_support_sockets": open_sockets,
+        "support_sockets": sockets,
         "current_supports": [
             {"name": r["name"], "removal_changes_objective_by": round(_objective_delta(r), 2)} for r in current_supports
         ],
@@ -621,26 +716,64 @@ _DENIES = {
 _COVERAGE_AILMENT = {"Shock": "Shock", "Ignite": "Ignite", "Elemental build-up": "Freeze", "Bleeding": "Bleeding"}
 
 
-def _support_conflicts(client: PoB2Client, conn: sqlite3.Connection, build_id: str, active_names: list[str], names: list[str]) -> dict[str, str]:
-    """Supports that work against the skill: they stop an ailment the skill or build is made around, or pay only up close on a ranged skill.
+def _shock_consumers(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skip: set[str]) -> list[str]:
+    """Other enabled skills of the build that consume Shock on the enemy (Siphoning Strike), so need another skill to Shock."""
+    try:
+        groups = client.call("get_stats", build_id=build_id)["stats"].get("skills") or []
+    except Exception:
+        return []
+    names = {
+        str(g.get("name") or "") for grp in groups if grp.get("enabled", True)
+        for g in grp.get("gems") or [] if not g.get("support") and g.get("name") and g.get("enabled", True)
+    }  # fmt: skip
+    out = []
+    for n in sorted(names):
+        if n.lower() in skip:
+            continue
+        row = conn.execute("SELECT skill_types_json FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' LIMIT 1", (n.lower(),)).fetchone()
+        if row and "SkillConsumesShock" in json.loads(row[0] or "[]"):
+            out.append(n)
+    return out
 
+
+def _support_conflicts(
+    client: PoB2Client, conn: sqlite3.Connection, build_id: str, active_names: list[str], names: list[str], shock_source: bool | None = None
+) -> dict[str, str]:
+    """Supports that work against the skill: they stop an ailment the skill or build is made around, stop the skill spending
+    the Charges its payoff needs, or pay only up close on a ranged skill.
+
+    An ailment the skill itself never inflicts (Siphoning Strike never Shocks) is not protected on it. Shock is protected
+    on a lightning skill when another skill of the build consumes Shock, and on a default Shock starter (Falling
+    Thunder). ``shock_source`` False says another skill applies the Shock, True that this one does.
     PoB2 still shows their damage, because it does not know what the build relies on."""
     if not names or not active_names:
         return {}
-    rows = [conn.execute("SELECT description, stats_text, tags_json FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (n,)).fetchone() for n in active_names]
-    text = " ".join(f"{r[0] or ''} {r[1] or ''}" for r in rows if r)
-    tags = {t for r in rows if r for t in json.loads(r[2] or "[]")}
-    relied = {a for a, pattern in _AILMENT_TEXT.items() if re.search(pattern, text, re.I)}
+    traits = _skill_traits(conn, active_names)
+    relied = {a for a, pattern in _AILMENT_TEXT.items() if re.search(pattern, traits["text"], re.I)}
     relied |= {_COVERAGE_AILMENT[g["mechanic"]] for g in damage_coverage.for_build(client, build_id).get("mechanics") or [] if g["mechanic"] in _COVERAGE_AILMENT}
-    ranged = bool({"projectile", "bow", "crossbow"} & tags) and "melee" not in tags
+    relied = {a for a in relied if _inflicts(traits, a)}
+    consumers: list[str] = []
+    if shock_source is False:
+        relied.discard("Shock")
+    elif "Shock" not in relied and _inflicts(traits, "Shock") and "lightning" in traits["tags"]:
+        consumers = _shock_consumers(client, conn, build_id, traits["names"])
+    ranged = bool({"projectile", "bow", "crossbow"} & traits["tags"]) and "melee" not in traits["tags"]
     skill = active_names[0]
     out: dict[str, str] = {}
     for name in names:
         row = conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type = 'Support' LIMIT 1", (name,)).fetchone()
         stats = str(row[0] or "") if row else ""
-        stopped = sorted({a for flag, ails in _DENIES.items() if flag in stats for a in ails} & relied)
+        denied = _denied_ailments(stats)
+        stopped = sorted(denied & relied)
         if stopped:
             out[name] = f"{name} stops {' and '.join(stopped)}, which {skill} or this build relies on. PoB2 still counts its damage."
+        elif why := _intrinsic_conflict(traits, name, stats, shock_source):
+            out[name] = why
+        elif consumers and "Shock" in denied:
+            out[name] = (
+                f"{name} stops {skill} from Shocking, and {', '.join(consumers)} needs a Shocked enemy to consume. "
+                "PoB2 still counts its damage. If another skill applies the Shock, this does not matter."
+            )
         elif ranged and "close_combat" in stats and "from_distance" in stats:
             out[name] = f"{name} adds damage only to enemies close to you, and {skill} hits from range. PoB2 counts it at full value."
     return out

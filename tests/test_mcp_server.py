@@ -52,6 +52,7 @@ async def _run_mcp_smoke() -> None:
                 "simulate_combat_loop",
                 "audit_build_feel",
                 "publish_build_guide",
+                "review_build",
                 "import_build_guide",
                 "list_saved_guides",
                 "audit_unparsed_mods",
@@ -112,6 +113,12 @@ async def _run_mcp_smoke() -> None:
             )
             sk_data = json.loads(sk_res.content[0].text)
             assert sk_data["stats"]["offense"]["combined_dps"] > 0
+
+            replay = await session.call_tool("review_build", {"build_id": bid, "player_limits": {"no_uniques": True}})
+            check = json.loads(replay.content[0].text)
+            assert check["status"] == "repair" and not check["ok"]
+            assert check["stages"][0]["skill"] == "Lightning Arrow"
+            assert any(f["code"] == "limit_unique_used" for f in check["errors"])
 
             feel_res = await session.call_tool(
                 "audit_build_feel",

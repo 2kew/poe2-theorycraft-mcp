@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import re
 import zlib
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -78,6 +78,16 @@ class ProgressionStageSpec(BaseModel):
     player_limits: dict[str, Any] = Field(default_factory=dict)
     mapping_uptime: float | None = Field(default=None, ge=0, le=1, strict=True)
     mapping_skills: list[str] = Field(default_factory=list)
+    scorecard_enemy: Literal["Boss", "Pinnacle", "Uber"] | None = None
+    active_seconds: float = Field(default=1.0, strict=True, gt=0, allow_inf_nan=False)
+    period_seconds: float = Field(default=4.0, strict=True, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_action_window(self):
+        if self.active_seconds > self.period_seconds:
+            raise ValueError("active_seconds cannot exceed period_seconds")
+        return self
+
     # Highest price per item in trade links, independent of the total purchase budget.
     trade_budget: float | None = Field(default=None, gt=0)
     # True allows gear that cannot normally be obtained; every rendered output is marked as hypothetical.

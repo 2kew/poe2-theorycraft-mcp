@@ -232,6 +232,18 @@ def defensive_draft(
                 stats = client.call("modify_passives", build_id=work, alloc_ids=[], dealloc_ids=[],
                                     attr_switches={n: "str" for n in nodes}, weapon_set=0, passive_choices={})["stats"]
         stats, recovery = _add_recovery(client, work, stats)
+        # A small mana shortfall can rule out an otherwise safe setup even with Efficiency.
+        # Spend spare travel attributes on Intelligence, then remeasure all hit and DPS floors.
+        if upgrades.mana_use(stats)[2] < upgrades.mana_spend(stats):
+            attrs = stats["attributes"]
+            spare = max(0, int((attrs["dex"] - attrs["req_dex"]) // 5))
+            switches = extract_pob_attr_overrides(client.call("export_build", build_id=work)["pob_code"])
+            nodes = [n for n, attr in switches.items() if attr == "D"][:spare]
+            for node in nodes:
+                stats = client.call("modify_passives", build_id=work, alloc_ids=[], dealloc_ids=[],
+                                    attr_switches={node: "int"}, weapon_set=0, passive_choices={})["stats"]
+                if upgrades.mana_use(stats)[2] >= upgrades.mana_spend(stats):
+                    break
         fit = _fit_links(client, conn, work, stats, stage, skill, supports)
         if not fit:
             return None

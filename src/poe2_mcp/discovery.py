@@ -1,12 +1,14 @@
 """Discovery starts with a player's constraints and ends with falsifiable PoB2 comparisons."""
 from __future__ import annotations
 
+import inspect
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import Any
 
 from poe2_mcp import db, discovery_setup, drafting, feel_audit, interactions, optimizer, profiles
+from poe2_mcp import player_limits as _pl
 from poe2_mcp.discovery_experiment import run_experiment
 from poe2_mcp.discovery_records import search_discoveries
 from poe2_mcp.pob_client import PoB2Client
@@ -71,11 +73,32 @@ def _readings(stats: dict, level: int) -> dict:
             "mana_cost": offense.get("mana_cost"), "life_cost": offense.get("life_cost")}
 
 
-def _support_candidates(conn, skill, level):
+def _support_candidates(conn, skill, level, blocked=frozenset()):
     profile = profiles.campaign_state(level)[0] if level < 65 else None
     cap = optimizer.resolve_support_tier_cap(None, profile)
     pool = optimizer._filter_compatible_supports(conn, [skill], set(), set(), True, None, cap)
-    return [s for s in pool if s not in drafting._FLASK_SUPPORTS and drafting._support_usable(s, level)]
+    return [s for s in pool if s not in drafting._FLASK_SUPPORTS and s not in blocked and drafting._support_usable(s, level)]
+
+
+def _ranked(client, conn, class_name, level, limits, **kwargs):
+    """rank_main_skills rows the player's no_minions / no_totems allow, and the excluded names with reasons."""
+    params = inspect.signature(drafting.rank_main_skills).parameters
+    if limits and "player_limits" in params:
+        kwargs["player_limits"] = limits
+    rank = drafting.rank_main_skills(client, conn, class_name, level, **kwargs)
+    excluded = {}
+    if any(limits.get(k) for k in _pl.EXCLUSION_LIMITS):
+        for key in ("skills", "with_weapons_unusual_for_the_class", "shortlist"):
+            kept = []
+            for r in rank.get(key) or []:
+                name = r.get("skill") if isinstance(r, dict) else r
+                if reason := _pl.excluded_skill(str(name or ""), limits, conn):
+                    excluded[str(name)] = reason
+                else:
+                    kept.append(r)
+            if key in rank:
+                rank[key] = kept
+    return rank, excluded
 
 
 def _shortlist(concepts: list[dict], ids: list[str], count: int) -> list[dict]:
@@ -191,8 +214,11 @@ def _factors(concept, eligible, ascendancy):
     return factors[:2]
 
 
-def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimize):
-    """Measure on a disposable bare character, with the same weapon class as the initial ranking."""
+def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimize, blocked=frozenset()):
+    """Measure on a disposable bare character, with the same weapon class as the initial ranking.
+
+    `blocked` supports (the player's no_minions / no_totems) are never linked, fitted or used as a comparison."""
+    avoid = drafting._FLASK_SUPPORTS | frozenset(blocked)
     skill = row["skill"]
     bases = drafting._weapon_for(conn, row["weapon"], level)
     build = client.call("create_build", class_name=class_name, ascendancy=ascendancy or None, level=level,
@@ -200,13 +226,15 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
     try:
         if bases:
             client.call("equip_item", build_id=build, slot_name="Weapon 1", raw_text=drafting._typical_weapon(conn, bases[0], level))
+        if shield := drafting.typical_off_hand(conn, row, level):
+            client.call("equip_item", build_id=build, slot_name="Weapon 2", raw_text=shield)
         stats = drafting._set_skill(client, build, None, [skill], level)
         index = drafting._index_of(client, build, skill)
         result = {"id": concept["id"], "skill": skill, "base": next(iter(bases), None),
                   "baseline": _readings(stats, level), "interaction": "untested"}
         if row.get("setup_requirement"):
             result["setup_requirement"] = row["setup_requirement"]
-        eligible = _support_candidates(conn, skill, level)
+        eligible = _support_candidates(conn, skill, level, blocked)
         factors = _factors(concept, eligible, ascendancy)
         result["setup_factors"] = list(factors)
         if conditions := concept.get("test", {}).get("conditions"):
@@ -221,7 +249,7 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
             if len(factors) < 2:
                 benchmark = optimizer.optimize_supports(client, conn, build, group_index=index, top_n=5,
                     max_candidates=30, progression_profile=profiles.campaign_state(level)[0] if level < 65 else None,
-                    exclude_supports=drafting._FLASK_SUPPORTS)
+                    exclude_supports=avoid)
                 match = next((s["name"] for s in benchmark["top_supports"] if s["name"] in eligible
                               and s["name"] != factors[0].get("name") and s.get("works_with_skill")), None)
                 if match:
@@ -254,7 +282,7 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
             profile = profiles.campaign_state(level)[0] if level < 65 else None
             fitted = optimizer.optimize_supports(client, conn, build, group_index=index, top_n=3, max_candidates=40,
                                                  fill_slots=2 - len(pinned), progression_profile=profile,
-                                                 exclude_supports=drafting._FLASK_SUPPORTS) if len(pinned) < 2 else {}
+                                                 exclude_supports=avoid) if len(pinned) < 2 else {}
             picks = [r["name"] for r in fitted.get("recommended_added_links") or []]
             links = pinned + picks
             result["links"] = links
@@ -334,33 +362,52 @@ def _prior(terms):
 
 
 def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, *, weapon_type: str = "",
-             main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "", no_uniques: bool = False) -> dict:
+             main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "", no_uniques: bool = False,
+             player_limits: dict[str, Any] | None = None) -> dict:
+    """`player_limits` (normalized or raw) keep no_uniques, no_minions (no_pets) and no_totems through ranking, concepts,
+    their interventions, the supports prototypes test against and the finalists' fitted links."""
     mode = mode.strip().lower()
     if mode not in MODES or not class_name.strip() or not 1 <= level <= 100:
         raise ValueError("Choose standard, creative or discovery, a class, and a level from 1 to 100.")
+    limits = _pl.normalize_limits(player_limits)
+    no_uniques = no_uniques or bool(limits.get("no_uniques"))
+    excluding = limits.get("no_swap") or any(limits.get(k) for k in _pl.EXCLUSION_LIMITS)
     count, budget, winners = MODES[mode]
     kind = "minion" if main_skill.strip().casefold() in {"minions", "minion", "summoner", "minion army"} else None
+    if kind and limits.get("no_minions"):
+        raise ValueError("The player wants no minions or pets, so a minion build is ruled out. Change the limit or the request.")
     if kind:
         main_skill = ""
-    rank = drafting.rank_main_skills(client, conn, class_name, level, ascendancy=ascendancy or None,
-                                     weapon_type=weapon_type, playstyle=playstyle, main_skill=main_skill, top=40, **({"kind": kind} if kind else {}))
+    if main_skill.strip() and (reason := _pl.excluded_skill(main_skill.strip(), limits, conn)):
+        raise ValueError(f"{reason} Pick another main skill or change the limit.")
+    blocked = _pl.excluded_supports(limits, conn)
+    rank, excluded = _ranked(client, conn, class_name, level, limits, ascendancy=ascendancy or None,
+                             weapon_type=weapon_type, playstyle=playstyle, main_skill=main_skill, top=40, **({"kind": kind} if kind else {}))
     rows = rank["skills"] + rank.get("with_weapons_unusual_for_the_class", [])
     constraints = dict(class_name=class_name, ascendancy=ascendancy, level=level, main_skill=main_skill,
-                       weapon_type=rank.get("weapon_type", weapon_type), playstyle=rank.get("playstyle", ""))
+                       weapon_type=rank.get("weapon_type", "" if rank.get("off_hand") == "Shield" else weapon_type), playstyle=rank.get("playstyle", ""))
+    exclusion = ({"excluded_by_player_limits": [{"name": k, "reason": v} for k, v in excluded.items()][:20],
+                  "excluded_count": len(excluded)} if excluding else {})
     if not rows:
-        return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank["not_measurable"],
+        return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank.get("not_measurable", []), **exclusion,
                 "message": "No measured match. Check the weapon, gem unlock and damage PoB2 omits. Preserve the player's choice."}
     if main_skill:
         constraints["main_skill"] = rows[0]["skill"]
-    common = {"ok": True, "mode": mode, "constraints": constraints, "shortlist": rank["shortlist"]}
+    common = {"ok": True, "mode": mode, "constraints": constraints, "shortlist": rank.get("shortlist", []), **exclusion}
     if mode == "standard":
         return {**common, "benchmark": next((r for r in rows if not any(r.get(k) for k in
                     ("attributes_missing", "needs_resource", "needs_setup"))), rows[0]), "next": "Use draft_stage to check the benchmark."}
 
     from poe2_mcp.discovery_concepts import generate_concepts
 
-    plan = generate_concepts(conn, ranked_rows=rows, **constraints, mode=mode, limit=count, focus=focus)
+    plan = generate_concepts(conn, ranked_rows=rows, **constraints, mode=mode, limit=count, focus=focus,
+                             **({"player_limits": limits} if excluding else {}))
     pool = plan["concepts"]
+    if excluding:
+        from poe2_mcp.discovery_concepts import limit_reason
+
+        # The control (index 0) passed the ranking filter; recheck the rest in case concepts bypassed it.
+        pool = pool[:1] + [c for c in pool[1:] if not limit_reason(conn, c, limits)]
     if no_uniques:
         pool = [c for c in pool if not any(f.get("kind") == "unique" for f in
                 (c.get("interventions") or [c.get("intervention") or {}]))]
@@ -370,7 +417,7 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
 
     def measure(c, optimize=False):
         try:
-            measured = _snapshot(client, conn, indexed[c["skill"]], class_name, ascendancy, level, c, optimize)
+            measured = _snapshot(client, conn, indexed[c["skill"]], class_name, ascendancy, level, c, optimize, blocked)
             if not optimize:
                 trial = measured.get("factor_test", {})
                 extra = (trial.get("sustained") or {}).get("excess_vs_multiplicative_pct_of_baseline")
@@ -408,15 +455,24 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
         for key in ("factor_test", "travel_warning", "comparison_support"):
             if key in probe:
                 result[key] = probe[key]
+        if excluding and (bad := [s for s in [*result.get("links", []), *(f.get("name", "") for f in result.get("setup_factors", []))]
+                                      if _pl.excluded_skill(s, limits, conn)]):
+            probe["hypothesis_only"] = True
+            probe["next"] = f"Dropped: {', '.join(bad)} breaks the player's limits."
+            continue
         result["requirements"] = c.get("requirements", [])
         measured_weapon = drafting.ranked_weapon_class(indexed[result["skill"]]["weapon"])
         if measured_weapon == "any":
             measured_weapon = constraints["weapon_type"]
+        if indexed[result["skill"]].get("off_hand") == "Shield":
+            measured_weapon += " and shield"
         result["draft_args"] = {k: v for k, v in dict(class_name=class_name, level=level, main_skill=result["skill"],
                                                        weapon_type=measured_weapon, ascendancy=ascendancy,
                                                        price="cheap", discovery_factors=result["setup_factors"],
                                                        stage_type="campaign_early" if level <= 33 else
                                                        "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame").items() if v}
+        if limits:
+            result["draft_args"]["player_limits"] = dict(limits)
         optimized.append(result)
     # Put actionable results first even when a client truncates a long discovery response.
     plan.pop("concepts")

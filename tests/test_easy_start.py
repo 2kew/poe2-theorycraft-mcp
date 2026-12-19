@@ -84,7 +84,7 @@ def test_the_important_rules_survive_a_cut_after_2000_characters() -> None:
 def test_workflows_only_name_tools_that_exist() -> None:
     tools = {m.group(1) for m in re.finditer(r"@mcp\.tool\(\)\ndef (\w+)", (ROOT / "src/poe2_mcp/server.py").read_text(encoding="utf-8"))}
     other = {  # fields, stage types and other words with an underscore
-        "how_to_play", "weapon_set", "mechanic_upkeep", "improve_before_publishing", "damage_not_counted", "campaign_early", "campaign_late",
+        "how_to_play", "weapon_set", "mechanic_upkeep", "baseline_build_id", "second_pass", "live_checks_run", "improve_before_publishing", "damage_not_counted", "campaign_early", "campaign_late",
         "early_maps", "leveling_steps", "gem_levels", "gear_bases", "progression_profile", "max_level", "sign_in_required", "import_warnings",
         "build_id", "endgame_guide", "still_to_fix", "weapon_base", "class_name", "from_build_id", "guide_stage", "not_good_yet",
     }  # fmt: skip

@@ -2591,6 +2591,149 @@ function tc_skill_hits()
 	})
 end
 
+-- Timings and damage of the main skill's stat sets and of the curses the build casts, each read from PoB2 with that
+-- skill as the main skill. Only the main skill, its stat set and (with disable_groups) group switches change while
+-- measuring, and all of them are put back before returning.
+function tc_skill_windows(payload_json)
+	local args = dkjson.decode(payload_json or "{}") or {}
+	_tc_flush()
+	local groups = build.skillsTab.socketGroupList or {}
+	local main_idx = tonumber(args.group) or build.mainSocketGroup or 1
+	local main_grp = groups[main_idx]
+	if not main_grp then
+		return _tc_err("No skill group " .. tostring(main_idx) .. ".")
+	end
+	local saved = { main = build.mainSocketGroup, groups = {}, gems = {} }
+	for i, grp in ipairs(groups) do
+		saved.groups[i] = { active = grp.mainActiveSkill, enabled = grp.enabled }
+		for _, gem in ipairs(grp.gemList or {}) do
+			local function copy(t)
+				if type(t) ~= "table" then return t end
+				local c = {}
+				for k, v in pairs(t) do c[k] = v end
+				return c
+			end
+			table.insert(saved.gems, { gem = gem, statSet = copy(gem.statSet), statSetCalcs = copy(gem.statSetCalcs) })
+		end
+	end
+	local disabled = {}
+	for _, gi in ipairs(args.disable_groups or {}) do
+		gi = tonumber(gi)
+		if gi and groups[gi] and gi ~= main_idx then disabled[gi] = true end
+	end
+
+	-- Which skills to read: every stat set of the main skill, and the current set of each enabled curse.
+	local targets = {}
+	local main_k = main_grp.mainActiveSkill or 1
+	local main_act = main_grp.displaySkillList and main_grp.displaySkillList[main_k]
+	local main_ge = main_act and main_act.activeEffect and main_act.activeEffect.grantedEffect
+	if not main_ge then
+		return _tc_err("Skill group " .. tostring(main_idx) .. " has no active skill PoB2 can calculate.")
+	end
+	local main_cur = tonumber(main_act.activeEffect.statSet and main_act.activeEffect.statSet.index) or 1
+	for ss = 1, math.max(1, #(main_ge.statSets or {})) do
+		table.insert(targets, { gi = main_idx, k = main_k, ss = ss, role = "main", current = (ss == main_cur) })
+	end
+	if not args.main_only then
+		for gi, grp in ipairs(groups) do
+			if grp.enabled ~= false and not disabled[gi] then
+				for k, act in ipairs(grp.displaySkillList or {}) do
+					local ge = act.activeEffect and act.activeEffect.grantedEffect
+					if (gi ~= main_idx or k ~= main_k) and ge and not ge.support and ge.skillTypes and ge.skillTypes[SkillType.AppliesCurse] then
+						local ss = tonumber(act.activeEffect.statSet and act.activeEffect.statSet.index) or 1
+						table.insert(targets, { gi = gi, k = k, ss = ss, role = "curse", current = true })
+					end
+				end
+			end
+		end
+	end
+
+	local rows = {}
+	local function measure()
+		for gi in pairs(disabled) do groups[gi].enabled = false end
+		for _, t in ipairs(targets) do
+			local grp = groups[t.gi]
+			local act = grp.displaySkillList and grp.displaySkillList[t.k]
+			local ge = act and act.activeEffect and act.activeEffect.grantedEffect
+			local src = act and act.activeEffect and act.activeEffect.srcInstance
+			if ge and src then
+				build.mainSocketGroup = t.gi
+				grp.mainActiveSkill = t.k
+				src.statSet = src.statSet or {}
+				src.statSetCalcs = src.statSetCalcs or {}
+				src.statSet[ge.id] = t.ss
+				src.statSetCalcs[ge.id] = t.ss
+				_tc_flush()
+				local out = build.calcsTab.mainOutput or {}
+				local skill = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
+				local skill_name = skill and skill.activeEffect and skill.activeEffect.grantedEffect.name or ""
+				local got_ss = tonumber(skill and skill.activeEffect.statSet and skill.activeEffect.statSet.index) or 1
+				local time = _tc_hand_stat(out, "Time")
+				local speed = _tc_num(out.Speed)
+				if time <= 0 and speed > 0 then time = 1 / speed end
+				-- Minimums, conversions and forced maxima can override the requested zero-charge setup.
+				local charges = {}
+				for _, name in ipairs({ "Power", "Frenzy", "Endurance", "Siphoning", "Challenger",
+					"Blitz", "Inspiration", "Blood", "Spirit", "Brutal", "Absorption", "Affliction" }) do
+					charges[name] = tonumber(out[name .. "Charges"])
+				end
+				local label = ge.statSets and ge.statSets[t.ss] and ge.statSets[t.ss].label
+				table.insert(rows, {
+					group = t.gi,
+					group_label = grp.label or "",
+					role = t.role,
+					skill = ge.name,
+					measured_skill = skill_name,
+					matches = (skill_name == ge.name and got_ss == t.ss),
+					stat_set_index = t.ss,
+					stat_set_label = label and tostring(label) or nil,
+					current = t.current,
+					action_time = time > 0 and time or nil,
+					uses_per_second = speed > 0 and speed or nil,
+					charges = charges,
+					shock_chance = _tc_hand_stat(out, "ShockChanceOnHit"),
+					duration = _tc_num(out.Duration) > 0 and _tc_num(out.Duration) or nil,
+					curse_delay = (t.role == "curse") and _tc_num(out.CurseDelay) or nil,
+					cooldown = _tc_num(out.Cooldown) > 0 and _tc_num(out.Cooldown) or nil,
+					hit_dps = _tc_num(out.TotalDPS),
+					average_hit = _tc_hand_stat(out, "AverageHit"),
+					dot_dps = _tc_num(out.TotalDotDPS or out.TotalDot),
+					combined_dps = _tc_num(out.CombinedDPS),
+					mana_cost = _tc_num(out.ManaCost),
+					life_cost = _tc_num(out.LifeCost),
+				})
+			end
+		end
+	end
+	local ok, err = pcall(measure)
+	build.mainSocketGroup = saved.main
+	for i, grp in ipairs(groups) do
+		if saved.groups[i] then
+			grp.mainActiveSkill = saved.groups[i].active
+			grp.enabled = saved.groups[i].enabled
+		end
+	end
+	for _, s in ipairs(saved.gems) do
+		s.gem.statSet = s.statSet
+		s.gem.statSetCalcs = s.statSetCalcs
+	end
+	_tc_flush()
+	if not ok then
+		return _tc_err("Measuring skill timings failed: " .. tostring(err))
+	end
+	local disabled_list = {}
+	for gi in pairs(disabled) do table.insert(disabled_list, gi) end
+	table.sort(disabled_list)
+	return _tc_ok({
+		main_group = main_idx,
+		skill = main_ge.name,
+		current_stat_set_index = main_cur,
+		disabled_groups = disabled_list,
+		enemy = build.configTab and build.configTab.input and build.configTab.input.enemyIsBoss or nil,
+		rows = rows,
+	})
+end
+
 -- Supports with a damage stat PoB2 ignores, so a ranking by measured damage undervalues them.
 function tc_unmapped_support_stats()
 	local found = {}

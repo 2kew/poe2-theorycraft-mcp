@@ -349,6 +349,8 @@ def audit_build_feel(
     boss_stats: dict[str, Any] | None = None,
     ordinary_dps: float | None = None,
     cycle_profile: dict[str, Any] | None = None,
+    ordinary_is_sustained: bool = False,
+    resource_base_dps: float | None = None,
 ) -> dict[str, Any]:
     """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates.
 
@@ -408,6 +410,8 @@ def audit_build_feel(
         "value": round(eff_dps, 1),
         "skill": off.get("main_skill_name") or None,
         "scope": "boss_sustained" if boss_stats is not None else "current_config",
+        "enemy": enemy,
+        "input_basis": "sustained" if ordinary_is_sustained and ordinary_dps is not None else "rotation" if guide_dps else "raw",
         "full_dps": round(full_dps, 1),
     }
     if guide_dps:
@@ -422,7 +426,14 @@ def audit_build_feel(
     elif full_dps > eff_dps * 1.05:
         dps_report["note"] = "Full DPS adds up several skills, so it is shown for reference and not graded."
     char_level_now = float(char.get("level", 90) or 90)
-    sustained = sustained_dps_estimate({**off, **graded_off}, dfn, pob_dps if guide_dps else eff_dps, dps_metric, char_level_now)
+    # An already limited rate is an absolute claim. Check it against the measured
+    # ceiling instead of multiplying the claimed rate by uptime a second time.
+    limited = ordinary_is_sustained and ordinary_dps is not None
+    resource_dps = pob_dps if guide_dps else eff_dps
+    if limited:
+        resource_dps = pob_dps if resource_base_dps is None else resource_base_dps
+        dps_label = dps_report["label"] = "Sustained ordinary DPS"
+    sustained = sustained_dps_estimate({**off, **graded_off}, dfn, resource_dps, dps_metric, char_level_now)
     if guide_dps:
         # Compare absolute rates instead of applying an uptime penalty to the author's figure twice.
         sustained["assumptions"].insert(0, "The grade uses the lower of the rotation estimate and the resource limit from PoB2.")
@@ -437,7 +448,7 @@ def audit_build_feel(
     graded_dps = eff_dps
     if (
         sustained_value is not None and char_level_now >= _SUSTAIN_GRADED_FROM_LEVEL
-        and sustained_value < eff_dps * (1.0 if guide_dps else 0.95)
+        and sustained_value < eff_dps * (1.0 if guide_dps or limited else 0.95)
     ):
         graded_dps = sustained_value
         boss_score = _clamp(_log_curve(graded_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"]) - ramp_penalty)
@@ -621,10 +632,13 @@ def audit_build_feel(
         share = _uptime(mana_spend_ps, float(dfn.get("mana_regen") or 0), float(dfn.get("mana_leech_rate") or 0))
         crippled = (starved and share < _LEAST_MANA_SHARE) or (char_level >= 45 and share == 0 and sustained_value == 0 and eff_dps > 0)
         sustain_score -= 4.5 if starved else 2.0 if share < 0.75 else 0.5
+        near_balance = empty_s >= 60 and share >= 0.95
         gates.append({
             "status": "FAIL" if crippled else "WARN", "category": "Mana Sustain",
-            "message": f"Holding the main skill down spends {mana_spend_ps:.0f} mana per second and {mana_rec:.0f} comes back, so the mana runs out "
-            f"after about {empty_s:.0f} seconds. "
+            "message": (f"Nearly balanced. Continuous use drains {mana_spend_ps - mana_rec:.2g} mana per second "
+                        f"after recovery. A full pool lasts about {empty_s:.0f} seconds. " if near_balance else
+                        f"Holding the main skill down spends {mana_spend_ps:.2f} mana per second and {mana_rec:.2f} comes back, "
+                        f"so the mana runs out after about {empty_s:.0f} seconds. ")
             + (f"In a long fight it can only be used {share:.0%} of the time, so the damage is about {share:.0%} of the number shown. " if crippled else "")
             + ("Add mana regeneration or leech, a mana flask or a cheaper skill." if starved else "Pause, or use a mana flask."),
         })

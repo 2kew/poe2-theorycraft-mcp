@@ -1104,7 +1104,10 @@ def validate_progression(
     check = _Validator(data)
     if getattr(spec, "requested_weapon", ""):
         try:
-            check.requested_weapon = draft_preferences.resolve_weapon(spec.requested_weapon, db.weapon_class)
+            if draft_preferences.asks_for_shield(spec.requested_weapon):
+                check.requested_weapon = draft_preferences.shield_main_hand(spec.requested_weapon) or ""
+            else:
+                check.requested_weapon = draft_preferences.resolve_weapon(spec.requested_weapon, db.weapon_class)
         except ValueError as exc:
             check.add("error", "unknown_requested_weapon", "requested_weapon", str(exc))
     missing = [

@@ -17,6 +17,7 @@ from collections import defaultdict
 from typing import Any, Iterable
 
 from poe2_mcp import db, draft_preferences, discovery_scope
+from poe2_mcp import player_limits as _pl
 from poe2_mcp.interactions import (
     _AILMENT_VERB_EFFECT_RE,
     RESOURCE_PATTERNS,
@@ -674,7 +675,7 @@ def _intervention(ctx: _Context, key: str) -> dict[str, Any]:
     kind = {"notable": "passive", "keystone": "passive", "ascendancy": "ascendancy_passive"}.get(e["kind"], e["kind"])
     out: dict[str, Any] = {"kind": kind, "name": ctx.name_of(key), "entity_key": key}
     if e["kind"] == "unique":
-        out["slot"] = e["slot"]
+        out["slot"] = "Charm 1" if e["slot"] == "Charm" else e["slot"]
         out["base"] = e["base"]
     if "node_id" in e:
         out["node_id"] = e["node_id"]
@@ -1343,6 +1344,34 @@ def _baseline(ctx: _Context, prof: dict[str, Any]) -> _Cand:
     return c
 
 
+_GRANTS_RE = re.compile(r"Grants Skill: (?:Level \d+ )?(.+)$")
+
+
+def limit_reason(conn: sqlite3.Connection, concept: dict[str, Any], limits: dict[str, Any] | None) -> str | None:
+    """Why a concept breaks the player's no_minions or no_totems limit: its skill, a support, secondary or meta skill it adds,
+    or a skill granted by its unique or passive. None when the concept is allowed (or no such limit is set)."""
+    wanted = _pl.normalize_limits(limits) if limits else {}
+    if wanted.get("no_swap") and concept.get("family") == "weapon_swap":
+        return "Requires swapping weapons."
+    if not any(wanted.get(k) for k in _pl.EXCLUSION_LIMITS):
+        return None
+    if reason := _pl.excluded_skill(str(concept.get("skill") or ""), wanted, conn):
+        return reason
+    entities = _base_pool(conn)["entities"]
+    for change in concept.get("interventions") or [concept.get("intervention") or {}]:
+        kind, name = change.get("kind"), str(change.get("name") or "")
+        if kind in ("support", "skill", "meta"):
+            if reason := _pl.excluded_skill(name, wanted, conn):
+                return reason
+            continue
+        entity = entities.get(str(change.get("entity_key") or ""))
+        for line in (entity or {}).get("lines") or []:
+            m = _GRANTS_RE.match(line["text"])
+            if m and (reason := _pl.excluded_skill(m.group(1).strip(), wanted, conn)):
+                return f"{name} grants {m.group(1).strip()}: {reason}"
+    return None
+
+
 def _row_weapon(row: dict[str, Any]) -> str:
     label = str(row.get("weapon") or "")
     return {"Quarterstaff": "Staff", "Wand, or any caster weapon": "Wand"}.get(label, label)
@@ -1361,12 +1390,15 @@ def generate_concepts(
     limit: int = 14,
     focus: str = "",
     ascendancy: str = "",
+    player_limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Distinct, evidence-backed build concepts for a class (and weapon, main skill) with a baseline at index 0.
 
     `ranked_rows` are rank_main_skills rows (its skills plus with_weapons_unusual_for_the_class). A locked `main_skill` is used by
     every concept; a locked `weapon_type` excludes other weapons' skills, uniques and modifier lines. Concepts carry only data
-    evidence and a falsification test, never a damage estimate."""
+    evidence and a falsification test, never a damage estimate. `player_limits` no_minions (no_pets) and no_totems remove ranked
+    skills, interventions and secondary skills the player will not use before concepts are chosen; a locked main skill they rule
+    out is an error."""
     if not class_name or not str(class_name).strip():
         raise ValueError("class_name is required.")
     mode_key = _MODE_ALIASES.get(str(mode or "").strip().lower())
@@ -1379,6 +1411,14 @@ def generate_concepts(
     pool = _base_pool(conn)
     ctx = _Context(conn, pool, class_name, ascendancy, weapon, level)
     rows = [r for r in (ranked_rows or []) if isinstance(r, dict) and r.get("skill")]
+    limits = _pl.normalize_limits(player_limits) if player_limits else {}
+    excluding = limits.get("no_swap") or any(limits.get(k) for k in _pl.EXCLUSION_LIMITS)
+    excluded: dict[str, str] = {}
+    if excluding:
+        for r in rows:
+            if reason := _pl.excluded_skill(str(r["skill"]), limits, conn):
+                excluded[str(r["skill"])] = reason
+        rows = [r for r in rows if str(r["skill"]) not in excluded]
 
     def gem_weapons(name: str) -> list[str]:
         r = conn.execute("SELECT weapon_types FROM gems WHERE LOWER(name) = ? LIMIT 1", (name.lower(),)).fetchone()
@@ -1398,6 +1438,8 @@ def generate_concepts(
             close = draft_preferences.closest_skill_names(main_skill, names)
             raise ValueError(f"'{main_skill}' is not an available active skill." + (f" Did you mean: {', '.join(close)}?" if close else ""))
         skill_name = exact["name"]
+        if excluding and (reason := _pl.excluded_skill(skill_name, limits, conn)):
+            raise ValueError(f"{reason} Pick another main skill or change the limit.")
         if exact["availability"] == "non_craftable" and not ctx.granted_by(skill_name):
             raise ValueError(f"{skill_name} cannot be cut from a gem and nothing a {ctx.class_name}{' ' + ctx.ascendancy if ctx.ascendancy else ''} can use grants it.")
         wts = gem_weapons(skill_name)
@@ -1414,7 +1456,8 @@ def generate_concepts(
     else:
         usable = [r for r in rows if matches_weapon(r)]
         if not usable:
-            raise ValueError("No ranked skill matches the request" + (f" with a {weapon}" if weapon else "") + ": run rank_main_skills for it first.")
+            raise ValueError("No ranked skill matches the request" + (f" with a {weapon}" if weapon else "")
+                             + (" and the player's limits (no minions or totems)" if excluded else "") + ": run rank_main_skills for it first.")
         first = next((r for r in usable if not (r.get("attributes_missing") or r.get("needs_resource")
                                                 or r.get("setup_requirement"))), usable[0])
         skills = [(str(first["skill"]), first)]
@@ -1464,6 +1507,14 @@ def generate_concepts(
             for c in found:
                 c["_strength"] *= 0.85  # the main skill comes first; the others add variety
         cands.extend(c for c in found if discovery_scope.plausible(prof, c))
+    if excluding:
+        kept = []
+        for c in cands:
+            if reason := limit_reason(conn, c, limits):
+                excluded.setdefault(c["title"], reason)
+            else:
+                kept.append(c)
+        cands = kept
     for c in cands:
         c["discovery_score"] = _score(c, mode_key, focus_words, style)
     families_found: dict[str, int] = defaultdict(int)
@@ -1514,6 +1565,10 @@ def generate_concepts(
             + (f" (main skill {profiles[0]['name']}" + (f", {ctx.weapon}" if ctx.weapon else "") + ")" if locked else "")
             + ". No templates were added to pad the list."
         )
+    if excluding:
+        result["player_limits"] = {k: limits[k] for k in _pl.EXCLUSION_LIMITS if limits.get(k)}
+        result["excluded_by_player_limits"] = [{"name": k, "reason": v} for k, v in list(excluded.items())[:20]]
+        result["excluded_count"] = len(excluded)
     if notes:
         result["notes"] = notes
     return result

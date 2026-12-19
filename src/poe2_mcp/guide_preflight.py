@@ -28,7 +28,7 @@ Finding = dict[str, Any]
 DAMAGE_PROFILE_KEYS = ("ordinary", "buffed", "rotation")
 DAMAGE_PROFILE_FIELDS = ("dps", "skill", "variant", "enemy", "assumptions", "method")
 # Damage of one whole combo, a number or [low, high], for a burst that has no honest DPS.
-DAMAGE_PROFILE_OPTIONAL = ("total_damage", "recorded_seconds", "starting_impales", "incoming_hits", "measurement_source")
+DAMAGE_PROFILE_OPTIONAL = ("total_damage", "recorded_seconds", "starting_impales", "incoming_hits", "measurement_source", "damage_basis")
 UPKEEP_FIELDS = ("mechanic", "source", "action", "when")
 GAP_FIELDS = ("mechanic", "effect", "handled", "counted_in")
 GAP_FIGURES = ("ordinary", "buffed", "rotation", "none")
@@ -125,6 +125,7 @@ def guide_template(kind: str = "leveling") -> dict[str, Any]:
         ]
     return {
         "slug": "my-build-guide",
+        "covers_only": "",
         "title": f"{PLACEHOLDER} descriptive guide title>",
         "core_mechanic": f"{PLACEHOLDER} 1-2 sentences on the pack-clear and boss loop>",
         "base_class": f"{PLACEHOLDER} class from get_class_overview>",
@@ -249,7 +250,11 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
         "template": guide_template(kind),
         "accepted_values": {
             "stage_type": list(STAGE_TYPES),
-            "player_limits": ["level", "spirit", "max_buttons", "no_swap", "no_uniques", "self_found", "total_exalted"],
+            "player_limits": ["level", "spirit", "max_buttons", "no_swap", "no_uniques", "self_found", "total_exalted", "no_minions", "no_totems"],
+            "covers_only": "Free text, e.g. Level 76 only or Acts 1-2. Leave empty for a complete guide.",
+            "scorecard_enemy": "Stage boss target. Defaults to Boss except Pinnacle for pinnacle stages. Override with Boss, Pinnacle or Uber.",
+            "damage_basis": "Set ordinary.damage_basis to raw for combined_dps or sustained for kept_up_dps. Never apply mana uptime twice.",
+            "action window": "Optional stage active_seconds and period_seconds for damage while dodging. Defaults to a 1 s opening every 4 s.",
             "purchases fields": ["item", "cost_exalted", "quantity"],
             "mapping_uptime": "0 to 1 of main skill uses, with mapping_skills active",
             "weapon_set": ["Set 1", "Set 2", "Both"],
@@ -268,7 +273,7 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
         )
         + " Each stage is its own build with supports, passives and gear for its level. Publishing refuses a stage where they are missing.",
         "notes": [
-            "Carry player_limits through unchanged. level is exact, spirit caps reservations, max_buttons counts active skills. Other keys are no_swap, no_uniques, self_found and total_exalted. List each stage's purchases as item, cost_exalted and optional quantity. Use covers_only for one requested checkpoint.",
+            "Carry player_limits through unchanged. level is exact, spirit caps reservations, max_buttons counts active skills. Other keys are no_swap, no_uniques, no_minions (no_pets), no_totems, self_found and total_exalted. List each stage's purchases as item, cost_exalted and optional quantity. Use covers_only for one requested checkpoint.",
             "For mapping, set mapping_skills (e.g. Frost Bomb) and mapping_uptime (0 to 1 share of main-skill uses with the effects active). Describe how you maintain it in mapping steps. Keep ordinary damage free of manual setup.",
             f"Replace every '{PLACEHOLDER} ...>' marker. Publishing with one left in is refused.",
             "Blade Vortex and Duplicity need a measured rotation. Leave ordinary and buffed DPS null. For a recorded rotation include measurement_source=in_game, recorded_seconds, total_damage, dps, method and either starting_impales=0 or incoming_hits for Duplicity.",
@@ -537,6 +542,9 @@ def _check_damage_profiles(profiles: dict[str, Any], base: str) -> list[Finding]
                         example=_example_for(("stages", 0, "damage_profiles", key, fld)),
                     )
                 )
+        if "damage_basis" in prof and (key != "ordinary" or prof["damage_basis"] not in ("raw", "sustained")):
+            out.append(finding("error", "invalid_damage_basis", path + ".damage_basis",
+                               "Use damage_basis only on ordinary, with raw or sustained."))
         for extra in sorted(set(prof) - set(DAMAGE_PROFILE_FIELDS) - set(DAMAGE_PROFILE_OPTIONAL)):
             out.append(
                 finding("warning", "damage_profile_field_ignored", f"{path}.{extra}", f"'{extra}' is not displayed. Use {', '.join(DAMAGE_PROFILE_FIELDS)}.")
@@ -1077,7 +1085,10 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
     from poe2_mcp.player_limits import check_guide_limits, check_limits, stats_level
     out = [*check_authored_fields(spec), *check_finished(spec), *check_guide_limits(spec)]
     weapon = ""
-    if spec.requested_weapon.strip():
+    shield = draft_preferences.asks_for_shield(spec.requested_weapon)
+    if shield:
+        weapon = draft_preferences.shield_main_hand(spec.requested_weapon)
+    elif spec.requested_weapon.strip():
         try:
             weapon = draft_preferences.resolve_weapon(spec.requested_weapon, db.weapon_class)
         except ValueError as exc:
@@ -1087,12 +1098,14 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
         base = f"stages[{i}]"
         stats = st.live_stats or {}
         if stats and spec.player_limits:
-            out.extend(check_limits(spec.player_limits, st, stats, spec=spec, path=base))
+            from contextlib import closing
+            with closing(db.connect_db()) as conn:
+                out.extend(check_limits(spec.player_limits, st, stats, spec=spec, path=base, conn=conn))
         actual = (stats.get("character") or {}).get("class_name")
         if actual and str(actual).casefold() != spec.base_class.strip().casefold():
             out.append(finding("error", "wrong_player_class", base + ".build_id",
                                f"The build is a {actual}. This guide asks for {spec.base_class}. Redraft with that class."))
-        if weapon and "equipment" in stats:
+        if (weapon or shield) and "equipment" in stats:
             main = next((g for g in stats.get("skills") or [] if g.get("is_main")), {})
             active_set = str(main.get("effective_weapon_set") or main.get("weapon_set") or 1)
             slot = {"1": "Weapon 1", "2": "Weapon 1 Swap", "3": "Weapon 1 Set 3"}.get(active_set)
@@ -1100,7 +1113,13 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
                 out.append(finding("error", "unknown_weapon_set", base + ".build_id", "Check the active weapon set in PoB2."))
                 slot = "Unknown weapon set"
             equipped = ((stats.get("equipment") or {}).get(slot) or {}).get("type")
-            if (equipped or "None") != weapon:
+            if shield and slot:
+                off_hand = slot.replace("Weapon 1", "Weapon 2")
+                item = (stats.get("equipment") or {}).get(off_hand) or {}
+                if item.get("type") not in ("Shield", "Buckler"):
+                    out.append(finding("error", "wrong_player_shield", base + ".build_id",
+                                       f"The player asked for a shield. Equip a shield in {off_hand} on the measured weapon set."))
+            if weapon and (equipped or "None") != weapon:
                 out.append(finding("error", "wrong_player_weapon", base + ".build_id",
                                    f"The player asked for {weapon}, but {slot} has {equipped or 'no weapon'}. "
                                    "Use the requested weapon when ranking skills and drafting every stage."))
@@ -1173,7 +1192,7 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
 
 
 # Not mistakes, but what an experienced player would change first.
-IMPROVEMENT_CODES = frozenset({"weak_item", "weak_anoint", "unused_slot", "unused_spirit", "no_budget_stage", "damage_profiles_missing", "feel_audit_failed"})
+IMPROVEMENT_CODES = frozenset({"weak_item", "weak_anoint", "unused_slot", "unused_spirit", "no_budget_stage", "damage_profiles_missing", "feel_audit_failed", "support_tradeoff", "boss_remeasured", "extra_socket_assumed", "damage_components"})
 
 
 def build_report(findings: list[Finding]) -> dict[str, Any]:

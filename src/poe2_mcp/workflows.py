@@ -48,7 +48,12 @@ _GUIDE_FINISH = [
     "Check which skill can trigger each refill and whether Glory enables a button or an automatic effect.",
     "Fill in get_guide_template. `how_to_play` needs what to press while mapping and on bosses, and every short buff that has to be kept up, with the reason. Auras that stay on are not a step.",
     "Say in `weapon_set` which weapon set each skill uses. List what keeps the damage conditions up in `mechanic_upkeep`.",
-    "Run validate_build_guide until `ok` is true, then work through the `improve_before_publishing` list in its reply. Each entry is something an experienced player would notice: a weak item, a missing anoint, an empty slot.",
+    "Second pass. Call review_build on the finished build with the player's limits and attack window. "
+    "Re-read each request and follow-up. Try the opener on a lone boss with no charges or kills. "
+    "Check supports, the number of unlocked sockets, the exact passive budget and resource costs. "
+    "Test repairs on copies. Apply the better legal version to the draft and update both the numbers and instructions.",
+    "Run validate_build_guide. Read second_pass and improve_before_publishing even if ok. "
+    "Fix any remaining errors, explain intentional tradeoffs and rerun after edits until ok and live_checks_run are true.",
     "publish_build_guide locally. For downloadable trees use save_in_game_build_file with its local default. "
     "Only install into the game or write to the mechanics ledger when the player explicitly asks.",
 ]
@@ -94,6 +99,7 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
             "refresh_pob_character with the name (list_pob_characters if unsure, pob_login only when sign_in_required), or import_build for a code or link. Tell the player about `import_warnings` first.",
             "find_upgrades on the returned build_id with the matching goal (damage, survival or balanced) and their budget (10 exalted per item if they start from nothing). It checks unused slots, every worn rare, every anoint, supports and passives by measuring them.",
             "If one gain looks too good, try it on a clone_build and measure again. Combine the top three on the clone, because gains do not add up exactly.",
+            "Run review_build on the upgraded copy with baseline_build_id set to the original. Discard any over-budget tree and repeat the comparison at the same level and target.",
             "Answer in this order: what is free to fix now; then three to five upgrades with the gain in percent and the trade link; then what is already good. Say what the numbers leave out.",
         ],
     },
@@ -117,7 +123,7 @@ QUALITY_BAR = [
 
 
 def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
-               player_limits: dict[str, Any] | None = None) -> dict[str, Any]:
+               player_limits: dict[str, Any] | None = None, ascendancy: str = "") -> dict[str, Any]:
     key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
     if key not in WORKFLOWS:
         return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": "Call start_here again with one of these."}
@@ -126,8 +132,13 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
     if mode not in ("standard", "creative", "discovery"):
         raise ValueError("mode must be standard, creative or discovery.")
     playstyle = draft_preferences.resolve_playstyle(playstyle)
-    weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""
+    if draft_preferences.asks_for_shield(weapon_type):
+        weapon = weapon_type.strip()
+    else:
+        weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""
     constraints = {k: v for k, v in (("class_name", class_name.strip()), ("weapon_type", weapon)) if v}
+    if ascendancy.strip():
+        constraints["ascendancy"] = ascendancy.strip()
     draft = {**constraints, **({"main_skill": main_skill.strip()} if main_skill.strip() else {})}
     rank = {**constraints, **({"playstyle": playstyle} if playstyle else {})}
     hints = {
@@ -164,13 +175,13 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
     if player_limits:
         from poe2_mcp.player_limits import normalize_limits
         limits = normalize_limits(player_limits)
-        for action in ("discover_builds", "draft_stage", "guide"):
+        for action in ("rank_main_skills", "discover_builds", "draft_stage", "guide"):
             if action in hints:
                 hints[action]["player_limits"] = limits
                 if action != "guide" and "level" in limits:
                     hints[action]["level"] = limits["level"]
         steps.insert(0, "Keep player_limits in every draft and the guide. The player's exact level takes priority "
-                     "over all suggested checkpoints. For a single requested stage use covers_only. Recheck the "
+                     "over all suggested checkpoints. For one stage use covers_only as plain text such as Level 76 only. Recheck the "
                      "saved export against the request, including follow-ups. Compare total prices, not just per-slot caps.")
     return {
         "mode": mode,

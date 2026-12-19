@@ -50,6 +50,39 @@ def weapon_from_words(text: str | None) -> str | None:
     return None
 
 
+# One-handed weapons a melee character holds with a shield in the other hand. Wands and sceptres cast, so they are left out.
+SHIELD_MAIN_HANDS = ("One Hand Mace", "One Hand Sword", "One Hand Axe", "Flail", "Spear", "Dagger", "Claw")
+_SHIELD_RE = re.compile(r"(?<!energy )\bshields?\b|\bbucklers?\b|\bsword (?:and|&|n) board\b", re.I)
+_SHIELD_WEAPON_WORDS = (("mace", "One Hand Mace"), ("hammer", "One Hand Mace"), ("sword", "One Hand Sword"), ("axe", "One Hand Axe"))
+
+
+def asks_for_shield(text: str | None) -> bool:
+    """Whether the player's words ask for a shield ('shield', 'mace and shield', 'sword and board'). Energy Shield does not count."""
+    return bool(_SHIELD_RE.search(str(text or "")))
+
+
+def shield_main_hand(text: str | None) -> str | None:
+    """The one-handed weapon held next to a shield in 'mace and shield' or 'hammer and board', or None when only the shield is named."""
+    found = weapon_from_words(text)
+    if found and found.startswith("Two Hand "):
+        return found.replace("Two Hand ", "One Hand ")  # a shield leaves one hand free, so 'hammer' here is a one-handed one
+    if found:
+        return found
+    words = str(text or "").lower()
+    return next((kind for word, kind in _SHIELD_WEAPON_WORDS if re.search(rf"\b{word}s?\b", words)), None)
+
+
+def needs_shield(gem: Any) -> bool:
+    """Whether a skill hits with the shield and deals no damage without one: blocking skills (Resonating Shield, Shield Charge)
+    and shield attacks (Shield Wall). `gem` is a gems row or dict with gem_type, tags_json or tags, stats_text and description."""
+    gem = dict(gem)
+    tags = gem.get("tags") if gem.get("tags") is not None else gem.get("tags_json") or ""
+    stats = str(gem.get("stats_text") or "")
+    if gem.get("gem_type") == "Blocking" or "active_blocking" in tags or "per_15_shield_armour" in stats:
+        return True
+    return "off_hand_weapon_minimum_physical_damage" in stats and bool(re.search(r"\byour shield\b", str(gem.get("description") or ""), re.I))
+
+
 def resolve_weapon(text: str, strict: Any) -> str:
     """The game data's weapon class for what the player wrote. `strict` is db.weapon_class, tried first so its own names and errors stay."""
     try:
@@ -156,6 +189,6 @@ def _norm(text: str) -> str:
 
 
 __all__ = [
-    "CLEAR_TAGS", "clears_packs", "closest_skill_names", "diverse_shortlist", "family", "order_for_playstyle", "resolve_playstyle", "resolve_weapon",
-    "weapon_from_words",
+    "CLEAR_TAGS", "SHIELD_MAIN_HANDS", "asks_for_shield", "clears_packs", "closest_skill_names", "diverse_shortlist", "family", "needs_shield",
+    "order_for_playstyle", "resolve_playstyle", "resolve_weapon", "shield_main_hand", "weapon_from_words",
 ]  # fmt: skip

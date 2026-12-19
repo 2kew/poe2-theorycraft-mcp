@@ -14,7 +14,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from poe2_mcp import build_planner, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
+from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import get_pob_client
@@ -31,13 +31,13 @@ RULES
 3. PoB2's DPS is not the whole build. Read `damage_not_counted` in `get_build_stats`, look each mechanic up with `explain_keywords`, estimate it (`estimate_impale_combo`, `simulate_mechanic_hypothesis`), and say what a number leaves out.
 4. For new guides call `discover_builds` before `draft_stage` (creative by default, standard for quick builds, discovery for unusual interactions). Compare different mechanisms against a benchmark. Use `test_interaction` for pivotal effects.
 5. Before you recommend or publish a build, run `find_upgrades` on it. It finds weak items, missing anoints, empty slots and better supports by measuring them.
-6. Guides: `get_guide_template` -> `validate_build_guide` until `ok` -> work through the `improve_before_publishing` list in its reply -> `publish_build_guide`.
+6. Before answering, call review_build on the finished build. Re-read the original request and follow-ups. Test the suggested fixes on a copy, correct the build AND its advice, then recheck. For guides use get_guide_template, validate_build_guide (read second_pass and improve_before_publishing), repair and repeat until ok and live_checks_run, then publish_build_guide.
 7. Never recommend a gem marked `retired_or_unavailable` or `granted_only`, or a passive of another ascendancy.
 8. Do not start game-file extraction when refreshing or simulating a build.
 9. Write for the person playing: item names, levels, numbers, buttons. No tool names. Explain game terms to new players.
 
 DETAILS
-- Preserve player_limits (level, spirit, max_buttons, no_swap, no_uniques, self_found, total_exalted) through start_here, discover_builds, draft_stage and guide_spec. Run a checkpoint at the exact requested level. Use covers_only for one requested version. Total prices in purchases are separate from per-item filters.
+- Preserve player_limits (level, spirit, max_buttons, no_swap, no_uniques, no_minions/no_pets, no_totems, self_found, total_exalted) through start_here, discover_builds, draft_stage and guide_spec. Run a checkpoint at the exact requested level. Use covers_only for one requested version. Total prices in purchases are separate from per-item filters.
 - Check setup_check from get_build_stats before quoting damage. Manual debuffs belong in buffed, not added again. Count sustained pack Exposure using stage mapping_skills and mapping_uptime (0 to 1, share of main-skill uses, explain assumptions). Compare a lone boss from zero stacks against the same skill, gear, time and target. Never claim which wins if setup is unmeasured.
 - Build and verify live in PoB2: `create_build`, `set_skill_setup`, `equip_item`, `modify_passives`, `set_config`, `get_build_stats`. Check Spirit >= 0, resistances, attributes, mana (`estimate_rotation_cost`, `simulate_combat_loop`) and comfort (`audit_build_feel`).
 - Respect `unlock_requires` (hidden passives that need another notable first) and take anoint oils from `anoint_recipe` in `search_passives`.
@@ -176,14 +176,15 @@ def _shutdown_worker() -> None:
 
 @mcp.tool()
 def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
-               player_limits: dict[str, Any] | None = None) -> dict[str, Any]:
+               player_limits: dict[str, Any] | None = None, ascendancy: str = "") -> dict[str, Any]:
     """Call this first when a player wants a build, a guide or advice on a character.
 
     `task`: leveling_guide, endgame_guide, improve_character or change_build. Returns the few questions worth asking (with
-    defaults), and matching rank, draft and guide fields. Translate a player's idea to class_name, weapon_type, main_skill
+    defaults), and matching rank, draft and guide fields. Use weapon_type="shield" for shield attacks,
+    "mace and shield" for both hands, max_buttons for controller limits. Pass class_name, ascendancy, main_skill
     and playstyle (clear, boss, balanced). Pass hard requirements in player_limits: level (exact checkpoint),
-    spirit (reservation ceiling), max_buttons, no_swap, no_uniques, self_found, total_exalted (all purchases). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
-    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode, player_limits)
+    spirit (reservation ceiling), max_buttons, no_swap, no_uniques, no_minions (no_pets), no_totems, self_found, total_exalted (all purchases). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
+    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode, player_limits, ascendancy)
 
 
 @mcp.tool()
@@ -798,9 +799,14 @@ def get_build_stats(
     include_item_mods: bool = False,
     mapping_uptime: float | None = None,
     mapping_skills: list[str] | None = None,
+    active_seconds: float = 1.0,
+    period_seconds: float = 4.0,
 ) -> dict[str, Any]:
     """Return full PoB2 offense, defense, Spirit, EHP, max hit, resistances, skills, gear, and warnings.
 
+    When a skill has separate hit and damage-over-time views, action_window compares rotations on copies.
+    Set active_seconds (safe time to cast) and period_seconds (time between openings). The default example
+    is one second in four. Report curse activation delay separately from steady-state damage.
     setup_check compares manual effects on copies. Optional mapping_uptime (0 to 1) estimates the share of
     main skill uses with the named mapping_skills active against normal monsters. Omission means unknown.
     Skill entries leave out default values: a gem without `enabled`, `quality` or `count` is enabled, has 0 quality and
@@ -809,6 +815,8 @@ def get_build_stats(
     `damage_not_counted` lists the damage PoB2 leaves out of the DPS shown, by mechanic. Read it before quoting or
     comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove."""
     client = get_pob_client()
+    if not 0 < active_seconds <= period_seconds < float("inf"):
+        raise ValueError("Use a positive active_seconds at most period_seconds.")
     res = client.call("audit_unparsed_mods", build_id=build_id)  # carries the stats too, so PoB2 calculates once
     out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"], include_node_ids=include_allocated_node_ids, include_item_mods=include_item_mods)}
     from poe2_mcp.condition_checks import measure_curses, measure_setup
@@ -843,6 +851,14 @@ def get_build_stats(
         else:
             quote["note"] = "Duplicity requires incoming hits. Its snapshot cannot establish sustained damage."
     out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing} if missing else {"note": "Nothing: PoB2 counts every damage line it found on this build."}
+    from poe2_mcp.skill_windows import measure_window
+    window = measure_window(client, build_id, res["stats"], active_seconds=active_seconds, period_seconds=period_seconds)
+    if window:
+        out["action_window"] = window
+    if window.get("best"):
+        note = "The selected stat set omits another damage component. Read action_window before quoting damage."
+        out["dps_to_quote"]["note"] = note
+        out["damage_not_counted"]["note"] = note
     return out
 
 
@@ -941,11 +957,58 @@ def estimate_impale_combo(
 
 
 @mcp.tool()
+def review_build(
+    build_id: str,
+    player_limits: dict[str, Any] | None = None,
+    enemy: str = "Boss",
+    active_seconds: float = 1.0,
+    period_seconds: float = 4.0,
+    baseline_build_id: str | None = None,
+) -> dict[str, Any]:
+    """Second pass before handing over a build. Replay its export in a disposable session.
+
+    Supply the player's limits, target (Boss, Pinnacle or Uber), and safe casting window in seconds.
+    For a proposed swap, pass baseline_build_id to check the full path cost against the original.
+    Check the opener with no kills or charges. Test repairs on a clone and update your draft before
+    running this again. Guide validation additionally checks required buttons, stage text and total price.
+    No files are written. The review never applies changes to the original build.
+    """
+    from poe2_mcp.player_limits import check_limits, normalize_limits
+    from poe2_mcp.pob_codec import drop_unequipped_items, encode_pob_code, strip_identifiers
+
+    limits = normalize_limits(player_limits)
+    client = get_pob_client()
+    export = client.call("export_build", build_id=build_id)
+    code = encode_pob_code(strip_identifiers(drop_unequipped_items(export["xml"])))
+    review, stats, findings = build_review.replay(client, code, export["stats"], enemy=enemy, path="build",
+                                                active_seconds=active_seconds, period_seconds=period_seconds)
+    if stats:
+        with _conn() as conn:
+            findings.extend(check_limits(limits, None, stats, path="build", conn=conn))
+            if baseline_build_id:
+                from poe2_mcp.discovery_experiment import budget_matched
+                before = client.call("get_stats", build_id=baseline_build_id)["stats"]
+                comparison = budget_matched(stats, before, conn,
+                    candidate_audit=client.call("audit_unparsed_mods", build_id=build_id),
+                    baseline_audit=client.call("audit_unparsed_mods", build_id=baseline_build_id))
+                if before["character"]["level"] != stats["character"]["level"]:
+                    comparison["comparable"] = False
+                    comparison["reasons"].append("The levels differ.")
+                review["point_comparison"] = comparison
+                if not comparison["comparable"]:
+                    findings.append(guide_preflight.finding("error", "review_unequal_budget", "build",
+                        " ".join(comparison["reasons"]), repair="Remove extra path points and recheck at the original level."))
+    return {**guide_preflight.build_report(findings), **build_review.report([review], findings)}
+
+
+@mcp.tool()
 def find_upgrades(
     build_id: str,
     goal: str = "balanced",
     budget_exalted: float | None = None,
     areas: list[str] | None = None,
+    active_seconds: float = 1.0,
+    period_seconds: float = 4.0,
 ) -> dict[str, Any]:
     """What would improve this build most? Measures it the way an experienced player checks a character.
 
@@ -954,13 +1017,14 @@ def find_upgrades(
     every possible anoint and better supports, each with its measured gain in damage and toughness. `best_for_survival` ranks
     the same changes by toughness alone, so there is no need to run it again for a character that dies. `next_passives` are the best
     reachable passives. `goal`: 'damage', 'survival' or 'balanced'. `budget_exalted` is the highest price per item.
+    For Essence Drain set active_seconds and period_seconds to the safe casting window and its repeat interval.
     It takes one or two minutes. `areas` limits it to some of 'gear', 'anoint', 'supports', 'passives' if your app stops long calls."""
     with _conn() as conn:
         origin = upgrades.BUILD_ORIGIN.get(build_id, {})
         found = upgrades.find_upgrades(
             get_pob_client(), conn, build_id, goal=goal, budget=budget_exalted, areas=areas or upgrades.AREAS,
             league=trade_search.trade_league_for(origin.get("league")) if origin.get("league") else None,
-            can_trade=origin.get("can_trade") is not False,
+            can_trade=origin.get("can_trade") is not False, active_seconds=active_seconds, period_seconds=period_seconds,
         )
     if origin.get("can_trade") is False:
         # A solo self-found character cannot buy: the items are what to look for in drops and crafts.
@@ -991,7 +1055,7 @@ def discover_builds(
 
     with _conn() as conn:
         result = discover(get_pob_client(), conn, class_name, level, weapon_type=weapon_type, main_skill=main_skill,
-                        playstyle=playstyle, ascendancy=ascendancy, mode=mode, focus=focus, no_uniques=limits.get("no_uniques", False))
+                        playstyle=playstyle, ascendancy=ascendancy, mode=mode, focus=focus, no_uniques=limits.get("no_uniques", False), player_limits=limits)
     if limits:
         result["player_limits"] = limits
         kept = []
@@ -1084,6 +1148,7 @@ def rank_main_skills(
     top: int = 12,
     kind: str | None = None,
     playstyle: str = "",
+    player_limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Which skills are strong at this level? Measures every skill gem the character can already use, each with a fitting weapon.
 
@@ -1092,7 +1157,7 @@ def rank_main_skills(
     attack, projectile, melee, slam, strike, channelling, warcry or grenade. Pass playstyle='clear' for pack coverage,
     'boss' or 'balanced'. Stick to the requested class and weapon. Compare distinct options before choosing."""
     with _conn() as conn:
-        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind, playstyle=playstyle)
+        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind, playstyle=playstyle, player_limits=player_limits)
 
 
 @mcp.tool()
@@ -1157,9 +1222,13 @@ def optimize_supports(
     progression_profile: str | None = None,
     max_mana_cost: float | None = None,
     include_lineage: bool = False,
+    support_sockets: int | None = None,
+    shock_source: bool | None = None,
 ) -> dict[str, Any]:
     """Rank compatible PoE2 support gems via live PoB2 simulation; set `fill_slots=5` to greedily build a full link.
 
+    Set support_sockets to the actual limit (1 to 5). Set shock_source=True for the Shock starter,
+    False only if another skill demonstrably supplies Shock. Leave it unset to infer from the links.
     Without `group_index` the build's main skill is used. If its support sockets are full, candidates are measured as
     swaps for the weakest current support (`replaces`), and `current_supports` shows what each one is worth.
     Every compatible support is evaluated unless `max_candidates` is set. Use `progression_profile`
@@ -1171,6 +1240,8 @@ def optimize_supports(
     A filled link leaves out lineage supports, which are rare drops, unless `include_lineage` is true.
     A missing `delta_*` is 0. Check warnings, fill_stop_reason and link_alternatives for shorter links and skill limitations.
     """
+    if support_sockets is not None and not 1 <= support_sockets <= 5:
+        raise ValueError("support_sockets must be from 1 to 5.")
     with _conn() as conn:
         res = optimizer.optimize_supports(
             get_pob_client(),
@@ -1185,7 +1256,7 @@ def optimize_supports(
             max_support_tier=max_support_tier,
             progression_profile=progression_profile,
             max_mana_cost=max_mana_cost,
-            include_lineage=include_lineage,
+            include_lineage=include_lineage, support_sockets=support_sockets, shock_source=shock_source,
         )
     for key in ("top_supports", "recommended_added_links"):
         rows = res.get(key) or []
@@ -1475,7 +1546,10 @@ def get_guide_template(
 
 @mcp.tool()
 def validate_build_guide(guide_spec: dict[str, Any]) -> dict[str, Any]:
-    """Run every publishing check on a guide spec without writing files or changing your builds.
+    """Check the finished guide. No files written. Each exported stage is replayed on a disposable copy.
+
+    Read second_pass even on success. Check the actual opening sequence, boss target and support tradeoffs.
+    Apply fixes to your working build and the written steps, validate again, then publish.
 
     Returns `ok`, `errors` and `warnings` (severity, code, path, message, sometimes a valid `example`), and
     `repair_steps`. Fix the errors and call it again until `ok` is true. Then work through `improve_before_publishing`

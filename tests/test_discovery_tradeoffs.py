@@ -153,8 +153,7 @@ def test_failed_or_duplicate_optimizations_leave_space_for_the_next_idea(monkeyp
     monkeypatch.setattr(discovery, "_prior", lambda _: {})
     attempted = []
 
-    def snapshot(*args):
-        concept, optimize = args[-2:]
+    def snapshot(_client, _conn, _row, _class, _asc, _level, concept, optimize, blocked=frozenset()):
         if optimize:
             attempted.append(concept["id"])
             if concept["skill"] == "First":

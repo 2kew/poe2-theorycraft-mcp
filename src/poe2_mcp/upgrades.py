@@ -15,7 +15,7 @@ import statistics
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, trade_search
+from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, support_review, trade_search
 from poe2_mcp.pob_client import PoB2Client
 
 GOALS = {"balanced": (1.0, 0.5), "damage": (1.0, 0.15), "survival": (0.3, 1.0)}
@@ -438,8 +438,13 @@ def _seconds(t: float) -> str:
     return "under a second" if n < 1 else ("1 second" if n == 1 else f"{n} seconds")
 
 
-def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage_type: str | None = None) -> list[dict[str, str]]:
-    """Problems and unused things that cost nothing or little to fix. These come before any purchase."""
+def fix_first(
+    client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage_type: str | None = None, review: dict[str, Any] | None = None
+) -> list[dict[str, str]]:
+    """Problems and unused things that cost nothing or little to fix. These come before any purchase.
+
+    `review` is a `support_review.review_supports` result for the same build: when it finds the skill runs dry against a
+    boss, its measured equal-socket swap replaces the general mana advice."""
     stats = client.call("get_stats", build_id=build_id)["stats"]
     char, defence = stats["character"], stats["defense"]
     level = int(char.get("level") or 1)
@@ -470,7 +475,17 @@ def fix_first(client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage
     offence = stats["offense"]
     cost, rate, income, pool = mana_use(stats)
     spend = mana_spend(stats)
-    if runs_dry(stats):
+    if review and review.get("starved"):
+        cur = review["current"]
+        add(
+            f"{review['skill']} runs out of mana against a {review['enemy'].lower()}: one use costs {cur['mana_per_use']:g}, "
+            f"{cur['mana_back_per_s']:g} mana per second comes back, and a full pool lasts {_seconds(cur['seconds_to_empty'] or 0)}.",
+            (review.get("fix") or "") + (
+                "" if review.get("superior") else
+                " Look for mana regeneration or mana cost reduction on gear and passives, or a mana flask."
+            ),
+        )
+    elif runs_dry(stats):
         add(
             f"{offence.get('main_skill_name') or 'The main skill'} runs out of mana when used back to back: "
             + (f"holding it costs {spend:.0f} per second" if not cost
@@ -550,11 +565,13 @@ def support_upgrades(
     max_mana_cost: float | None = None,
 ) -> list[dict[str, Any]]:
     """The best supports to add to, or swap into, one skill. With an Impale combo the whole combo is measured.
-    `max_mana_cost`: leave out supports that make a use cost more, for a skill that already runs out of mana."""
+    `max_mana_cost`: leave out supports that make a use cost more, for a skill that already runs out of mana.
+    A support is only added to a free socket the skill can have at this level; otherwise it is measured as a swap."""
     profile = None if level >= 65 else _campaign_profile(level)
+    have = sum(1 for g in group.get("gems") or [] if g.get("support") and g.get("name"))
     found = optimizer.optimize_supports(
         client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED,
-        max_mana_cost=max_mana_cost,
+        max_mana_cost=max_mana_cost, support_sockets=support_review.support_sockets(level, have),
     )
     # The same damage baseline as gear and passives (every skill ticked for Full DPS together, the main one scaled by the
     # share of a fight its mana lasts), so their percentages compare. Each support's gain is scaled the same way.
@@ -595,6 +612,33 @@ def _apply_support(client: PoB2Client, build_id: str, index: int, row: dict[str,
     )  # fmt: skip
 
 
+def _window_gains(client, build_id, rows, apply, window):
+    """Reprice shortlisted changes against the same timed rotation, withholding unmeasurable gains."""
+    from poe2_mcp.skill_windows import measure_window
+
+    base = window["rotations"][0]
+    measured = []
+    for row in rows:
+        work = client.call("clone_build", source_build_id=build_id)["build_id"]
+        try:
+            apply(work, row)
+            stats = client.call("get_stats", build_id=work)["stats"]
+            if stats.get("warnings") or stats["offense"].get("main_skill_name") != window["skill"]:
+                continue
+            after = measure_window(client, work, stats, **window["window"])
+            option = next((r for r in after.get("rotations", []) if r["rotation"] == base["rotation"] and r["feasible"]), None)
+            if not option:
+                continue
+            row.update(damage_pct=_pct(option["dps"], base["dps"]), damage_includes="hit and debuff",
+                       window_dps=option["dps"], window_mana_per_second=option["mana_per_second"])
+            measured.append(row)
+        except (RuntimeError, ValueError):
+            continue
+        finally:
+            client.call("delete_session", build_id=work)
+    rows[:] = measured
+
+
 def find_upgrades(
     client: PoB2Client,
     conn: sqlite3.Connection,
@@ -605,6 +649,8 @@ def find_upgrades(
     league: str | None = None,
     areas: tuple[str, ...] | list[str] = AREAS,
     can_trade: bool = True,
+    active_seconds: float = 1.0,
+    period_seconds: float = 4.0,
 ) -> dict[str, Any]:
     if unknown := set(areas) - set(AREAS):
         raise ValueError(f"Unknown area {', '.join(sorted(unknown))}. Use {', '.join(AREAS)}.")
@@ -632,6 +678,15 @@ def find_upgrades(
     nothing: dict[str, Any] = {"upgrades": [], "already_fine": [], "not_checked": {}, "now": None}
     gear = gear_upgrades(client, build_id, goal, budget, stage, league) if "gear" in areas else nothing
     anoint = anoint_upgrades(client, conn, build_id, goal, top=8 if combo else 5) if "anoint" in areas and level >= _ANOINT_LEVEL else nothing
+    window = {}
+    if stats["offense"].get("main_skill_name") == "Essence Drain":
+        from poe2_mcp.skill_windows import measure_window
+        window = measure_window(client, build_id, stats, active_seconds=active_seconds, period_seconds=period_seconds)
+        if window.get("best"):
+            _window_gains(client, build_id, gear["upgrades"], lambda work, r: client.call(
+                "equip_item", build_id=work, slot_name=r["slot"], raw_text=r["_raw"]), window)
+            _window_gains(client, build_id, anoint["upgrades"], lambda work, r: _apply_anoint(client, work, r["anoint"]), window)
+            anoint["upgrades"].sort(key=weighed, reverse=True)
     if combo:
         _remeasure_impale(client, build_id, combo, gear["upgrades"], lambda work, r: client.call("equip_item", build_id=work, slot_name=r["slot"], raw_text=r["_raw"]))
         _remeasure_impale(client, build_id, combo, anoint["upgrades"], lambda work, r: _apply_anoint(client, work, r["anoint"]))
@@ -652,21 +707,55 @@ def find_upgrades(
 
     main = next((g for g in _damage_groups(stats) if g.get("is_main")), None)
     supports: list[dict[str, Any]] = []
+    # Against a boss, a skill that runs dry gains more from a cheaper link than from more damage per use.
+    review = support_review.review_supports(client, conn, build_id, stats) if "supports" in areas and main and not combo and not window else None
+    if review and review.get("superior"):
+        best, cur = review["best_swap"], review["current"]
+        ranked.append({
+            "change": f"{review['skill']}: swap {best['remove']} for {best['add']}",
+            "cost": "a support gem",
+            "damage_pct": round(100 * (best["fight_dps"] / cur["fight_dps"] - 1), 1) if cur["fight_dps"] else 0.0,
+            "damage_includes": f"a {review['fight_seconds']:g} s fight against a {review['enemy'].lower()}, with the mana running out",
+            "why": review["fix"],
+        })  # fmt: skip
     if "supports" in areas:
         indexes = [combo["args"]["extract_group"], combo["args"]["impale_group"]] if combo else [main["index"]] if main else []
         if combo or stats["offense"].get("combined_dps", 0) > 0:
             for group in (g for i in indexes for g in _damage_groups(stats) if g["index"] == i):
-                dry = group.get("is_main") and runs_dry(stats)
+                dry = group.get("is_main") and (runs_dry(stats) or bool(review and review.get("starved")))
                 found = support_upgrades(client, conn, build_id, group, level, combo, max_mana_cost=mana_use(stats)[0] if dry else None)
+                if window.get("best"):
+                    # A hit-only shortlist misses supports that exclusively scale the lingering debuff.
+                    work = client.call("clone_build", source_build_id=build_id)["build_id"]
+                    try:
+                        for part in window["stat_sets"]:
+                            if part["shown"] or not (part["dot_dps"] or part["hit_per_use"]):
+                                continue
+                            gems = [support_review._entry(g) for g in group["gems"]]
+                            active = next(i for i, g in enumerate(group["gems"]) if g.get("name") == window["skill"])
+                            gems[active]["stat_set_index"] = part["stat_set_index"]
+                            changed = support_review._set(client, work, group, gems)
+                            alt = next(g for g in changed["skills"] if g.get("is_main"))
+                            found.extend(support_upgrades(client, conn, work, alt, level, None))
+                    finally:
+                        client.call("delete_session", build_id=work)
+                    found = list({(r["support"], r["replaces"]): r for r in found}.values())
+                    _window_gains(client, build_id, found, lambda work, r: _apply_support(client, work, group["index"], r), window)
+                    found = sorted((r for r in found if r["damage_pct"] >= 1), key=lambda r: -r["damage_pct"])
                 if found_combo and not combo:
                     for r in found:
                         r["warning"] = r.get("warning", "") + (" " if r.get("warning") else "") + (
                             "Measured by PoB2 without the Impale setup, which is not modeled for this build (see impale_combo), so the gain may not hold."
                         )
+                if dry and review and review.get("superior"):
+                    # The measured swap above is the support change for this skill; damage-only picks cost mana it lacks.
+                    found = [r for r in found if r["support"] != review["best_swap"]["add"]]
+                    supports += found[:3]
+                    found = []
                 if found:
                     s = found[0]
                     change = f"{s['skill']}: " + (f"swap {s['replaces']} for {s['support']}" if s["replaces"] else f"add {s['support']}")
-                    ranked.append({"change": change, "cost": s.get("cost", "a support gem"), **{k: s[k] for k in ("damage_pct", "damage_includes", "warning") if k in s}})
+                    ranked.append({"change": change, "cost": s.get("cost", "a support gem"), **{k: s[k] for k in ("damage_pct", "damage_includes", "warning", "window_dps", "window_mana_per_second") if k in s}})
                     supports += found[1:4]
     passives: list[dict[str, Any]] = []
     passive_note: str | None = None
@@ -677,7 +766,7 @@ def find_upgrades(
         passive_note = tree.get("attribute_warning")
         passives = [
             {
-                "passive": n["name"], "points": n["points_cost"], "damage_pct": round(n["pct_dps"], 1), "toughness_pct": n["pct_ehp"], "gives": n["stats"],
+                "passive": n["name"], "points": n["points_cost"], "scope": "Whole path including travel nodes", "damage_pct": round(n["pct_dps"], 1), "toughness_pct": n["pct_ehp"], "gives": n["stats"],
                 **({"warning": n["warning"]} if n.get("warning") else {}),
                 **({"needs_respec": f"Needs {n['points_cost']} points and about {points_left} are free: take them from weaker passives (a respec costs gold)."}
                    if n["points_cost"] > points_left and not BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") else {}),
@@ -694,8 +783,8 @@ def find_upgrades(
         key=lambda r: -r["toughness_pct"],
     )[:3]
     ranked = sorted((r for r in ranked if weighed(r) >= 1), key=weighed, reverse=True)
-    fixes = fix_first(client, conn, build_id)
-    if runs_dry(stats):
+    fixes = fix_first(client, conn, build_id, review=review)
+    if runs_dry(stats) or (review and review.get("starved")):
         for r in ranked:
             # Anoints list what they give in `gives`, gear what to look for in `look_for`.
             if re.search(r"(?:Attack|Cast|Skill) Speed", json.dumps([r.get("gives"), r.get("look_for")], default=str), re.I):
@@ -731,10 +820,16 @@ def find_upgrades(
         **({"next_passives_note": passive_note} if passive_note and passives else {}),
         "passive_points_left": None if BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") else points_left,
         "other_supports": supports,
+        **({"action_window": window, "window_scope": (
+            "Shortlisted gear, anoints and links rechecked on the same timed rotation. Passives use the selected view only. "
+            "Check mana per second before keeping the change." if window.get("best") else
+            "Timed rotation unavailable. All rankings use the selected view only.")} if window else {}),
+        **({"support_review": review} if review and review.get("starved") else {}),
         "other_anoints": anoint["upgrades"][1:4],
         "gear_already_fine": gear["already_fine"],
         "gear_not_checked": gear["not_checked"],
         "damage_is": (
+            f"{window['best']} (steady hit and debuff, timed rotation)" if window.get("best") else
             f"one full combo: {combo['impale_skill']} then {combo['extract_skill']}, Impale included, starting with Impales on the target" if combo
             else f"PoB2 damage of {stats['offense'].get('main_skill_name') or 'the main skill'}"
             + (f". Impale is not included: {found_combo['reason']}" if found_combo else "")

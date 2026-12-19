@@ -1,10 +1,12 @@
-"""What one player says they can or will do: level, Spirit, buttons, weapon swap, uniques, trading and currency.
+"""What one player says they can or will do: level, Spirit, buttons, weapon swap, uniques, minions, totems, trading and currency.
 
 Pure checks with no PoB2, files or network. Findings use the guide_preflight shape:
 ``{"severity": "error"|"warning", "code", "path", "message", "repair"}``.
 
 * ``normalize_limits`` validates the player's limits (strict types) and returns only the keys given.
 * ``check_limits`` checks one setup: a draft (``spec=None``) or one guide stage, against fresh PoB2 worker stats.
+* ``excluded_skill`` says why one skill or support breaks ``no_minions`` (alias ``no_pets``) or ``no_totems``, for ranking,
+  drafting and discovery. ``excluded_supports`` lists every such support for optimizers' exclude lists.
 * ``check_guide_limits`` checks the whole guide once: a checkpoint at the requested level, and each stage's
   ``purchases`` against ``self_found`` and ``total_exalted``. Prices are the guide's own claims, never a market quote.
 """
@@ -17,15 +19,19 @@ from typing import Any, Iterable
 
 Finding = dict[str, Any]
 
-LIMIT_KEYS = ("level", "spirit", "max_buttons", "no_swap", "no_uniques", "self_found", "total_exalted")
+LIMIT_KEYS = ("level", "spirit", "max_buttons", "no_swap", "no_uniques", "no_minions", "no_totems", "self_found", "total_exalted")
+# Other words players use for a limit; normalize_limits returns only the canonical key.
+LIMIT_ALIASES = {"no_pets": "no_minions"}
 # Limits that describe the character at one checkpoint. With a requested level in a guide, they apply only there.
 CHARACTER_LIMITS = ("spirit", "max_buttons", "no_swap", "no_uniques")
+# Skills the player will not use at any level: every stage and every discovery idea is held to them.
+EXCLUSION_LIMITS = ("no_minions", "no_totems")
 # Limits about the whole guide; check_guide_limits handles them.
 GUIDE_LIMITS = ("self_found", "total_exalted")
 MAX_LEVEL = 100
 PURCHASE_KEYS = ("item", "cost_exalted", "quantity")
 
-_BOOL_KEYS = ("no_swap", "no_uniques", "self_found")
+_BOOL_KEYS = ("no_swap", "no_uniques", "no_minions", "no_totems", "self_found")
 _PRICE_NOTE = "Prices are the guide's own estimates, not a market price guarantee."
 
 _OPTIONAL_RE = re.compile(r"^\s*optional(?:ly)?\b", re.I)
@@ -70,9 +76,19 @@ def normalize_limits(limits: dict[str, Any] | None) -> dict[str, Any]:
         return {}
     if not isinstance(limits, dict):
         raise ValueError(f"player limits must be an object, got {type(limits).__name__}.")
-    unknown = sorted(str(k) for k in limits if k not in LIMIT_KEYS)
+    unknown = sorted(str(k) for k in limits if k not in LIMIT_KEYS and k not in LIMIT_ALIASES)
     if unknown:
-        raise ValueError(f"Unknown player limit(s): {', '.join(unknown)}. Use only: {', '.join(LIMIT_KEYS)}.")
+        raise ValueError(f"Unknown player limit(s): {', '.join(unknown)}. Use only: {', '.join(LIMIT_KEYS)} "
+                         f"({', '.join(f'{a} means {k}' for a, k in LIMIT_ALIASES.items())}).")
+    limits = dict(limits)
+    for alias, key in LIMIT_ALIASES.items():
+        if limits.get(alias) is None:
+            limits.pop(alias, None)
+            continue
+        value = limits.pop(alias)
+        if limits.get(key) is not None and limits[key] != value:
+            raise ValueError(f"player limits `{alias}` and `{key}` mean the same thing but disagree ({value!r} and {limits[key]!r}).")
+        limits[key] = value
     out: dict[str, Any] = {}
     for key in LIMIT_KEYS:
         value = limits.get(key)
@@ -237,7 +253,7 @@ def _rotation(spec: Any, stage: Any) -> list[tuple[str, str, str, bool, str]]:
                     continue
                 skill, detail = _text(item.get("skill")), _text(item.get("detail"))
                 optional = item.get("optional") is True or bool(_OPTIONAL_RE.search(detail))
-                steps.append((path, skill, f"{skill}. {detail}" if skill else detail, optional, _text(item.get("weapon_set"))))
+                steps.append((path, skill, f"{skill}. {detail}" if skill else detail, optional, str(item.get("weapon_set") or "").strip()))
             elif _text(item):
                 steps.append((path, "", _text(item), bool(_OPTIONAL_RE.search(_text(item))), ""))
     return steps
@@ -294,6 +310,129 @@ def stats_buttons(stats: dict[str, Any], stage: Any = None) -> list[str]:
             if not kinds.passive(name):
                 pressed.setdefault(name, gem["name"].strip())
     return list(pressed.values())
+
+
+# ---------------------------------------------------------------- minions, pets and totems
+
+_MINION_TYPES = frozenset({"CreatesMinion", "CreatesCompanion", "CreatesPackCompanion", "Companion", "CommandableMinion",
+                           "CommandsMinions", "Minion"})
+_TOTEM_TYPES = frozenset({"SummonsTotem", "TotemsAreBallistae"})
+_MINION_SUPPORT_RE = re.compile(
+    r"^Supports (?:Minion Skills|Companion Skills|Commandable Minions|Offering Skills|Skills (?:which|that) "
+    r"(?:create|summon)\w* (?:damageable )?(?:Minions|Companions|Earthen Formations))", re.I)
+_TOTEM_SUPPORT_RE = re.compile(r"^Supports Skills (?:which|that) (?:create|summon)\w* Totems", re.I)
+_TOTEM_TRIGGER_RE = re.compile(r"\b(?:summon|raise|place)\w* an? totem\b", re.I)
+# Without the gem database, names are all there is: summons, companions and totems are spelled out in them.
+_MINION_NAME_RE = re.compile(r"^(?:summon|raise|tame)\b|\b(?:companions?|minions?|pets?|skeletal|spectres?|zombies?|"
+                             r"offering|wolf pack|werewolf pack)\b", re.I)
+_TOTEM_NAME_RE = re.compile(r"\b(?:totems?|ballista|effigy)\b", re.I)
+
+
+def _gem_row(conn: Any, name: str) -> Any:
+    if conn is None or not name:
+        return None
+    try:
+        return conn.execute(
+            "SELECT name, gem_type, tags_json, skill_types_json, description FROM gems WHERE LOWER(name) = ? "
+            "ORDER BY availability = 'retired_or_unavailable' LIMIT 1", (name.lower(),)).fetchone()
+    except Exception:  # noqa: BLE001 - a missing table or column falls back to the name
+        return None
+
+
+def _json_list(raw: Any) -> list[str]:
+    import json
+
+    try:
+        value = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _gem_kinds(name: str, conn: Any) -> tuple[str, set[str]]:
+    """(display name, {"minion", "totem"} the gem creates or exists to support)."""
+    clean = _PAREN_RE.sub("", name).strip()
+    row = _gem_row(conn, clean)
+    kinds: set[str] = set()
+    if row is None:
+        if _MINION_NAME_RE.search(clean):
+            kinds.add("minion")
+        if _TOTEM_NAME_RE.search(clean):
+            kinds.add("totem")
+        return clean, kinds
+    tags = {t.lower() for t in _json_list(row["tags_json"])}
+    types = set(_json_list(row["skill_types_json"]))
+    desc = str(row["description"] or "")
+    if row["gem_type"] == "Support":
+        if tags & {"minion", "companion"} or _MINION_SUPPORT_RE.search(desc):
+            kinds.add("minion")
+        if "totem" in tags or _TOTEM_SUPPORT_RE.search(desc):
+            kinds.add("totem")
+    else:
+        # A minion tag alone (Pounce lets wolves leap) does not make a skill a summon.
+        if row["gem_type"] in ("Minion", "Command") or types & _MINION_TYPES or "companion" in tags:
+            kinds.add("minion")
+        if row["gem_type"] == "Totem" or "totem" in tags or types & _TOTEM_TYPES or _TOTEM_TRIGGER_RE.search(desc):
+            kinds.add("totem")
+    return str(row["name"]), kinds
+
+
+def excluded_skill(name: str, limits: dict[str, Any] | None, conn: Any = None) -> str | None:
+    """Why the player's limits rule out this skill or support gem, or None when it is allowed.
+
+    `limits` are normalized player limits (raw ones are normalized here; invalid ones raise ValueError) and `conn` the gem
+    database, used for tags and skill types; without it only names are checked. ``no_minions`` (``no_pets``) rules out
+    summons, companions, commands and supports for them; ``no_totems`` rules out totems, ballistae and totem supports.
+    """
+    wanted = normalize_limits(limits) if limits else {}
+    if not (wanted.get("no_minions") or wanted.get("no_totems")) or not _text(name):
+        return None
+    shown, kinds = _gem_kinds(_text(name), conn)
+    if wanted.get("no_minions") and "minion" in kinds:
+        return f"{shown} creates or needs minions or companions; the player wants no minions or pets."
+    if wanted.get("no_totems") and "totem" in kinds:
+        return f"{shown} creates or needs totems; the player wants no totems."
+    return None
+
+
+def excluded_supports(limits: dict[str, Any] | None, conn: Any) -> frozenset[str]:
+    """Every support gem `excluded_skill` rules out, for an optimizer's exclude_supports."""
+    wanted = normalize_limits(limits) if limits else {}
+    if conn is None or not (wanted.get("no_minions") or wanted.get("no_totems")):
+        return frozenset()
+    try:
+        names = [r[0] for r in conn.execute("SELECT name FROM gems WHERE gem_type = 'Support'")]
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return frozenset(n for n in names if excluded_skill(n, wanted, conn))
+
+
+def _check_exclusions(wanted: dict[str, Any], stage: Any, stats: dict[str, Any], path: str, conn: Any) -> list[Finding]:
+    """Every enabled skill and support in the stats, and every gem a stage lists, against no_minions and no_totems."""
+    out: list[Finding] = []
+    seen: set[str] = set()
+
+    def check(name: str, where: str, from_stats: dict[str, Any] | None = None) -> None:
+        key = _norm(name)
+        if not key or key in seen:
+            return
+        reason = excluded_skill(name, wanted, conn)
+        if reason is None and from_stats is not None and wanted.get("no_minions") and _is_minion_gem(from_stats):
+            reason = f"{name.strip()} creates minions; the player wants no minions or pets."
+        if reason:
+            seen.add(key)
+            code = "limit_totem_used" if reason.endswith("the player wants no totems.") else "limit_minion_used"
+            out.append(_finding("error", code, where, reason, "Replace it with a skill or support the player uses themselves."))
+
+    for group in _enabled_groups(stats):
+        for gem in group.get("gems") or []:
+            if isinstance(gem, dict) and _text(gem.get("name")):
+                check(gem["name"], f"{path}.skills", gem)
+    for i, group in enumerate(_get(stage, "skills", None) or []):
+        for gem in _get(group, "gems") or []:
+            if str(gem).strip():
+                check(str(gem), f"{path}.skills[{i}].gems")
+    return out
 
 
 # ---------------------------------------------------------------- per-setup checks
@@ -380,13 +519,15 @@ def _check_uniques(stage: Any, stats: dict[str, Any], path: str) -> list[Finding
     return out
 
 
-def check_limits(limits: dict[str, Any], stage: Any, stats: dict[str, Any], *, spec: Any = None, path: str = "stage") -> list[Finding]:
+def check_limits(limits: dict[str, Any], stage: Any, stats: dict[str, Any], *, spec: Any = None, path: str = "stage",
+                 conn: Any = None) -> list[Finding]:
     """Check one setup against the player's character limits.
 
     `stage` is a ProgressionStageSpec or None, `stats` fresh PoB2 worker stats with equipment and skills, and
     `spec` the BuildGuideSpec for rotation and stage-scoped steps (None for a draft). With a requested `level`,
     a draft at another level is an error; a guide stage at another level is an earlier or later target and is
     not held to the character limits. `self_found` and `total_exalted` are checked by check_guide_limits.
+    ``no_minions`` and ``no_totems`` hold at every level; pass the gem database as `conn` to check tags, not just names.
     """
     try:
         wanted = normalize_limits(limits)
@@ -395,7 +536,7 @@ def check_limits(limits: dict[str, Any], stage: Any, stats: dict[str, Any], *, s
     if not wanted:
         return []
     stats = _dict(stats)
-    out: list[Finding] = []
+    out: list[Finding] = _check_exclusions(wanted, stage, stats, path, conn) if any(wanted.get(k) for k in EXCLUSION_LIMITS) else []
     level = wanted.get("level")
     if level is not None:
         have = stats_level(stats)
@@ -405,7 +546,7 @@ def check_limits(limits: dict[str, Any], stage: Any, stats: dict[str, Any], *, s
                                 "Recalculate the build in PoB2 and check again."))
         elif have != level:
             if spec is not None:
-                return []  # an earlier or later target; check_guide_limits requires one checkpoint at the level
+                return out  # an earlier or later target; check_guide_limits requires one checkpoint at the level
             out.append(_finding("error", "limit_level_mismatch", f"{path}.live_stats.character.level",
                                 f"This draft is level {have}; the player asked for level {level}.",
                                 f"Draft the setup again at level {level}."))

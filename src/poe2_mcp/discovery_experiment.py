@@ -173,6 +173,8 @@ def _resolve_static(factor: dict[str, Any], conn: sqlite3.Connection) -> list[st
             return [f"No unique is named exactly '{factor['name']}'.{close}"]
         factor["name"] = u["name"]
         factor.setdefault("slot", u["slot"])
+        if factor["slot"] == "Charm":
+            factor["slot"] = "Charm 1"
     return []
 
 
@@ -753,6 +755,46 @@ def run_experiment(
     if cleanup["not_deleted"]:
         result.setdefault("caveats", []).append("Some clones could not be deleted: " + ", ".join(c["build_id"] for c in cleanup["not_deleted"]))
     return result
+
+
+def point_budget(stats: dict[str, Any], conn: sqlite3.Connection, audit: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Passive and ascendancy point feasibility of one setup, for comparing alternatives outside run_experiment.
+
+    `stats` are get_stats stats and `audit` the audit_unparsed_mods result (its ``build_context.passive_allocation`` gives
+    exact weapon-set sharing). ``ok`` is False when no character of that level could have the points spent; such a setup
+    must not be compared or recommended. ``passive_points`` and ``ascendancy_points`` are _feasibility's summaries.
+    """
+    summary, impossible = _feasibility(stats or {}, audit or {}, conn)
+    passive = summary.get("passive_points") or {}
+    over = None
+    if passive.get("used") is not None and passive.get("most_possible") is not None:
+        charged = passive.get("points_charged", passive["used"] - passive.get("weapon_set_sharing_allowance", 0))
+        over = max(0, int(charged) - int(passive["most_possible"]))
+    return {"ok": not impossible, "impossible": impossible, "over_budget_by": over,
+            "passive_points": summary.get("passive_points"), "ascendancy_points": summary.get("ascendancy_points"),
+            "codes": [c for c in summary.get("codes", []) if "points" in c or "weapon_set" in c]}
+
+
+def budget_matched(candidate: dict[str, Any], baseline: dict[str, Any], conn: sqlite3.Connection, *,
+                   candidate_audit: dict[str, Any] | None = None, baseline_audit: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Whether `candidate` stats can be compared with `baseline` stats on passive points (for example armour against a
+    99-point baseline). ``comparable`` is False when either setup is impossible at its level, or the candidate spends more
+    passive or ascendancy points than the baseline: a gain bought with points the baseline did not have is not a fair win.
+    ``reasons`` say why; ``extra_points`` is how many more points the candidate spends (negative when it spends fewer)."""
+    cand, base = point_budget(candidate, conn, candidate_audit), point_budget(baseline, conn, baseline_audit)
+    reasons = [f"Candidate: {m}" for m in cand["impossible"]] + [f"Baseline: {m}" for m in base["impossible"]]
+    extra: dict[str, int | None] = {}
+    for key in ("passive_points", "ascendancy_points"):
+        left, right = cand.get(key) or {}, base.get(key) or {}
+        a = left.get("points_charged", left.get("used"))
+        b = right.get("points_charged", right.get("used"))
+        extra[key] = None if a is None or b is None else int(a) - int(b)
+        if extra[key] is not None and extra[key] > 0:
+            label = key.replace("_", " ")
+            reasons.append(f"The candidate spends {a} {label}, {extra[key]} more than the baseline's {b}; match the point cost first.")
+        elif extra[key] is None:
+            reasons.append(f"The {key.replace('_', ' ')} used are unknown for one setup, so the point cost is not matched.")
+    return {"comparable": not reasons, "reasons": reasons, "extra_points": extra, "candidate": cand, "baseline": base}
 
 
 def _run(guard: _Guard, build_id: str, factors: dict[str, dict[str, Any]], stage_type: str | None, check_order: bool, conn: sqlite3.Connection) -> dict[str, Any]:
