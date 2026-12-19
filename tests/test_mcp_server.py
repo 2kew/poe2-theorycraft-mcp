@@ -33,6 +33,12 @@ async def _run_mcp_smoke() -> None:
             assert len(tool_names) >= 39
             for required in (
                 "get_patch_info",
+                "discover_builds",
+                "investigate_mechanic",
+                "scan_unusual_modifiers",
+                "test_interaction",
+                "search_discoveries",
+                "record_discovery",
                 "suggest_pivots",
                 "find_mechanic_loops",
                 "create_build",
@@ -74,6 +80,11 @@ async def _run_mcp_smoke() -> None:
             patch_data = json.loads(patch_res.content[0].text)
             assert patch_data["tree_version"] == "1_0"
 
+            intro = await session.call_tool("start_here", {"task": "leveling_guide", "weapon_type": "daggers", "class_name": "Shadow"})
+            prefs = json.loads(intro.content[0].text)["preferences"]["discover_builds"]
+            assert prefs == dict(mode="creative", class_name="Shadow", weapon_type="Dagger", level=55)
+            record = await session.call_tool("record_discovery", {})
+            assert json.loads(record.content[0].text)["saved"] is False
             piv_res = await session.call_tool("suggest_pivots", {"class_name": "Shadow", "level": 93})
             piv_data = json.loads(piv_res.content[0].text)
             assert piv_data["class"] == "Shadow"

@@ -1597,7 +1597,7 @@ function tc_modify_passives(payload_json)
 			local option = _tc_find_choice(node, choice)
 			if option then
 				spec:SwitchVariantNode(node.id, option.effectId)
-				chosen[node.id] = true
+				chosen[node.id] = { effect = option.effectId, requested = choice }
 			else
 				table.insert(choice_warnings, "'" .. tostring(choice) .. "' is not an option of " .. spec.tree.nodes[node.id].dn .. ". Choose one of: " .. table.concat(_tc_choice_labels(spec.tree.nodes[node.id]), ", ") .. ".")
 			end
@@ -1670,6 +1670,13 @@ function tc_modify_passives(payload_json)
 	spec:AddUndoState()
 	_tc_flush()
 	local stats = _tc_collect_stats_table()
+	stats.applied_passive_choices = {}
+	for nid, selection in pairs(chosen) do
+		local actual = spec.hashOverrides[nid]
+		if spec.allocNodes[nid] and actual and actual.variantEffectId == selection.effect then
+			stats.applied_passive_choices[tostring(nid)] = selection.requested
+		end
+	end
 	if #failed_alloc > 0 then
 		table.insert(stats.warnings, "Could not allocate passive node(s): " .. table.concat(failed_alloc, ", "))
 	end

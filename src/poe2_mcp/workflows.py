@@ -64,7 +64,7 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
         "questions": ["experience", "style"],
         "steps": [
             _PREFERENCES,
-            "get_patch_info, then get_class_overview for the class and its ascendancies. Run rank_main_skills at level 14 and again at about level 55, and choose a main skill that is fun and in the upper half. One skill may carry the early levels and another the rest.",
+            "get_patch_info, then get_class_overview for the class and its ascendancies. Run rank_main_skills at level 14 and again at about level 55, and compare feasible openers and later setups. One skill may carry the early levels and another the rest.",
             "draft_stage with price=\"cheap\" for each part of the way, from low to high: level 15 (class_name), then 32, 60 and 72, each with from_build_id of the one before and the ascendancy. Each call returns a finished build and a filled-in `guide_stage`.",
             "A stage graded D cannot be published. Fix gear, supports and defenses first. Keep the requested skill, class and weapon. Only change a skill the player left open. Read `still_to_fix` and `not_good_yet` on the others and fix what is cheap.",
             _DAMAGE_STEP,
@@ -116,11 +116,14 @@ QUALITY_BAR = [
 ]
 
 
-def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "") -> dict[str, Any]:
+def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative") -> dict[str, Any]:
     key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
     if key not in WORKFLOWS:
         return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": "Call start_here again with one of these."}
     flow = WORKFLOWS[key]
+    mode = mode.strip().lower()
+    if mode not in ("standard", "creative", "discovery"):
+        raise ValueError("mode must be standard, creative or discovery.")
     playstyle = draft_preferences.resolve_playstyle(playstyle)
     weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""
     constraints = {k: v for k, v in (("class_name", class_name.strip()), ("weapon_type", weapon)) if v}
@@ -134,14 +137,32 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
             "boss": "Compare sustainable damage against the same boss, setup time, missed hits and recovery while dodging.",
         }.get(playstyle, "Compare damage the character can keep up, survival and coverage at the same cost."),
     }
+    steps = list(flow["steps"])
+    if key in ("leveling_guide", "endgame_guide") and mode != "standard":
+        leveling = key == "leveling_guide"
+        hints["discover_builds"] = {**rank, **draft, "level": 55 if leveling else 85, "mode": mode}
+        steps[1] = (
+            "Check get_patch_info and get_class_overview. "
+            + ("Check rank_main_skills at level 14 for a starter. " if leveling else "")
+            + "Before picking a build call discover_builds with the matching preferences. Choose a fitting class if open. "
+            "Compare the benchmark with a genuinely different mechanism. Follow the evidence and the player's priorities. "
+            "A simulated link alone cannot prove a chain, coverage or uptime."
+        )
+        steps.insert(2, (
+            "Pass each finalist?s draft_args to draft_stage, keeping discovery_factors intact. Compare the best two at equal levels and prices. "
+            "Keep the player's constraints. Check pivotal effects with test_interaction or a controlled swap. "
+            "Compare ordinary and sustained damage, survival, cost and setup. Give the player one alternative and why it lost. "
+            + ("Start a fresh progression for the winner." if leveling else "Build the winner from first maps.")
+        ))
     return {
+        "mode": mode,
         "task": key,
         "ask_once": {
             "how": "Ask only what the player has not said yet, all in one message. If they do not answer or do not know, use the default, say so, and go on.",
             "questions": [_QUESTIONS[q] for q in flow["questions"] if q != "style" or not (rank or draft)],
         },
         "preferences": hints,
-        "steps": [f"{n}. {step}" for n, step in enumerate(flow["steps"], 1)],
+        "steps": [f"{n}. {step}" for n, step in enumerate(steps, 1)],
         "quality_bar": QUALITY_BAR,
         "more": "The resource poe2://playbook has the details and the pitfalls.",
     }

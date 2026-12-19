@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp import datamine
+from poe2_mcp import datamine, discovery_mining
 from poe2_mcp.config import DATA_DIR, DB_PATH, POB2_DIR, ensure_directories
 from poe2_mcp.db import get_patch_info, populate_from_dump
 from poe2_mcp.interactions import build_interaction_graph
@@ -84,6 +84,7 @@ def build_index(
     min_counts: dict[str, int] | None = None,
     datamine_snapshot: dict[str, Any] | None = None,
     use_datamine_overlay: bool = True,
+    discovery_scan: bool = True,
 ) -> dict[str, Any]:
     ensure_directories()
     db_path = Path(db_path or DB_PATH)
@@ -135,6 +136,12 @@ def build_index(
         low = {k: info["counts"].get(k, 0) for k, floor in floors.items() if info["counts"].get(k, 0) <= floor}
         if low:
             raise RuntimeError(f"Atomic DB validation failed: suspicious counts {low} (floors {floors})")
+        if discovery_scan:
+            # Mine unusual modifiers into the staging database and compare with the installed index
+            # (opened read-only). A failed scan is reported, never fatal, and leaves no partial tables.
+            info["discovery"] = discovery_mining.run_discovery_scan_safe(
+                conn, previous_db=db_path if db_path.exists() else None
+            )
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.execute("PRAGMA journal_mode=DELETE")
         conn.commit()

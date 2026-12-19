@@ -101,7 +101,7 @@ def family(row: dict[str, Any]) -> str:
     return f"{weapon} {kind}"
 
 
-def diverse_shortlist(rows: Iterable[dict[str, Any]], size: int = 6, playstyle: str = "") -> list[dict[str, Any]]:
+def diverse_shortlist(rows: Iterable[dict[str, Any]], size: int = 6, playstyle: str = "", *, single_weapon: bool = False) -> list[dict[str, Any]]:
     """The strongest usable skill of each family, so a player who named no weapon sees different kinds of build, not six of one."""
     usable = [r for r in rows if not r.get("attributes_missing") and not r.get("needs_resource") and not r.get("needs_setup")]
     if playstyle == "clear":
@@ -112,7 +112,7 @@ def diverse_shortlist(rows: Iterable[dict[str, Any]], size: int = 6, playstyle: 
     for r in usable:
         fam = family(r)
         weapon = str(r.get("weapon") or "any")
-        if fam in seen_family or seen_weapon.get(weapon, 0) >= 2:
+        if fam in seen_family or (not single_weapon and seen_weapon.get(weapon, 0) >= 2):
             continue
         seen_family.add(fam)
         seen_weapon[weapon] = seen_weapon.get(weapon, 0) + 1

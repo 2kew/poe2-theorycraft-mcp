@@ -446,6 +446,8 @@ def record_finding(
         for idx, existing in enumerate(entries):
             if not isinstance(existing, dict):
                 continue
+            if existing.get("record_type") == "discovery":
+                continue  # Research records have patch-specific identity, even when a legacy title matches.
             if str(existing.get("title", "")).casefold() == title.strip().casefold():
                 merged = dict(existing)
                 merged.update(entry)

@@ -115,7 +115,8 @@ def test_a_dagger_build_starts_with_a_dagger_skill(monkeypatch):
 def test_rank_main_skills_takes_player_words_live():
     with server._conn() as conn:
         got = drafting.rank_main_skills(server.get_pob_client(), conn, "Warrior", 20, weapon_type="big hammer", top=20, playstyle="clear")
-    assert got["weapon_type"] == "Two Hand Mace" and got["playstyle"] == "clear" and "shortlist" not in got
+    assert got["weapon_type"] == "Two Hand Mace" and got["playstyle"] == "clear"
+    assert got["shortlist"] and all(row["weapon"] == got["skills"][0]["weapon"] for row in got["shortlist"])
     assert got["skills"] and {r["weapon"] for r in got["skills"]} == {"Two Hand Mace"}
     flags = [bool(r.get("clears_packs")) for r in got["skills"] if not r.get("attributes_missing") and not r.get("needs_resource")]
     assert flags == sorted(flags, reverse=True), "skills that hit packs come first"

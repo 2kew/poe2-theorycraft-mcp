@@ -48,6 +48,26 @@ Reading your character uses Path of Building's own sign-in on the official websi
 
 **How far to trust it.** Damage numbers are Path of Building calculations plus labelled estimates for things it does not model. They are good for comparing two choices and are not a promise of what you will see in the game. Traps are counted once per cooldown, and their poison, ignite and bleed are scaled to match, which is close but not exact. Totems show one totem's damage, with a note that estimates the total when you can place more than one. A weaker AI model can still make mistakes, so use the strongest one you have for a full guide.
 
+## Explore a build idea
+
+Try “I want a Shadow with daggers on gear I find” or “Give me a big hammer that clears packs.” The assistant keeps your class, weapon, skill and playstyle where specified. It can explore several ways to use the same skill.
+
+| Mode | What the assistant compares |
+| --- | --- |
+| Standard | A quick benchmark with the usual guide checks |
+| Creative (default for new guides) | Up to 14 concepts, five PoB2 prototypes including a control, and two finalists |
+| Discovery | Up to 20 concepts, five prototypes, three finalists and four independent research searches |
+
+Use `start_here` with `mode` set to `standard`, `creative` or `discovery`. Follow its preferences into `discover_builds`. Ask for the evidence and a reason to reject the most interesting alternative. Narrow requests can produce fewer candidates.
+
+Pass each finalist?s `draft_args` to `draft_stage` intact. The optional `discovery_factors` keep up to two defining supports, unique items or passive selections in the full build. If a setup cannot be retained, the draft reports the problem. Check the cost of required drops separately from the budget for rare items. A trigger or secondary skill that needs manual testing remains a hypothesis. An equipped item alone does not establish uptime for charges or other conditional effects.
+
+**Read the numbers separately.** Discovery scores prioritize ideas worth testing. A prototype uses a typical weapon with no developed passive tree. Its damage can be limited by the empty character's attributes and mana. Compare complete `draft_stage` builds on the same budget before making a purchase. When `test_interaction` compares two changes, it tests each alone and both together on copies. A gain over the starting build may simply equal the two independent multipliers. Check the difference from that expectation and whether the best sustainable result uses both.
+
+**Research stays local.** `investigate_mechanic` runs four index searches for related mechanics, uniques, scaling and triggers. Hosts with permission to delegate can split the briefs between researchers. The server makes no AI provider calls. `scan_unusual_modifiers` includes source lines and can filter for changes since the previous index build. The first scan establishes a baseline. Older indexes can be searched without a rebuild.
+
+Use `search_discoveries` to look up past experiments, including failed ones. Call `record_discovery` with no arguments for the schema or with a record to preview it. Saving takes explicit permission and `confirm_write=true`. Different patches have separate entries. A PoB2 result needs an in-game reproduction before it can be called confirmed.
+
 ## What it can do
 
 - Search gems, item bases, uniques, ascendancies and passives in a local index.

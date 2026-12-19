@@ -1,0 +1,338 @@
+"""Discovery starts with a player's constraints and ends with falsifiable PoB2 comparisons."""
+from __future__ import annotations
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from typing import Any
+
+from poe2_mcp import db, discovery_setup, drafting, feel_audit, interactions, optimizer, profiles
+from poe2_mcp.discovery_experiment import run_experiment
+from poe2_mcp.discovery_records import search_discoveries
+from poe2_mcp.pob_client import PoB2Client
+
+MODES = {"standard": (1, 0, 0), "creative": (14, 5, 2), "discovery": (20, 5, 3)}
+RESEARCH = {
+    "mechanics": "Trace a producer to a consumer. Cite the exact condition and distinguish on-hit from on-kill.",
+    "uniques": "Find a rule-changing item. Check slot, level, class, affordability and what the player gives up.",
+    "scaling": "Find independent scaling axes. Separate additive gains, multipliers, conversions and double counting.",
+    "triggers": "Trace a reaction back to its source. Check trigger eligibility, cooldown, resource and first activation.",
+}
+REVIEW = {
+    "optimizer": "Optimize the control and the best distinct mechanisms with the same level and budget. Test real factors on copies.",
+    "skeptic": "Try to disprove the winner. Remove each enabler. Check single targets, no kills, defenses, sustain and missing PoB effects.",
+}
+
+
+def _research(conn, role, focus, char, axis):
+    if role == "triggers":
+        return [{"chain": r["chain"], "tags": r["tags"]} for r in
+                interactions.find_mechanic_loops(conn, focus=focus, class_name=char, limit=3)]
+    if role == "scaling":
+        rows = interactions.find_scaling_stacks(conn, axis or focus, class_name=char, limit=4)["top_stack_pieces"]
+    else:
+        rows = interactions.find_synergies(conn, focus, class_name=char,
+                                           entity_types=["unique"] if role == "uniques" else None, limit=4)["synergies"]
+    return [{k: r[k] for k in ("name", "type", "slot_or_asc", "reasons", "scaling_axes", "summary") if r.get(k)} for r in rows]
+
+
+def investigate(conn: sqlite3.Connection, focus: str, class_name: str = "", role: str = "all", axis: str = "") -> dict[str, Any]:
+    """Separate SQLite readers only. Never share a connection or PoB session between threads."""
+    focus = focus.strip()
+    if not focus or role not in (*RESEARCH, "all"):
+        raise ValueError("Give a focus and choose all, mechanics, uniques, scaling or triggers.")
+    roles = list(RESEARCH) if role == "all" else [role]
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def work(key):
+        with closing(db.connect_db(path)) as reader:
+            return _research(reader, key, focus, class_name or None, axis)
+
+    if path and len(roles) > 1 and not conn.in_transaction:
+        with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+            leads = dict(zip(roles, pool.map(work, roles)))
+    else:
+        leads = {key: _research(conn, key, focus, class_name or None, axis) for key in roles}
+    return {
+        "focus": focus, "axis": axis or focus,
+        "independent_briefs": [{"role": key, "task": RESEARCH[key], "leads": leads[key],
+                                "tool_args": dict(focus=focus, class_name=class_name, role=key, axis=axis)}
+                               for key in roles],
+        "after_research": REVIEW,
+        "method": "These are independent index searches. Treat each match as a lead. If authorized, assign the briefs separately, then optimize and challenge the results.",
+    }
+
+
+def _readings(stats: dict, level: int) -> dict:
+    offense = stats["offense"]
+    metric, dps = feel_audit.select_dps_metric(offense)
+    sustain = feel_audit.sustained_dps_estimate(offense, stats["defense"], dps, metric, level)
+    return {"metric": metric, "dps": round(dps, 3), "sustained_dps": sustain["sustained_dps"],
+            "mana_cost": offense.get("mana_cost"), "life_cost": offense.get("life_cost")}
+
+
+def _support_candidates(conn, skill, level):
+    profile = profiles.campaign_state(level)[0] if level < 65 else None
+    cap = optimizer.resolve_support_tier_cap(None, profile)
+    pool = optimizer._filter_compatible_supports(conn, [skill], set(), set(), True, None, cap)
+    return [s for s in pool if s not in drafting._FLASK_SUPPORTS and drafting._support_usable(s, level)]
+
+
+def _shortlist(concepts: list[dict], ids: list[str], count: int) -> list[dict]:
+    """Always retain the control, then favor diverse eligible anchors over repeated variants."""
+    if not count or not concepts:
+        return []
+    by_id = {c["id"]: c for c in concepts}
+    pool = [by_id[key] for key in ids if key in by_id] + concepts
+    pool.sort(key=lambda c: not c.get("test", {}).get("pob_measurable", True))
+    chosen = [concepts[0]]
+    for key in ("skill", "family", "id"):
+        for c in pool:
+            if len(chosen) >= count:
+                return chosen
+            if c[key] not in {r[key] for r in chosen}:
+                chosen.append(c)
+    return chosen
+
+
+def _pair_test(client, conn, build, factors):
+    """Keep the complete experiment available via test_interaction, but return a compact search result."""
+    found = run_experiment(client, build, *factors, conn=conn)
+    interaction = found.get("interaction") or {}
+    measured = {"status": found.get("status", "invalid"), "factors": factors}
+    if interaction:
+        measured["arms"] = {key: {k: v[k] for k in ("raw_dps", "sustained_dps")} for key, v in
+                            found["variants"].items() if key in ("baseline", "a", "b", "both")}
+        measured["gain"] = found["uplift_over_baseline"]["both"]
+        if all(v["sustained_dps"] is not None for v in measured["arms"].values()):
+            best = max(measured["arms"], key=lambda key: measured["arms"][key]["sustained_dps"])
+            measured["best_sustained_arm"] = best
+            measured["best_sustained_factors"] = [f for i, f in zip(("a", "b"), factors) if best in (i, "both")]
+        for metric in ("raw", "sustained"):
+            reading = interaction[metric]
+            measured[metric] = {k: reading[k] for k in ("label", "excess_vs_multiplicative_pct_of_baseline",
+                                                        "withheld") if k in reading}
+    else:
+        measured["reason"] = (found.get("caveats") or [found.get("error")])[0]
+    if found.get("cleanup", {}).get("not_deleted"):
+        measured["cleanup_warning"] = True
+    risks = [note for note in found.get("caveats", []) if "more than" in note or "warnings" in note or "ignores" in note]
+    if risks:
+        measured["cautions"] = risks[:2]
+    return measured
+
+
+def _factors(concept, eligible, ascendancy):
+    factors = []
+    for change in concept.get("interventions", []):
+        kind, name = change["kind"], change["name"]
+        if kind == "support" and name in eligible:
+            factors.append({"kind": kind, "name": name})
+        elif kind == "unique":
+            factors.append({"kind": kind, "name": name, "slot": change["slot"]})
+        elif kind == "passive" or (kind == "ascendancy_passive" and ascendancy and change.get("ascendancy") == ascendancy):
+            factors.append({"kind": "passives", "nodes": [change["node_id"]]})
+    return factors[:2]
+
+
+def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimize):
+    """Measure on a disposable bare character, with the same weapon class as the initial ranking."""
+    skill = row["skill"]
+    bases = drafting._weapon_for(conn, row["weapon"], level)
+    build = client.call("create_build", class_name=class_name, ascendancy=ascendancy or None, level=level,
+                        config=profiles.campaign_state(level)[1], name="Discovery control", build_id=None)["build_id"]
+    try:
+        if bases:
+            client.call("equip_item", build_id=build, slot_name="Weapon 1", raw_text=drafting._typical_weapon(conn, bases[0], level))
+        stats = drafting._set_skill(client, build, None, [skill], level)
+        index = drafting._index_of(client, build, skill)
+        result = {"id": concept["id"], "skill": skill, "base": next(iter(bases), None),
+                  "baseline": _readings(stats, level), "interaction": "untested"}
+        eligible = _support_candidates(conn, skill, level)
+        factors = _factors(concept, eligible, ascendancy)
+        result["setup_factors"] = list(factors)
+        if conditions := concept.get("test", {}).get("conditions"):
+            result["conditions_to_verify"] = conditions
+            result["scope"] = "Setup measured without forcing these conditions. Confirm actual uptime separately."
+        if (len(factors) != len(concept.get("interventions", []))
+                or not concept.get("test", {}).get("pob_measurable", True)):
+            result.update(hypothesis_only=True, interaction="hypothesis only, setup requires a manual comparison")
+            return result
+        if not optimize and factors:
+            # A lone intervention is A. A matched support supplies an independent B to test it against.
+            if len(factors) < 2:
+                benchmark = optimizer.optimize_supports(client, conn, build, group_index=index, top_n=5,
+                    max_candidates=30, progression_profile=profiles.campaign_state(level)[0] if level < 65 else None,
+                    exclude_supports=drafting._FLASK_SUPPORTS)
+                match = next((s["name"] for s in benchmark["top_supports"] if s["name"] in eligible
+                              and s["name"] != factors[0].get("name") and s.get("works_with_skill")), None)
+                if match:
+                    factors.append({"kind": "support", "name": match})
+                    result["comparison_support"] = match
+            if len(factors) == 2:
+                comparison = _pair_test(client, conn, build, factors)
+                result["factor_test"] = comparison
+                if not comparison.get("arms"):
+                    result["hypothesis_only"] = True
+                result["interaction"] = "PoB factors only" if comparison.get("arms") else "inconclusive"
+                if any(f["kind"] == "passives" for f in factors):
+                    result["travel_warning"] = "Includes connecting passives. Shared travel can change both gains. Verify on a cost-matched tree."
+        pinned = [f["name"] for f in result["setup_factors"] if f["kind"] == "support"]
+        if not optimize:
+            if factors and not result.get("factor_test", {}).get("arms"):
+                result["hypothesis_only"] = True
+            if pinned:
+                linked = drafting._set_skill(client, build, index, [skill, *pinned], level)
+                discovery_setup.verify(linked, [f for f in factors if f.get("name") in pinned], skill)
+                result["with_support"] = _readings(linked, level)
+        else:
+            setup = discovery_setup.validate(conn, factors)
+            if setup:
+                discovery_setup.seed(client, conn, build, setup, level, drafting.ranked_weapon_class(row["weapon"]))
+                index = drafting._index_of(client, build, skill)
+                applied = drafting._set_skill(client, build, index, [skill, *pinned], level)
+                discovery_setup.verify(applied, setup, skill)
+                result["setup_reading"] = _readings(applied, level)
+            profile = profiles.campaign_state(level)[0] if level < 65 else None
+            fitted = optimizer.optimize_supports(client, conn, build, group_index=index, top_n=3, max_candidates=40,
+                                                 fill_slots=2 - len(pinned), progression_profile=profile,
+                                                 exclude_supports=drafting._FLASK_SUPPORTS) if len(pinned) < 2 else {}
+            links = pinned + [r["name"] for r in fitted.get("recommended_added_links") or []]
+            result["links"] = links
+            result["candidates_tested"] = fitted.get("candidates_tested", 0)
+            if len(links) == 2:
+                if pinned:
+                    drafting._set_skill(client, build, index, [skill], level)
+                result["link_test"] = _pair_test(client, conn, build, [{"kind": "support", "name": s} for s in links])
+            final = drafting._set_skill(client, build, index, [skill, *links], level)
+            discovery_setup.verify(final, setup, skill)
+            result["linked"] = _readings(final, level)
+            result["interaction"] = "setup retained, verify conditions and repeat on full gear"
+        return result
+    finally:
+        client.call("delete_session", build_id=build)
+
+def _quality(probe):
+    # A missing sustainable metric is normal for minions and damage over time.
+    trial = probe.get("factor_test", {})
+    if trial.get("arms") and not probe.get("travel_warning") and not trial.get("cautions"):
+        arm = "a" if probe.get("comparison_support") else "both"
+        if (value := trial["arms"][arm]["sustained_dps"]) is not None:
+            return value
+    reading = probe.get("with_support", probe.get("baseline", {}))
+    v = reading.get("sustained_dps")
+    return reading.get("dps", 0) if v is None else v
+
+
+def _finalists(concepts, probes, limit):
+    """Retain a benchmark and spend the other slots on different lines of play."""
+    viable = {p["id"]: p for p in probes if "baseline" in p and not p.get("hypothesis_only") and not p.get("blocked_support")}
+    options = [c for c in concepts if c["id"] in viable]
+    if not options or not limit:
+        return []
+    best = max((_quality(p) for p in viable.values()), default=0) or 1
+    selected = [options.pop(0)]
+    while options and len(selected) < limit:
+        def score(c):
+            return (c["family"] not in {s["family"] for s in selected},
+                    c["skill"] not in {s["skill"] for s in selected},
+                    _quality(viable[c["id"]]) / best +
+                    viable[c["id"]].get("research_priority", {}).get("score", c["discovery_score"]) / 100)
+        pick = max(options, key=score)
+        selected.append(pick)
+        options.remove(pick)
+    return selected
+
+
+def _prior(terms):
+    prior = {}
+    for term in dict.fromkeys(t for t in terms if t):
+        found = search_discoveries(term, limit=3)
+        if not found.get("ok"):
+            return {"error": found.get("error"), "results": list(prior.values())}
+        for row in found["results"]:
+            prior[row["id"]] = {k: row[k] for k in ("id", "title", "patch", "status")}
+    return {"results": list(prior.values())[:8], "use": "Check the patch and setup before relying on a match. Retest past failures only if assumptions changed."}
+
+
+def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, *, weapon_type: str = "",
+             main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "") -> dict:
+    mode = mode.strip().lower()
+    if mode not in MODES or not class_name.strip() or not 1 <= level <= 100:
+        raise ValueError("Choose standard, creative or discovery, a class, and a level from 1 to 100.")
+    count, budget, winners = MODES[mode]
+    rank = drafting.rank_main_skills(client, conn, class_name, level, ascendancy=ascendancy or None,
+                                     weapon_type=weapon_type, playstyle=playstyle, main_skill=main_skill, top=40)
+    rows = rank["skills"] + rank.get("with_weapons_unusual_for_the_class", [])
+    constraints = dict(class_name=class_name, ascendancy=ascendancy, level=level, main_skill=main_skill,
+                       weapon_type=rank.get("weapon_type", weapon_type), playstyle=rank.get("playstyle", ""))
+    if not rows:
+        return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank["not_measurable"],
+                "message": "No measured match. Check the weapon, gem unlock and damage PoB2 omits. Preserve the player's choice."}
+    if main_skill:
+        constraints["main_skill"] = rows[0]["skill"]
+    common = {"ok": True, "mode": mode, "constraints": constraints, "shortlist": rank["shortlist"]}
+    if mode == "standard":
+        return {**common, "benchmark": next((r for r in rows if not any(r.get(k) for k in
+                    ("attributes_missing", "needs_resource", "needs_setup"))), rows[0]), "next": "Use draft_stage to check the benchmark."}
+
+    from poe2_mcp.discovery_concepts import generate_concepts
+
+    plan = generate_concepts(conn, ranked_rows=rows, **constraints, mode=mode, limit=count, focus=focus)
+    pool = plan["concepts"]
+    candidates = _shortlist(pool, plan.get("prototype_ids", []), budget)
+    indexed = {r["skill"]: r for r in rows}
+    prior = _prior([focus, *[c["skill"] for c in candidates]])
+
+    def measure(c, optimize=False):
+        try:
+            measured = _snapshot(client, conn, indexed[c["skill"]], class_name, ascendancy, level, c, optimize)
+            if not optimize:
+                trial = measured.get("factor_test", {})
+                extra = (trial.get("sustained") or {}).get("excess_vs_multiplicative_pct_of_baseline")
+                if measured.get("travel_warning") or trial.get("cautions") or measured.get("comparison_support"):
+                    extra = None
+                measured["research_priority"] = {
+                    "potential": c["discovery_score"], "measured_excess_pct": extra,
+                    "score": round(min(100, max(0, c["discovery_score"] + max(-15, min(15, extra or 0))))),
+                }
+            return measured
+        except (RuntimeError, ValueError, StopIteration) as exc:
+            # Preserve independently tested results, never turn a failed probe into a zero.
+            return {"id": c["id"], "skill": c["skill"], "error": type(exc).__name__,
+                    "next": "Could not measure this setup. Check the skill, weapon and supports in draft_stage."}
+
+    probes = [measure(c) for c in candidates]
+    finalists = _finalists(candidates, probes, winners)
+    optimized = []
+    for c in finalists:
+        result = measure(c, True)
+        probe = next(p for p in probes if p["id"] == c["id"])
+        if result.get("error") or result.get("hypothesis_only"):
+            probe["hypothesis_only"] = True
+            probe["next"] = "Setup could not be retained. Check the point budget, gear and support eligibility."
+            continue
+        if "factor_test" in probe:
+            result["factor_test"] = probe["factor_test"]
+        result["requirements"] = c.get("requirements", [])
+        measured_weapon = drafting.ranked_weapon_class(indexed[result["skill"]]["weapon"])
+        if measured_weapon == "any":
+            measured_weapon = constraints["weapon_type"]
+        optimized.append(result)
+        result["draft_args"] = {k: v for k, v in dict(class_name=class_name, level=level, main_skill=result["skill"],
+                                                       weapon_type=measured_weapon, ascendancy=ascendancy,
+                                                       price="cheap", discovery_factors=result["setup_factors"],
+                                                       stage_type="campaign_early" if level <= 33 else
+                                                       "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame").items() if v}
+    # Put actionable results first even when a client truncates a long discovery response.
+    plan.pop("concepts")
+    response = {**common, "finalists": optimized, "prototypes": probes, **plan, "mode": mode, "prior_research": prior,
+                "prototype_ids": [c["id"] for c in candidates],
+                "scope": "Bare characters with a typical weapon. Costs and stats will change with a full tree and gear. Linked DPS tests only those links. Treat all other interactions and pack coverage as hypotheses.",
+                "next": "Use draft_args to compare finalists, adding the chosen ascendancy. Keep discovery_factors, check the actual links, then run test_interaction. Grade survival and sustain separately from discovery potential."}
+    if mode == "discovery" and candidates:
+        row = indexed[candidates[0]["skill"]]
+        axis = next((tag for tag in ("minion", "projectile", "ailment") if tag in row["tags"]), "crit")
+        response["research"] = investigate(conn, focus or row["skill"], class_name, axis=axis)
+    response["concepts"] = pool
+    return response

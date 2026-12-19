@@ -724,13 +724,14 @@ def _class_of(conn: sqlite3.Connection, base: str) -> str:
 
 def rank_main_skills(
     client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, ascendancy: str | None = None, weapon_type: str | None = None, top: int = 12,
-    kind: str | None = None, playstyle: str = "",
+    kind: str | None = None, playstyle: str = "", *, main_skill: str = "",
 ) -> dict[str, Any]:
     """Every skill a character of this level can use, measured alone with a plain weapon of its level.
 
     `weapon_type` takes the player's words too ('big hammer', 'daggers', 'two handed mace'). `playstyle` is 'clear', 'boss',
     'balanced' or '': 'clear' puts skills that hit packs first, each group still in measured order; the others keep the measured order.
-    A request that names no weapon and no kind also gets `shortlist`, the strongest usable skill of each weapon or mechanical family."""
+    Each request also gets `shortlist`, the strongest usable skill of each weapon or mechanical family."""
+    locked = _read_skill(conn, main_skill, level)["name"] if main_skill.strip() else ""
     style = draft_preferences.resolve_playstyle(playstyle)
     if weapon_type and weapon_type.strip().lower().rstrip("s") in _KINDS and not kind:
         kind, weapon_type = weapon_type, None  # traps and totems are a kind of skill, not a weapon
@@ -765,6 +766,8 @@ def rank_main_skills(
         ).fetchall()
         index: int | None = None
         for gem in gems:
+            if locked and gem["name"] != locked:
+                continue
             named = _weapons_of(gem["weapon_types"], gem["tags_json"], gem["gem_type"])
             kinds = [w for w in named if w in bases]
             if gem["gem_type"] == "Minion" and not kinds and "Sceptre" in bases:
@@ -775,6 +778,8 @@ def rank_main_skills(
                 kinds = [k for k in usual_weapons if k in usable] or usable
                 if wanted in usable and wanted not in kinds:
                     kinds.append(wanted)
+            if (locked or wanted in ("Wand", "Sceptre")) and wanted in bases and gem["gem_type"] == "Spell" and not named:
+                kinds = [wanted]
             if progression_validation.best_gem_level(gem["name"], level) is None or (named and not kinds) or (wanted and wanted not in kinds):
                 continue
             tags = json.loads(gem["tags_json"])
@@ -783,7 +788,7 @@ def rank_main_skills(
             # A warcry is pressed now and then to empower the main skill; it is not one itself. A minion with a warcry command is still a minion.
             if (gem["gem_type"] == "Warcry" or "warcry" in tags and gem["gem_type"] != "Minion") and only != "warcry":
                 continue
-            if not wanted and not only and not {a for a, word in _ATTRIBUTE_TAGS.items() if word in tags} <= usual:
+            if not locked and not wanted and not only and not {a for a, word in _ATTRIBUTE_TAGS.items() if word in tags} <= usual:
                 continue  # its attribute requirement would cost this class far too much
             stats = _set_skill(client, build_id, index, [gem["name"]], level)
             index = index or stats.get("group_index") or 1
@@ -823,7 +828,7 @@ def rank_main_skills(
         client.call("delete_session", build_id=build_id)
     rows.sort(key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), -r["damage"]))  # what the character cannot use yet comes last
     others: list[dict[str, Any]] = []
-    if not wanted and not only and usual_weapons:
+    if not locked and not wanted and not only and usual_weapons:
         # Minions and skills that need no weapon suit every class.
         others = [r for r in rows if r["weapon"] not in usual_weapons and r["weapon"] != "any" and not r.get("minions")]
         rows = [r for r in rows if r["weapon"] in usual_weapons or r["weapon"] == "any" or r.get("minions")]
@@ -835,14 +840,13 @@ def rank_main_skills(
         if draft_preferences.clears_packs(r):
             r["clears_packs"] = True
     rows = draft_preferences.order_for_playstyle(rows, style)
-    generic = not wanted and not only
     unusual = wanted and usual_weapons and wanted not in usual_weapons and wanted not in ("Wand", "Sceptre")
     return {
         "level": level,
         **({"weapon_type": wanted} if wanted else {}),
         **({"playstyle": style} if style else {}),
         "skills": rows[: max(1, min(int(top), 40))],
-        **({"shortlist": draft_preferences.diverse_shortlist(rows, playstyle=style)} if generic else {}),
+        "shortlist": draft_preferences.diverse_shortlist(rows, playstyle=style, single_weapon=bool(wanted)),
         **({"weapon_note": (
             f"A {class_name.strip().title()} usually holds {' or '.join(_USUAL_WEAPONS.get(class_name.strip().title(), ()))}: a {wanted} works, but its passives lie "
             "farther from the class start, so the real build is weaker than this list suggests.")} if unusual else {}),
@@ -863,8 +867,8 @@ def rank_main_skills(
             "No passives are taken, so every class that can use the weapon gets nearly the same list: run draft_stage once per class or ascendancy to compare those. "
             "`clears_packs`: the skill hits an area, chains or fires projectiles (or is minions), so it reaches more than one enemy; `playstyle='clear'` puts these first, "
             "but the damage number is still against one target, so the order inside each group stays measured. `shortlist`: one strong usable skill per weapon or "
-            "mechanical family, to offer a player who named no weapon real choices; when the player named a weapon, a class or a feel, stay with what they asked for. "
-            "Pick one that is in the upper half and fun, then run draft_stage with it."
+            "mechanical family within your preferences. "
+            "Use discover_builds to compare setups before draft_stage. A lower bare hit can still enable a better interaction."
         ),
         **({"ascendancy_note": (
             f"{ascendancy} is set, but none of its passives are taken here, so this list is the same for every ascendancy of the "
@@ -901,9 +905,14 @@ def _starter(
     return (found["skill"], found["weapon"]) if found else None
 
 
+def ranked_weapon_class(label: str) -> str:
+    """Convert display labels on measured results back to the corresponding draft input."""
+    return {v: k for k, v in _WEAPON_LABELS.items()}.get(label, label)
+
+
 def _weapon_for(conn: sqlite3.Connection, label: str, level: int) -> list[str]:
     """A plain base of the weapon type a leveling skill needs, from rank_main_skills' label."""
-    kind = {v: k for k, v in _WEAPON_LABELS.items()}.get(label, label)
+    kind = ranked_weapon_class(label)
     if kind == "any":
         return []
     row = conn.execute(
@@ -973,6 +982,7 @@ def draft_stage(
     price: str = "medium",
     weapon_type: str | None = None,
     stage_type: str | None = None,
+    discovery_factors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if price not in gearing.PRICES:
         raise ValueError(f"price is one of {', '.join(gearing.PRICES)}.")
@@ -981,6 +991,9 @@ def draft_stage(
     if not (class_name or from_build_id):
         raise ValueError("Give class_name for the first stage, or from_build_id to continue from an earlier one.")
     stage = feel_audit.resolve_stage_type(stage_type, level) if stage_type else gearing.stage_for(level, price)
+    from poe2_mcp import discovery_setup
+
+    factors = discovery_setup.validate(conn, discovery_factors or [])
     skill = _read_skill(conn, main_skill, level)
     config = {**profiles.campaign_state(level)[1], "enemyIsBoss": _ENEMY.get(stage, "None")}
     new_id = f"{re.sub('[^a-z0-9]+', '-', skill['name'].lower()).strip('-')}-{level}-{uuid.uuid4().hex[:4]}"
@@ -1014,9 +1027,20 @@ def draft_stage(
     _reselect(client, build_id, index)
 
     weapon = _arm(client, conn, build_id, skill, weapon_type, level, price, stage)
+    milestones = []
+    if factors:
+        try:
+            held = _class_of(conn, weapon) if weapon else ""
+            milestones = discovery_setup.seed(client, conn, build_id, factors, level, held)
+            if any(f.get("slot") == "Weapon 1" for f in factors):
+                weapon = client.call("get_stats", build_id=build_id)["stats"]["equipment"]["Weapon 1"]["base_name"]
+        except (RuntimeError, ValueError):
+            client.call("delete_session", build_id=build_id)
+            raise
     # Weapons and passives can grant skills of their own, which moves the others to another index.
     supports = _link(client, conn, build_id, skill["name"], _index_of(client, build_id, skill["name"]), level, stage)
     tree = gearing.spend_passive_points(client, conn, build_id, stage=stage)
+    tree["taken_in_order"][:0] = milestones
     gear = gearing.equip_realistic_gear(client, conn, build_id, price=price, replace=True, stage=stage)
     minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage) if skill.get("minion") else []
     auras, fitting = _add_auras(client, conn, build_id, level, stage, skill["weapon_types"])
@@ -1031,6 +1055,10 @@ def draft_stage(
         index = _index_of(client, build_id, skill["name"])
     if swapped := _save_mana(client, conn, build_id, index, skill["name"], supports, level):
         notes.append(swapped)
+    pinned = [f["name"] for f in factors if f["kind"] == "support"]
+    if pinned:
+        supports = list(dict.fromkeys([*pinned, *supports]))[:_SUPPORT_SOCKETS[stage]]
+        _set_skill(client, build_id, index, [skill["name"], *supports], level)
     gearing.settle_attributes(client, conn, build_id)
     anoint: dict[str, Any] | None = None
     if level >= 65 and price != "cheap":
@@ -1040,7 +1068,7 @@ def draft_stage(
             upgrades._apply_anoint(client, build_id, options[0]["anoint"])
 
     safer = None
-    if skill.get("attack") and not skill.get("minion") and not kept_gear:
+    if skill.get("attack") and not skill.get("minion") and not kept_gear and not factors:
         safer = safety.defensive_draft(client, conn, build_id, stage, price, skill["name"], supports, gear, auras)
     if safer:
         client.call("delete_session", build_id=build_id)
@@ -1052,6 +1080,12 @@ def draft_stage(
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     coverage = damage_coverage.summarize(audit)
     stats = client.call("get_stats", build_id=build_id)["stats"]
+    if factors:
+        try:
+            discovery_setup.verify(stats, factors, skill["name"])
+        except ValueError:
+            client.call("delete_session", build_id=build_id)
+            raise
     curses = measure_curses(client, build_id, stats)
     feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=curses.get("without_curses"))
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
@@ -1121,6 +1155,8 @@ def draft_stage(
             "what": f"{free:.0f} Spirit is free. PoB2 measured no gain from a persistent buff the character can use, but it leaves many effects out. Pick one by its text, add it with set_skill_setup and to the stage's `skills`, or tell the player which one.",
             "options": buffs,
         }
+    if factors:
+        out["discovery_factors"] = factors
     if kept_gear:
         out["uniques_kept"] = kept_gear
     if granted:

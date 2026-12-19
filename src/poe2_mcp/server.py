@@ -29,7 +29,7 @@ RULES
 1. Every gem, item, passive, oil and number comes from a tool result in this conversation. PoE1 knowledge and memories of older PoE2 patches are wrong here.
 2. Call `get_patch_info` once. If it returns `setup_problems`, tell the player how to fix them first. If `freshness.status` is not "fresh", call `sync_latest_patch`.
 3. PoB2's DPS is not the whole build. Read `damage_not_counted` in `get_build_stats`, look each mechanic up with `explain_keywords`, estimate it (`estimate_impale_combo`, `simulate_mechanic_hypothesis`), and say what a number leaves out.
-4. Do not invent builds by hand. `rank_main_skills` shows what is strong at a level, and `draft_stage` builds a whole guide stage by measuring. Then improve it.
+4. For new guides call `discover_builds` before `draft_stage` (creative by default, standard for quick builds, discovery for unusual interactions). Compare different mechanisms against a benchmark. Use `test_interaction` for pivotal effects.
 5. Before you recommend or publish a build, run `find_upgrades` on it. It finds weak items, missing anoints, empty slots and better supports by measuring them.
 6. Guides: `get_guide_template` -> `validate_build_guide` until `ok` -> work through the `improve_before_publishing` list in its reply -> `publish_build_guide`.
 7. Never recommend a gem marked `retired_or_unavailable` or `granted_only`, or a passive of another ascendancy.
@@ -173,13 +173,13 @@ def _shutdown_worker() -> None:
 
 
 @mcp.tool()
-def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "") -> dict[str, Any]:
+def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative") -> dict[str, Any]:
     """Call this first when a player wants a build, a guide or advice on a character.
 
     `task`: leveling_guide, endgame_guide, improve_character or change_build. Returns the few questions worth asking (with
     defaults), and matching rank, draft and guide fields. Translate a player's idea to class_name, weapon_type, main_skill
-    and playstyle (clear, boss, balanced). Leave undecided fields blank. A big hammer is a Two Hand Mace."""
-    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill)
+    and playstyle (clear, boss, balanced). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
+    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode)
 
 
 @mcp.tool()
@@ -930,6 +930,88 @@ def find_upgrades(
 
 
 @mcp.tool()
+def discover_builds(
+    class_name: str, level: int = 85, weapon_type: str = "", main_skill: str = "", playstyle: str = "",
+    ascendancy: str = "", mode: str = "creative", focus: str = "", detailed: bool = False,
+) -> dict[str, Any]:
+    """Explore before drafting. Keep all player choices. Use level 55 for campaign planning or 85 for maps.
+
+    Standard returns a benchmark. Creative compares different mechanisms by default. Discovery digs deeper.
+    Runs inexpensive PoB2 prototypes and optimizes the finalists. Set detailed=true for full evidence and test steps. Only the tested changes have measured gains.
+    Use draft_stage to check real costs, defenses and playability. No saves, game installs or ledger writes.
+    """
+    from poe2_mcp.discovery import discover
+
+    with _conn() as conn:
+        result = discover(get_pob_client(), conn, class_name, level, weapon_type=weapon_type, main_skill=main_skill,
+                        playstyle=playstyle, ascendancy=ascendancy, mode=mode, focus=focus)
+    if not detailed:
+        for c in result.get("concepts", []):
+            c.pop("intervention", None)
+            c["evidence"] = [{"source": e["source"], "text": e["text"][:180], "derived": e.get("derived", False)} for e in c["evidence"]]
+            c["test"] = {k: v for k, v in c["test"].items() if k in {"pob_measurable", "conditions", "falsified_if"}}
+    return result
+
+
+@mcp.tool()
+def investigate_mechanic(focus: str, class_name: str = "", role: str = "all", axis: str = "") -> dict[str, Any]:
+    """Research a skill or mechanic from four independent angles. Pass all or mechanics, uniques, scaling or triggers.
+
+    For scaling give the axis to investigate, such as mana or energy shield. Independent role briefs can be
+    distributed by a host with permission to delegate. This server never starts another AI or contacts a provider.
+    """
+    from poe2_mcp.discovery import investigate
+
+    with _conn() as conn:
+        return investigate(conn, focus, class_name, role, axis)
+
+
+@mcp.tool()
+def scan_unusual_modifiers(query: str = "", changed_only: bool = False, limit: int = 20, kind: str = "") -> dict[str, Any]:
+    """Find unusual wording across game data. After a patch use changed_only for leads from the last index rebuild."""
+    from poe2_mcp.discovery_mining import scan_modifiers
+
+    with _conn() as conn:
+        return scan_modifiers(conn, query, changed_only=changed_only, limit=limit, kind=kind)
+
+
+@mcp.tool()
+def test_interaction(build_id: str, factor_a: dict[str, Any] | None = None, factor_b: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Measure baseline, A, B, and both on temporary copies of one PoB2 build. Omit both factors for accepted shapes.
+
+    Use the actual proposed factors. Check sustainable uplift and the interaction above independent gains.
+    A missing modeled effect needs a falsifiable in-game test. Never treat missing output as proof of failure.
+    """
+    from poe2_mcp.discovery_experiment import factor_schema, run_experiment
+
+    if factor_a is None or factor_b is None:
+        return {"ok": False, "required": ["factor_a", "factor_b"], "factor_schema": factor_schema()}
+    return run_experiment(get_pob_client(), build_id, factor_a, factor_b)
+
+
+@mcp.tool()
+def search_discoveries(query: str = "", patch: str = "", status: str = "", limit: int = 20) -> dict[str, Any]:
+    """Search local research before testing. Check evidence, patch, cost and reproducibility, including disproved ideas."""
+    from poe2_mcp.discovery_records import search_discoveries as search
+
+    return search(query, patch=patch, status=status, limit=limit)
+
+
+@mcp.tool()
+def record_discovery(record: dict[str, Any] | None = None, confirm_write: bool = False) -> dict[str, Any]:
+    """Omit record to get the research schema. Only persist with explicit player permission and confirm_write=true.
+
+    Record provenance, patch, required pieces, minimum investment, measured effects and steps to reproduce.
+    Distinguish unverified, pob_tested, confirmed_in_game and disproved. PoB alone cannot establish in-game behavior.
+    """
+    from poe2_mcp.discovery_records import record_discovery as save, record_schema
+
+    if record is None:
+        return {"saved": False, "schema": record_schema()}
+    return save(record, confirm_write=confirm_write)
+
+
+@mcp.tool()
 def rank_main_skills(
     class_name: str,
     level: int,
@@ -959,9 +1041,12 @@ def draft_stage(
     price: str = "medium",
     weapon_type: str | None = None,
     stage_type: str | None = None,
+    discovery_factors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build one complete guide stage in one call: weapon, supports, passive tree, ascendancy, aura, runes, gear, flasks and anoint.
 
+    Pass a discover_builds finalist's draft_args intact. discovery_factors pins up to two verified
+    supports, unique items or passive selections. Check the resulting stats and item costs.
     Start every guide with this instead of assembling a build by hand. Give `class_name` for the first stage and `from_build_id`
     for the next ones, so that the passive tree grows instead of starting over. `level` is the level the stage ends at.
     `price`: 'cheap', 'medium' or 'expensive'. Returns the live build_id, a grade, what is still wrong, and `guide_stage`,
@@ -972,7 +1057,7 @@ def draft_stage(
     with _conn() as conn:
         return drafting.draft_stage(
             get_pob_client(), conn, main_skill, level, class_name=class_name, ascendancy=ascendancy, from_build_id=from_build_id,
-            price=price, weapon_type=weapon_type, stage_type=stage_type,
+            price=price, weapon_type=weapon_type, stage_type=stage_type, discovery_factors=discovery_factors,
         )  # fmt: skip
 
 
@@ -1672,9 +1757,9 @@ def hunt_broken_interactions(focus: str) -> str:
     """Guide an agent through hunting closed mechanic loops and multiplicative scaling stacks around a mechanic."""
     return (
         f"Hunt clever / broken PoE2 1.0 mechanic interactions around: '{focus}'.\n"
-        "1. Run `find_synergies`, `find_mechanic_loops`, and `find_scaling_stacks`.\n"
-        "2. Check `query_mechanics_ledger` for known rules/caveats.\n"
-        "3. Prototype the highest-upside loop in live PoB2 (`create_build`...) AND test sustain/ICD/energy cadence with `simulate_combat_loop`.\n"
+        "1. Run `investigate_mechanic` and `scan_unusual_modifiers`. Follow independent research briefs where authorized.\n"
+        "2. Check `search_discoveries` for past failures, then `discover_builds` in discovery mode with player constraints.\n"
+        "3. Run `test_interaction` against a conventional control and test costs and trigger cadence with `simulate_combat_loop`.\n"
         "4. Return both exact simulated numbers AND a 2-minute in-game verification test script."
     )
 

@@ -33,7 +33,12 @@ If a live import reports negative Spirit, check PoB's quest reward settings befo
 
 ### A. Fresh Build ("I want an OP Deadeye / Assassin / etc.")
 1. Call `get_patch_info` and `get_class_overview(class_name)`.
-2. Call `suggest_pivots(class_name, level, budget)` and `find_synergies` / `find_mechanic_loops` / `find_scaling_stacks` to uncover broken multi-axis scaling or closed trigger/charge loops.
+2. Follow `start_here`. For quick standard requests, use `rank_main_skills`. For creative (default) or discovery requests, pass the returned preferences to `discover_builds` before choosing a skill. Preserve every player choice. If a skill is locked, compare different ways to enable it. A later unlock needs an earlier compatible starter.
+   - Check `search_discoveries` for failed attempts and patch differences. For deeper work, use `investigate_mechanic`. If the host and player allow delegation, distribute the four independent research briefs in parallel. Otherwise use their index results locally. The optimizer and skeptic follow after merging the evidence.
+   - Read the actual source lines. Trace what produces each required state, who gets it, what consumes it, and what happens on a lone boss. Confirm trigger restrictions, cost, cooldown, weapon sets and any rare drops. A tag match only gives a lead.
+   - The first concept is the control. Use the other prototypes to pick a distinct alternative. Pass each finalist?s `draft_args` to `draft_stage` with its `discovery_factors` intact. Try both on equal budgets and check required drops separately. Only the exact factors and links in a test were measured. Include passive travel costs and recheck prerequisites on the completed tree.
+   - Use `test_interaction` on a full build for pivotal claims. Omit factors for their schema. Compare the baseline, each factor, both, the reverse order and the best sustainable result. Separate independent gains from extra interaction effects. Check trigger cadence with `simulate_combat_loop`. For missing effects, give a short in-game test and what would disprove the idea. Explain one rejected alternative.
+   - Only at the player's request, preview `record_discovery` and then set `confirm_write=true` for an approved record. Do not install game files as part of research.
 3. Spin up two live PoB2 builds (`create_build` -> `clone_build`):
    - **Leveling / Pre-Swap** (campaign-friendly skills, cheap rares, no build-enabling uniques required)
    - **Endgame / Post-Swap** (full interaction loop, optimized passives, uniques, supports)
@@ -87,4 +92,6 @@ If a live import reports negative Spirit, check PoB's quest reward settings befo
 - **2-Minute A/B Verification & Permanent Overrides.** For every unverified interaction, give the player the auto-generated 2-minute in-game A/B test. Once confirmed or busted in-game, persist it via `record_mechanic_finding` with `match_conditions`, `pob_custom_mods`, and/or `sandbox_override` so all future builds automatically model the true Patch 1.0+ game behavior.
 
 ### D. When the index is behind a game update
+
+An index rebuild scans game text for unusual rules. After updating, use `scan_unusual_modifiers(changed_only=true)` to examine changes in each relevant item and skill family. Check coverage. A missing baseline, unavailable data, or a failed scan cannot establish that nothing changed. Check new restrictions and removed sources before reusing an older experiment.
 Use the PoB2 revision reported by the index. Mark unsupported skills and interactions as unverified. Do not access the game installation or initiate game-file extraction as part of character refresh or simulation.
