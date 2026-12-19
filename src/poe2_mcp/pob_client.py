@@ -58,6 +58,9 @@ class PoB2Client:
         self._stdout_q: queue.Queue[str | None] | None = None
         self._stderr_tail: deque[str] = deque(maxlen=200)
         self._checkpoints: dict[str, str] = {}
+        # Explicit display names matching those checkpoints (PoB2's XML does not hold the name). Kept in memory
+        # only and sent back on restore; a checkpoint without one restores under its build_id.
+        self._checkpoint_names: dict[str, str] = {}
         # Builds whose latest successful mutation could not be checkpointed (recovery would lose it).
         self._stale_checkpoints: set[str] = set()
         self.last_recovery: dict[str, Any] | None = None
@@ -132,9 +135,11 @@ class PoB2Client:
             raise RuntimeError(f"PoB2 worker failed to initialize: {err}")
         if self._checkpoints:
             try:
-                res = self._request_locked(
-                    "restore_sessions", self._request_timeout, {"sessions": dict(self._checkpoints)}
-                )
+                restore: dict[str, Any] = {"sessions": dict(self._checkpoints)}
+                names = {b: n for b, n in self._checkpoint_names.items() if b in self._checkpoints}
+                if names:
+                    restore["display_names"] = names  # an older worker ignores it and restores XML only
+                res = self._request_locked("restore_sessions", self._request_timeout, restore)
             except Exception:
                 # Never leave a live worker that silently lacks the checkpointed builds: stop it so the next
                 # call spawns a fresh worker and retries the restore (checkpoints are kept).
@@ -163,11 +168,14 @@ class PoB2Client:
             if action == "delete_session":
                 bid = str(params.get("build_id") or "")
                 self._checkpoints.pop(bid, None)
+                self._checkpoint_names.pop(bid, None)
                 self._stale_checkpoints.discard(bid)
             elif action in _CHECKPOINT_ACTIONS and isinstance(data, dict) and data.get("build_id"):
                 bid = str(data["build_id"])
                 cp = resp.get("checkpoint")
-                xml = cp.get("xml") if isinstance(cp, dict) and str(cp.get("build_id")) == bid else None
+                matching = isinstance(cp, dict) and str(cp.get("build_id")) == bid
+                xml = cp.get("xml") if matching else None
+                name = cp.get("name") if matching and xml else None
                 if not xml:
                     # Older worker without inline checkpoints: fall back to an explicit snapshot request.
                     try:
@@ -176,6 +184,11 @@ class PoB2Client:
                         xml = None
                 if xml:
                     self._checkpoints[bid] = xml
+                    # The name travels with the same checkpoint: none (unnamed, or an older worker) clears it.
+                    if isinstance(name, str) and name:
+                        self._checkpoint_names[bid] = name
+                    else:
+                        self._checkpoint_names.pop(bid, None)
                     self._stale_checkpoints.discard(bid)
                 else:
                     # The action succeeded but recovery would restore an older state: say so, never silently.

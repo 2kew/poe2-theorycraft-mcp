@@ -220,6 +220,9 @@ class PoB2Runtime:
 
         self.sessions: dict[str, str] = {}
         self.active_build_id: str | None = None
+        # Display names given explicitly at create/import. PoB2's XML does not hold the
+        # name, so every reload passes it again; a build without one loads under its build_id.
+        self.display_names: dict[str, str] = {}
 
     def _call(self, fn_name: str, *args: str) -> dict[str, Any]:
         raw_res = self.lua.call_global(fn_name, *args)
@@ -238,13 +241,40 @@ class PoB2Runtime:
     def _remember(self, build_id: str) -> None:
         self._last_used = (*(b for b in self._last_used if b != build_id and b in self.sessions), build_id)
 
+    def _display_name(self, build_id: str) -> str:
+        return self.display_names.get(build_id) or build_id
+
+    def _set_display_name(self, build_id: str, requested: Any, stats: Any) -> None:
+        """Record the name a create/import was explicitly given, as PoB2 reported it; forget any older one."""
+        self.display_names.pop(build_id, None)
+        if requested is None or requested is False or requested == "":
+            return
+        shown = (stats.get("character") or {}).get("name") if isinstance(stats, dict) else None
+        name = shown if isinstance(shown, str) and shown else str(requested)
+        if name:
+            self.display_names[build_id] = name
+
+    # Fresh random ids tried before counting up; the count-up always ends because sessions is finite.
+    _ID_ATTEMPTS = 8
+
+    def _unused_build_id(self, make: Callable[[], str]) -> str:
+        """A generated build_id no open session holds, so an automatic id never replaces another build."""
+        for _ in range(self._ID_ATTEMPTS):
+            candidate = make()
+            if candidate not in self.sessions:
+                return candidate
+        n = 2
+        while f"{candidate}_{n}" in self.sessions:
+            n += 1
+        return f"{candidate}_{n}"
+
     def _ensure_active(self, build_id: str) -> None:
         if build_id not in self.sessions:
             raise KeyError(f"Unknown build_id '{build_id}'. Create or import a build first.")
         if self.active_build_id == build_id:
             return
         self._save_active()
-        self._call("tc_load_xml", self.sessions[build_id], build_id)
+        self._call("tc_load_xml", self.sessions[build_id], self._display_name(build_id))
         self.active_build_id = build_id
 
     # Actions that mutate the active build. If one fails part-way, the Lua state is rolled back to the
@@ -277,19 +307,23 @@ class PoB2Runtime:
         # have left the Lua state half-changed. Restore the session table and reload the previously active
         # build's last saved XML, so a later _save_active() can never persist a half-applied action.
         prev_sessions = dict(self.sessions)
+        prev_names = dict(self.display_names)
         prev_active = self.active_build_id
         try:
             return self._handle(action, params)
         except Exception:
-            self._rollback(prev_sessions, prev_active)
+            self._rollback(prev_sessions, prev_active, prev_names)
             raise
 
-    def _rollback(self, prev_sessions: dict[str, str], prev_active: str | None) -> None:
+    def _rollback(
+        self, prev_sessions: dict[str, str], prev_active: str | None, prev_names: dict[str, str]
+    ) -> None:
         self.sessions = prev_sessions
+        self.display_names = prev_names
         self.active_build_id = None
         if prev_active and prev_active in self.sessions:
             try:
-                self._call("tc_load_xml", self.sessions[prev_active], prev_active)
+                self._call("tc_load_xml", self.sessions[prev_active], self._display_name(prev_active))
                 self.active_build_id = prev_active
             except Exception:
                 # Lua state is unknown: leave no active build so the next use reloads from saved XML.
@@ -300,13 +334,20 @@ class PoB2Runtime:
                 self._call("tc_new_build", json.dumps({"class_name": "Shadow"}))
 
     def checkpoint_for(self, action: str, data: Any) -> dict[str, str] | None:
-        """Saved XML of the build a successful checkpoint action produced (None for other actions)."""
+        """Saved XML (and explicit display name, if any) of the build a successful checkpoint action produced.
+
+        None for other actions. A checkpoint without "name" means the build loads under its build_id.
+        """
         if action not in self.CHECKPOINT_ACTIONS or not isinstance(data, dict):
             return None
         bid = data.get("build_id")
         if not bid or bid not in self.sessions:
             return None
-        return {"build_id": str(bid), "xml": self.sessions[bid]}
+        checkpoint = {"build_id": str(bid), "xml": self.sessions[bid]}
+        name = self.display_names.get(bid)
+        if name:
+            checkpoint["name"] = name
+        return checkpoint
 
     def _handle(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action == "ping":
@@ -319,10 +360,11 @@ class PoB2Runtime:
 
         if action == "create_build":
             self._save_active()
-            build_id = params.get("build_id") or f"build_{uuid.uuid4().hex[:8]}"
+            build_id = params.get("build_id") or self._unused_build_id(lambda: f"build_{uuid.uuid4().hex[:8]}")
             stats = self._call("tc_new_build", json.dumps(params))
             self.active_build_id = build_id
             self._save_active()
+            self._set_display_name(build_id, params.get("name"), stats)
             return {"build_id": build_id, "stats": stats}
 
         if action == "import_build":
@@ -332,21 +374,31 @@ class PoB2Runtime:
             if not params.get("keep_unlinked"):
                 # Only a live refresh (or this server's own saved file of one) may keep passives PoB2 cannot link.
                 xml_text = re.sub(r"<!-- tc-keep-unlinked [\d,:;]+ -->\r?\n?", "", xml_text)
-            build_id = params.get("build_id") or f"build_{uuid.uuid4().hex[:8]}"
+            build_id = params.get("build_id") or self._unused_build_id(lambda: f"build_{uuid.uuid4().hex[:8]}")
             stats = self._call("tc_load_xml", xml_text, params.get("name") or build_id)
             self.active_build_id = build_id
             self._save_active()
+            self._set_display_name(build_id, params.get("name") or None, stats)
             return {"build_id": build_id, "stats": stats}
 
         if action == "clone_build":
             src_id = params["source_build_id"]
             self._ensure_active(src_id)
             self._save_active()
-            new_id = params.get("new_build_id") or f"{src_id}_copy_{uuid.uuid4().hex[:4]}"
+            # An explicit new_build_id may replace an open build, as before; a generated one never does, or a
+            # throwaway copy's cleanup would delete the build it overwrote.
+            new_id = params.get("new_build_id") or self._unused_build_id(
+                lambda: f"{src_id}_copy_{uuid.uuid4().hex[:4]}"
+            )
+            if new_id == src_id:
+                # There is no separate variant to label. Keep the source and its checkpoint name.
+                return {"build_id": src_id, "stats": self._call("tc_get_stats")}
             src_xml = self.sessions[src_id]
+            # Keep the existing convention that a clone is labelled by its own id.
             # Register the clone only after it loaded: a failed clone must not leave a session behind.
             stats = self._call("tc_load_xml", src_xml, new_id)
             self.sessions[new_id] = src_xml
+            self.display_names.pop(new_id, None)
             self.active_build_id = new_id
             return {"build_id": new_id, "stats": stats}
 
@@ -366,11 +418,25 @@ class PoB2Runtime:
 
         if action == "restore_sessions":
             # Re-register last-good XML checkpoints after a worker restart; builds load lazily on next use.
+            # display_names is optional (older clients send XML only): a restored build without a valid
+            # name there loads under its build_id. An open build is never replaced, nor is its name.
+            sessions = params.get("sessions")
+            names = params.get("display_names")
+            if not isinstance(sessions, dict):
+                sessions = {}
+            if not isinstance(names, dict):
+                names = {}
             restored = []
-            for bid, xml_text in (params.get("sessions") or {}).items():
+            for bid, xml_text in sessions.items():
+                bid = str(bid)
                 if isinstance(xml_text, str) and xml_text and bid not in self.sessions:
-                    self.sessions[str(bid)] = xml_text
-                    restored.append(str(bid))
+                    self.sessions[bid] = xml_text
+                    name = names.get(bid)
+                    if isinstance(name, str) and name:
+                        self.display_names[bid] = name
+                    else:
+                        self.display_names.pop(bid, None)
+                    restored.append(bid)
             return {"restored": restored}
 
         if action == "get_engine_provenance":
@@ -382,6 +448,7 @@ class PoB2Runtime:
                 raise ValueError("build_id is required for delete_session.")
             existed = del_id in self.sessions
             self.sessions.pop(del_id, None)
+            self.display_names.pop(del_id, None)
             if self.active_build_id == del_id:
                 self.active_build_id = None
             self._last_used = tuple(b for b in self._last_used if b != del_id)

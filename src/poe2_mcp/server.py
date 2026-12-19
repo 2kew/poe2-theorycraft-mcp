@@ -497,7 +497,10 @@ def clone_build(
     source_build_id: str,
     new_build_id: str | None = None,
 ) -> dict[str, Any]:
-    """Clone an existing build session into a separate variant (e.g., leveling vs endgame swap)."""
+    """Clone a build into a separate variant. Omit new_build_id for a fresh ID.
+
+    An explicit ID replaces any other build at that ID. The source ID returns the original unchanged.
+    """
     res = get_pob_client().call("clone_build", source_build_id=source_build_id, new_build_id=new_build_id)
     if source_build_id in upgrades.BUILD_ORIGIN:
         upgrades.BUILD_ORIGIN[str(res["build_id"])] = dict(upgrades.BUILD_ORIGIN[source_build_id])

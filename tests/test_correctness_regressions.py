@@ -411,8 +411,8 @@ def test_authored_allocation_order_stays_connected() -> None:
 
 
 def _build_state(stats: dict[str, Any]) -> dict[str, Any]:
-    # The display name is not build state: any worker reload (switching builds, rollback, restart) names the
-    # build after its build_id, exactly like _ensure_active always has.
+    # An unnamed build can acquire its build_id as a label on reload. Explicit names
+    # are checked separately in test_encounter_session_name.py.
     character = {k: v for k, v in (stats.get("character") or {}).items() if k != "name"}
     return {"character": character, "dps": (stats.get("offense") or {}).get("combined_dps")}
 
@@ -537,11 +537,13 @@ class _FakeLuaRuntime:
         self.state: str | None = None
         self.fail: set[str] = set()
         self.bad_load_names: set[str] = set()
+        self.loads: list[str] = []  # the display name of every tc_load_xml, in order
 
     def call(self, fn: str, *args: str) -> dict[str, Any]:
         if fn == "tc_save_xml":
             return {"xml": self.state}
         if fn == "tc_load_xml":
+            self.loads.append(args[1])
             self.state = f"half-loaded:{args[1]}"
             if fn in self.fail or args[1] in self.bad_load_names:
                 raise RuntimeError("load failed")
@@ -552,7 +554,7 @@ class _FakeLuaRuntime:
             if fn in self.fail:
                 raise RuntimeError("new build failed")
             self.state = f"<new {json.loads(args[0]).get('class_name')}/>"
-            return {}
+            return {"character": {"name": json.loads(args[0]).get("name") or "Unnamed"}}
         if fn == "tc_set_config":
             self.state = f"{self.state}+cfg"
             if fn in self.fail:
@@ -570,26 +572,34 @@ def _fake_runtime() -> tuple[Any, _FakeLuaRuntime]:
     rt = PoB2Runtime.__new__(PoB2Runtime)
     rt.sessions = {}
     rt.active_build_id = None
+    rt.display_names = {}
     rt._call = lua.call  # type: ignore[method-assign]
     return rt, lua
 
 
 def test_worker_rolls_back_failed_create_clone_and_session_switch() -> None:
     rt, lua = _fake_runtime()
-    rt.handle("create_build", {"build_id": "A", "class_name": "Shadow"})
+    rt.handle("create_build", {"build_id": "A", "class_name": "Shadow", "name": "Alpha"})
     rt.handle("set_config", {"build_id": "A", "config": {}})
     good = dict(rt.sessions)
     assert good == {"A": "<new Shadow/>+cfg"} and lua.state == good["A"]
-    assert rt.checkpoint_for("set_config", {"build_id": "A"}) == {"build_id": "A", "xml": good["A"]}
+    assert rt.display_names == {"A": "Alpha"}
+    assert rt.checkpoint_for("set_config", {"build_id": "A"}) == {"build_id": "A", "xml": good["A"], "name": "Alpha"}
     assert rt.checkpoint_for("get_stats", {"build_id": "A"}) is None
 
     def _assert_rolled_back() -> None:
         assert rt.sessions == good
+        assert rt.display_names == {"A": "Alpha"}
         assert rt.active_build_id == "A" and lua.state == good["A"]
+        assert lua.loads[-1] == "Alpha"  # the rollback reload passed the build's name, not its id
 
     lua.fail = {"tc_new_build"}
     with pytest.raises(RuntimeError):
         rt.handle("create_build", {"build_id": "B", "class_name": "Ranger"})
+    _assert_rolled_back()
+    # A failed re-create of A under a new name keeps A's XML and its old name.
+    with pytest.raises(RuntimeError):
+        rt.handle("create_build", {"build_id": "A", "class_name": "Ranger", "name": "Replacement"})
     _assert_rolled_back()
 
     lua.fail = set()
@@ -621,6 +631,106 @@ def test_worker_rolls_back_failed_create_clone_and_session_switch() -> None:
     with pytest.raises(RuntimeError):
         rt.handle("create_build", {"build_id": "E"})
     assert rt.sessions == good and rt.active_build_id is None
+    assert rt.display_names == {"A": "Alpha"}
+    # The next use reloads A from its saved XML, still under its name.
+    lua.fail = set()
+    rt.handle("get_stats", {"build_id": "A"})
+    assert lua.loads[-1] == "Alpha" and lua.state == good["A"]
+
+
+def test_worker_rollback_restores_names_after_partial_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt, lua = _fake_runtime()
+    rt.handle("create_build", {"build_id": "A", "class_name": "Shadow", "name": "Alpha"})
+    original = dict(rt.sessions)
+    set_name = rt._set_display_name
+
+    def fail_after_rename(*args: Any) -> None:
+        set_name(*args)
+        assert rt.display_names["A"] == "Replacement"
+        raise RuntimeError("after rename")
+
+    monkeypatch.setattr(rt, "_set_display_name", fail_after_rename)
+    with pytest.raises(RuntimeError, match="after rename"):
+        rt.handle("create_build", {"build_id": "A", "class_name": "Ranger", "name": "Replacement"})
+    assert rt.display_names == {"A": "Alpha"}
+    assert rt.sessions == original and lua.state == original["A"]
+    assert lua.loads[-1] == "Alpha"
+
+
+class _RepeatingUuid:
+    """uuid4 stand-in that returns the same value every time."""
+
+    hex = "abcd" + "0" * 28
+
+
+def test_worker_generated_ids_never_replace_an_open_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    from poe2_mcp import pob_worker
+
+    rt, lua = _fake_runtime()
+    rt.handle("create_build", {"build_id": "A", "class_name": "Shadow", "name": "Alpha"})
+    # An open build already holds the id the next generated clone id would take.
+    rt.handle("create_build", {"build_id": "A_copy_abcd", "class_name": "Ranger", "name": "Occupant"})
+    occupant_xml = rt.sessions["A_copy_abcd"]
+    monkeypatch.setattr(pob_worker.uuid, "uuid4", lambda: _RepeatingUuid())
+
+    # Even when every random id repeats, the worker picks an unused one and stops.
+    clones = [rt.handle("clone_build", {"source_build_id": "A"})["build_id"] for _ in range(3)]
+    assert clones == ["A_copy_abcd_2", "A_copy_abcd_3", "A_copy_abcd_4"]
+    assert rt.sessions["A_copy_abcd"] == occupant_xml and rt.display_names["A_copy_abcd"] == "Occupant"
+    assert all(c not in rt.display_names for c in clones)  # a clone is labelled by its own id
+
+    # Throwaway-copy cleanup deletes only the copies; the occupant keeps its XML and name.
+    for clone in clones:
+        rt.handle("delete_session", {"build_id": clone})
+    assert rt.sessions == {"A": rt.sessions["A"], "A_copy_abcd": occupant_xml}
+    rt.handle("get_stats", {"build_id": "A_copy_abcd"})
+    assert lua.loads[-1] == "Occupant" and lua.state == occupant_xml
+
+    # Automatic create/import ids are just as safe; an explicit id still replaces an open build.
+    first = rt.handle("create_build", {"class_name": "Shadow", "name": "First"})["build_id"]
+    second = rt.handle("create_build", {"class_name": "Ranger"})["build_id"]
+    assert (first, second) == ("build_abcd0000", "build_abcd0000_2")
+    assert rt.display_names[first] == "First" and second not in rt.display_names
+    from poe2_mcp.pob_codec import encode_pob_code
+
+    third = rt.handle("import_build", {"code_or_xml": encode_pob_code("<PathOfBuilding2/>")})["build_id"]
+    assert third == "build_abcd0000_3"
+    explicit = rt.handle("clone_build", {"source_build_id": "A", "new_build_id": "A_copy_abcd"})["build_id"]
+    assert explicit == "A_copy_abcd" and rt.sessions["A_copy_abcd"] == rt.sessions["A"]
+    assert "A_copy_abcd" not in rt.display_names
+
+
+def test_worker_restores_names_with_matching_checkpoints_and_reads_legacy_restores() -> None:
+    rt, lua = _fake_runtime()
+    rt.handle("create_build", {"build_id": "open", "class_name": "Shadow", "name": "Open Name"})
+    res = rt.handle(
+        "restore_sessions",
+        {
+            "sessions": {"named": "<a/>", "legacy": "<b/>", "open": "<other/>", "bad": "<c/>", "empty": ""},
+            "display_names": {"named": "Named Build", "open": "Hijack", "bad": 7, "ghost": "No XML"},
+        },
+    )
+    assert res == {"restored": ["named", "legacy", "bad"]}
+    # Only restored builds take a name, only a non-empty string; an open build keeps its XML and name.
+    assert rt.display_names == {"open": "Open Name", "named": "Named Build"}
+    assert rt.sessions["open"] != "<other/>" and "ghost" not in rt.sessions
+    for bid, shown in (("named", "Named Build"), ("legacy", "legacy"), ("bad", "bad")):
+        rt.handle("get_stats", {"build_id": bid})
+        assert lua.loads[-1] == shown
+
+    # A restore payload from an older client (XML only, or a malformed names field) restores under build_ids.
+    rt2, lua2 = _fake_runtime()
+    assert rt2.handle("restore_sessions", {"sessions": {"x": "<x/>"}}) == {"restored": ["x"]}
+    assert rt2.handle("restore_sessions", {"sessions": {"y": "<y/>"}, "display_names": ["y"]}) == {"restored": ["y"]}
+    assert rt2.handle("restore_sessions", {"sessions": "not a mapping"}) == {"restored": []}
+    assert rt2.display_names == {}
+    rt2.handle("get_stats", {"build_id": "x"})
+    assert lua2.loads[-1] == "x"
+
+    # The checkpoint carries the name only while the build has one.
+    assert rt.checkpoint_for("create_build", {"build_id": "open"})["name"] == "Open Name"
+    rt.handle("create_build", {"build_id": "open", "class_name": "Ranger"})
+    assert "name" not in rt.checkpoint_for("create_build", {"build_id": "open"})
 
 
 _FAKE_WORKER = r'''
@@ -644,6 +754,8 @@ for line in sys.stdin:
     if a == "crash":
         sys.exit(3)
     if a == "restore_sessions":
+        with open(d / "restores", "a") as f:
+            f.write(json.dumps(p) + "\n")
         if "fail_restore_on_2" in mode and n == 2:
             resp = {"id": req.get("id"), "ok": False, "error": "restore boom"}
         else:
@@ -655,6 +767,13 @@ for line in sys.stdin:
         resp["data"] = {"build_id": bid}
         if "no_inline" not in mode:
             resp["checkpoint"] = {"build_id": bid, "xml": sessions[bid]}
+            if "named" in mode and p.get("name"):
+                resp["checkpoint"]["name"] = p["name"]
+            if "mismatched_name" in mode:
+                resp["checkpoint"] = {"build_id": "someone_else", "xml": "<x/>", "name": "Wrong"}
+    elif a == "delete_session":
+        sessions.pop(p.get("build_id"), None)
+        resp["data"] = {"deleted": p.get("build_id")}
     elif a == "get_session_xml":
         if "fail_snapshot" in mode:
             resp = {"id": req.get("id"), "ok": False, "error": "snapshot boom"}
@@ -697,6 +816,62 @@ def test_client_uses_inline_checkpoints_and_never_keeps_an_unrestored_worker(tmp
         # Restart #3 restores the checkpoint before serving the request.
         assert client.call("list_sessions")["build_ids"] == ["b1"]
         assert client.last_recovery and client.last_recovery["restored_build_ids"] == ["b1"]
+    finally:
+        client.close()
+
+
+def _restores(state: Path) -> list[dict[str, Any]]:
+    path = state / "restores"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_client_restores_names_only_from_matching_checkpoints(tmp_path: Path) -> None:
+    client, state = _fake_worker_client(tmp_path, "named")
+    try:
+        client.call("create_build", build_id="named", name="Secret Name")
+        client.call("create_build", build_id="plain")
+        client.call("create_build", build_id="renamed", name="Old Name")
+        client.call("create_build", build_id="renamed")  # an unnamed replacement clears the old name
+        client.call("create_build", build_id="gone", name="Gone Name")
+        client.call("delete_session", build_id="gone")
+        client.call("create_build", build_id="reused", name="First Name")
+        client.call("delete_session", build_id="reused")
+        client.call("create_build", build_id="reused", name="Second Name")
+        with pytest.raises(RuntimeError):
+            client.call("crash")
+        client.call("list_sessions")
+        (restore,) = _restores(state)
+        assert sorted(restore["sessions"]) == ["named", "plain", "renamed", "reused"]
+        assert restore["display_names"] == {"named": "Secret Name", "reused": "Second Name"}
+        # Recovery diagnostics name builds only by id.
+        shown = json.dumps(client.last_recovery)
+        assert not any(n in shown for n in ("Secret Name", "Second Name", "Old Name", "Gone Name"))
+        assert client.last_recovery["restored_build_ids"] == ["named", "plain", "renamed", "reused"]
+    finally:
+        client.close()
+
+
+def test_client_sends_legacy_restores_for_unnamed_or_older_checkpoints(tmp_path: Path) -> None:
+    # An older worker sends checkpoints without names: the restore payload is the old XML-only shape.
+    client, state = _fake_worker_client(tmp_path, "")
+    try:
+        client.call("create_build", build_id="b1", name="Ignored By Old Worker")
+        with pytest.raises(RuntimeError):
+            client.call("crash")
+        client.call("list_sessions")
+        assert _restores(state) == [{"sessions": {"b1": "<xml v1/>"}}]
+    finally:
+        client.close()
+
+    # A checkpoint for another build is ignored, name included; the snapshot fallback carries no name.
+    (tmp_path / "mismatch").mkdir()
+    client, state = _fake_worker_client(tmp_path / "mismatch", "named mismatched_name")
+    try:
+        client.call("create_build", build_id="b1", name="Real Name")
+        with pytest.raises(RuntimeError):
+            client.call("crash")
+        client.call("list_sessions")
+        assert _restores(state) == [{"sessions": {"b1": "<xml v1/>"}}]
     finally:
         client.close()
 

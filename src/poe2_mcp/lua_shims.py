@@ -1521,10 +1521,13 @@ function tc_load_xml(xml_text, name)
 			by_spec[tonumber(index)][tonumber(id)] = true
 		end
 	end
-	local ok_load, load_err = pcall(loadBuildFromXML, xml_text, name or "Imported Build")
+	-- PoB2 interprets some names (e.g. ~~temp~~) as instructions to clean up files.
+	-- Initialize with a constant label and set the display text only after a successful load.
+	local ok_load, load_err = pcall(loadBuildFromXML, xml_text, "Imported Build")
 	local protected = TC_KEEP_NODES
 	TC_KEEP_NODES = nil
 	if not ok_load then error(load_err, 0) end
+	if build and name then build.buildName = tostring(name) end
 	for index, spec in ipairs((build and build.treeTab and build.treeTab.specList) or {}) do
 		spec.tcKeep = nil
 		local allowed, stray = by_spec[index] or {}, {}
