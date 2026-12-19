@@ -100,6 +100,87 @@ _ACT_RE = re.compile(r"(?:campaign_)?act_?([1-9])(?:_(?:early|end|trial_?\d))?")
 
 # Below this share of the time a skill can be kept up, a long fight gets too little of its damage for the grade to stand.
 _LEAST_MANA_SHARE = 0.35
+# Below this level packs die in a few uses and a flask covers the rest (upgrades.runs_dry), so sustained damage is
+# reported but the grade keeps the full figure.
+_SUSTAIN_GRADED_FROM_LEVEL = 45
+# Hit limits this far below a stage's minimum are one-shots from ordinary rares, not only from bosses.
+_FRAGILE_PHYS_SHARE = 0.6
+_FRAGILE_CHAOS_SHARE = 0.5
+_FRAGILE_STAGES = ("endgame", "pinnacle")
+
+
+def _uptime(spend: float, regen: float, leech: float = 0.0) -> float:
+    """Solve uptime * (spend - leech) <= regen. Only passive recovery continues during pauses."""
+    if spend <= 0 or spend <= leech:
+        return 1.0
+    return min(1.0, max(0.0, regen / (spend - leech)))
+
+
+def sustained_dps_estimate(
+    offense: dict[str, Any], defense: dict[str, Any], dps: float, metric: str, level: float
+) -> dict[str, Any]:
+    """Estimate the main skill's damage over a long fight from the mana and life it spends and gets back.
+
+    ``sustained_dps`` is None when the resources do not decide the damage (minions) or when the cost per use does not
+    say how often the skill must be used (damage over time on its own). Never higher than ``dps``.
+    """
+    out: dict[str, Any] = {"sustained_dps": None, "uptime": None, "mana_uptime": None, "life_uptime": None, "assumptions": []}
+    notes: list[str] = out["assumptions"]
+    if dps <= 0:
+        out["summary"] = "No sustained figure: PoB2 reports no damage for the main skill."
+        return out
+    if offense.get("minion"):
+        out["summary"] = ("No sustained figure: the damage is the minions'. They do not pay mana per hit, so what the "
+                          "character spends does not limit it.")
+        return out
+    if metric == "total_dot_dps":
+        out["summary"] = ("No sustained figure: this is damage over time. It keeps ticking between uses, so the cost per "
+                          "use does not show how often it has to be reapplied.")
+        return out
+    speed = float(offense.get("speed", 0) or 0)
+    uses = max(0.0, speed)
+    totem = float(offense.get("totems_allowed", 0) or 0) > 0
+    mana_spend = float(offense.get("mana_cost", 0) or 0) * uses + float(offense.get("mana_cost_while_channelling", offense.get("mana_cost_per_s", 0)) or 0)
+    life_spend = float(offense.get("life_cost", 0) or 0) * uses + float(offense.get("life_cost_while_channelling", offense.get("life_cost_per_s", 0)) or 0)
+    if totem:
+        mana_spend = life_spend = 0.0
+        notes.append("A totem pays when it is placed, not for each of its hits, so mana and life do not limit its damage.")
+    mana_leech = float(defense.get("mana_leech_rate", 0) or 0)
+    mana_in = float(defense.get("mana_regen", 0) or 0) + mana_leech
+    life_leech = float(defense.get("life_leech_rate", 0) or 0)
+    life_in = float(defense.get("net_life_regen", defense.get("life_regen")) or 0) + life_leech
+    mana_up = _uptime(mana_spend, mana_in - mana_leech, mana_leech)
+    life_up = _uptime(life_spend, life_in - life_leech, life_leech)
+    uptime = min(mana_up, life_up)
+    out.update(
+        sustained_dps=round(dps * uptime, 1), uptime=round(uptime, 3), mana_uptime=round(mana_up, 3), life_uptime=round(life_up, 3),
+        mana_spent_per_s=round(mana_spend, 1), mana_back_per_s=round(mana_in, 1),
+        life_spent_per_s=round(life_spend, 1), life_back_per_s=round(life_in, 1),
+    )
+    notes.append("Uses the skill back to back at PoB2's speed while resources last. Excludes flasks, on-kill recovery, "
+                 "starting pools and time spent dodging or casting other skills.")
+    if mana_spend > 0 and mana_leech > 0:
+        dry = _uptime(mana_spend, mana_in - mana_leech)
+        notes.append(f"Counts {mana_leech:,.0f} mana/s of leech, which only comes back while hits land"
+                     + (f"; without it the skill is up {dry:.0%} of the time." if dry < mana_up - 0.05 else "."))
+    if life_spend > 0 and life_leech > 0:
+        notes.append(f"Counts {life_leech:,.0f} life/s of leech, which stops when nothing is hit.")
+    if metric in ("combined_dps", "hit_plus_dot_dps") and float(offense.get("total_dot_dps", 0) or 0) > 0:
+        notes.append("Damage over time is scaled with the hits that apply it; ailments that outlast a pause make this a floor.")
+    if offense.get("cooldown") or offense.get("trap_cooldown") or offense.get("usage_limits"):
+        notes.append("Cooldowns and stored uses are only as modeled in PoB2's speed.")
+    if level < _SUSTAIN_GRADED_FROM_LEVEL:
+        notes.append(f"Below level {_SUSTAIN_GRADED_FROM_LEVEL} packs die in a few uses, so the grade uses the full figure.")
+    limit = "mana" if mana_up <= life_up else "life"
+    if uptime <= 0:
+        out["summary"] = (f"Once the starting pool runs out, {limit} cannot sustain repeated uses without an extra refill. "
+                          "The opening burst still deals damage.")
+    elif uptime >= 1:
+        out["summary"] = f"Mana and life keep the skill up the whole fight, so sustained damage equals the {dps:,.0f} shown."
+    else:
+        out["summary"] = (f"Over a long fight the skill is up about {uptime:.0%} of the time, limited by {limit}, so it "
+                          f"deals about {dps * uptime:,.0f} of the {dps:,.0f} shown.")
+    return out
 
 
 def resolve_stage_type(stage_type: str, character_level: float | None = None) -> str:
@@ -224,6 +305,7 @@ _SCORE_NAMES = {
 _GATE_NAMES = {
     "DPS": "damage", "1-Shot Safety": "surviving big hits", "Resists": "elemental resistances", "Spirit": "Spirit",
     "Pool": "life or mana left after reservations", "Combat Loop": "mana for the rotation", "Attributes": "attribute requirements", "Mana Sustain": "mana to keep using the main skill",
+    "Fragile": "surviving ordinary hits", "Life Sustain": "life to keep using the main skill",
 }  # fmt: skip
 
 
@@ -265,6 +347,7 @@ def audit_build_feel(
     mandatory_uniques: int | None = None,
     conn: sqlite3.Connection | None = None,
     boss_stats: dict[str, Any] | None = None,
+    ordinary_dps: float | None = None,
 ) -> dict[str, Any]:
     """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates.
 
@@ -295,6 +378,8 @@ def audit_build_feel(
     # Grade that one: two different numbers for one build only confuse the reader.
     if guide_dps:
         eff_dps = float(guide_dps[0])
+    elif ordinary_dps is not None:
+        eff_dps = ordinary_dps
     full_dps = float(graded_off.get("full_dps", 0) or 0)
     boss_raw = _log_curve(eff_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"])
     ramp_penalty = max(0.0, (float(ramp_time_s) - 1.5) * 0.8)
@@ -304,6 +389,8 @@ def audit_build_feel(
     dps_label = f"Sustained Boss {metric_label}" if boss_stats is not None else metric_label
     if guide_dps:
         dps_label = guide_dps[1]
+    elif ordinary_dps is not None:
+        dps_label = "Ordinary DPS"
     enemy = graded_off.get("enemy")
     against = {"None": " against normal monsters", "Boss": " against a map boss", "Pinnacle": " against a pinnacle boss", "Uber": " against an uber boss"}.get(str(enemy), "")
     dps_report: dict[str, Any] = {
@@ -315,7 +402,7 @@ def audit_build_feel(
         "full_dps": round(full_dps, 1),
     }
     if guide_dps:
-        dps_report["note"] = f"The guide's own figure is graded. PoB2's {metric_label} is {pob_dps:,.0f}."
+        dps_report["note"] = f"The guide reports a rotation estimate. PoB2's {metric_label} is {pob_dps:,.0f}."
     elif graded_off.get("shows_average_damage") or dps_metric == "hit_plus_dot_dps":
         dps_report["note"] = (
             "PoB2 shows this skill as average damage per use. This per-second figure assumes back-to-back uses at its "
@@ -325,12 +412,33 @@ def audit_build_feel(
         dps_report["note"] = "PoB2 reports no DPS for the main skill. Check the main skill and weapon, or treat it as not modeled."
     elif full_dps > eff_dps * 1.05:
         dps_report["note"] = "Full DPS adds up several skills, so it is shown for reference and not graded."
-    if eff_dps < tgt["dps_floor"]:
-        gates.append({"status": "FAIL", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."})
-    elif eff_dps < tgt["dps_good"]:
-        gates.append({"status": "WARN", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is enough for {place}, but fights are slow below {tgt['dps_good']:,.0f}."})
+    char_level_now = float(char.get("level", 90) or 90)
+    sustained = sustained_dps_estimate({**off, **graded_off}, dfn, pob_dps if guide_dps else eff_dps, dps_metric, char_level_now)
+    if guide_dps:
+        # Compare absolute rates instead of applying an uptime penalty to the author's figure twice.
+        sustained["assumptions"].insert(0, "The grade uses the lower of the rotation estimate and the resource limit from PoB2.")
+    sustained_value = sustained["sustained_dps"]
+    dps_report["raw_dps"] = round(pob_dps, 1)
+    dps_report["sustained_dps"] = sustained_value
+    dps_report["sustained_summary"] = sustained["summary"]
+    dps_report["sustained_assumptions"] = sustained["assumptions"]
+    dps_report["sustained"] = {k: v for k, v in sustained.items() if k not in ("sustained_dps", "summary", "assumptions")}
+    graded_dps = eff_dps
+    if (
+        sustained_value is not None and char_level_now >= _SUSTAIN_GRADED_FROM_LEVEL
+        and sustained_value < eff_dps * (1.0 if guide_dps else 0.95)
+    ):
+        graded_dps = sustained_value
+        boss_score = _clamp(_log_curve(graded_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"]) - ramp_penalty)
+    dps_report["graded_value"] = round(graded_dps, 1)
+    dps_report["graded_on"] = "sustained" if graded_dps != eff_dps else ("guide" if guide_dps else "ordinary" if ordinary_dps is not None else "raw")
+    shown = f"{dps_label} ({eff_dps:,.0f}" + (f", about {graded_dps:,.0f} sustained over a long fight)" if graded_dps != eff_dps else ")")
+    if graded_dps < tgt["dps_floor"]:
+        gates.append({"status": "FAIL", "category": "DPS", "message": f"{shown} is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."})
+    elif graded_dps < tgt["dps_good"]:
+        gates.append({"status": "WARN", "category": "DPS", "message": f"{shown} is enough for {place}, but fights are slow below {tgt['dps_good']:,.0f}."})
     else:
-        gates.append({"status": "PASS", "category": "DPS", "message": f"{dps_label} ({eff_dps:,.0f}) is comfortable for {place} ({tgt['dps_good']:,.0f} or more)."})
+        gates.append({"status": "PASS", "category": "DPS", "message": f"{shown} is comfortable for {place} ({tgt['dps_good']:,.0f} or more)."})
 
     # 2. Clear Speed
     ms = float(dfn.get("movement_speed_mod", 1.0) or 1.0)
@@ -377,8 +485,8 @@ def audit_build_feel(
         + float(dfn.get("life_leech_rate", 0) or 0)
     )
     # Life spent on skills is recovery that does not heal the character.
-    life_spend_ps = float(off.get("life_cost", 0) or 0) * max(0.5, spd) + float(off.get("life_cost_while_channelling", off.get("life_cost_per_s", 0)) or 0)
-    life_rec = float(dfn.get("net_life_regen", 0) or 0) + float(dfn.get("life_leech_rate", 0) or 0)
+    life_spend_ps = float(off.get("life_cost", 0) or 0) * max(0, spd) + float(off.get("life_cost_while_channelling", off.get("life_cost_per_s", 0)) or 0)
+    life_rec = float(dfn.get("net_life_regen", dfn.get("life_regen")) or 0) + float(dfn.get("life_leech_rate", 0) or 0)
     rec_total -= life_spend_ps
     rec_bonus = 0.7 if rec_total >= 100 else (0.3 if rec_total > 0 else -0.5)
     surv_score = _clamp(mh_score - res_pen + rec_bonus)
@@ -393,11 +501,48 @@ def audit_build_feel(
         return " and ".join(kinds) if len(kinds) < 3 else "all three"
 
     if worst_mh < tgt["max_hit_floor"]:
-        gates.append({"status": "FAIL", "category": "1-Shot Safety", "message": f"{hits}. The {below(tgt['max_hit_floor'])} hit is too low for {place}, where {tgt['max_hit_floor']:,.0f} is the minimum."})
+        one_shot = {"status": "FAIL", "category": "1-Shot Safety", "message": f"{hits}. The {below(tgt['max_hit_floor'])} hit is too low for {place}, where {tgt['max_hit_floor']:,.0f} is the minimum.",
+                    "fix": f"Raise the {below(tgt['max_hit_floor'])} hit limit to {tgt['max_hit_floor']:,.0f} with life, Energy Shield, armour or resistances."}
     elif worst_mh < tgt["max_hit_good"]:
-        gates.append({"status": "WARN", "category": "1-Shot Safety", "message": f"{hits}. Playable, but {tgt['max_hit_good']:,.0f} against {below(tgt['max_hit_good'])} would be comfortable."})
+        one_shot = {"status": "WARN", "category": "1-Shot Safety", "message": f"{hits}. Playable, but {tgt['max_hit_good']:,.0f} against {below(tgt['max_hit_good'])} would be comfortable."}
     else:
-        gates.append({"status": "PASS", "category": "1-Shot Safety", "message": f"{hits}. Comfortable for {place}."})
+        one_shot = {"status": "PASS", "category": "1-Shot Safety", "message": f"{hits}. Comfortable for {place}."}
+    gates.append(one_shot)
+
+    # PoB2's hit limits assume full life, Energy Shield and mana (the "full shield"). After a hit breaks the Energy
+    # Shield the next limit is lower, so a fragile number is worse than it reads.
+    es = float(dfn.get("energy_shield", 0) or 0)
+    full_shield = (" PoB2's limits assume full Energy Shield. A follow-up hit can land before it recovers."
+                   if es >= 0.2 * max(1.0, float(dfn.get("life", 0) or 0)) else "")
+    if full_shield:
+        one_shot["message"] += full_shield
+        life_left = float(dfn.get("life_unreserved", dfn.get("life")) or 0)
+        if 0 < life_left < es * 0.25:
+            gates.append({"status": "WARN", "category": "Shield Recovery",
+                          "message": f"Only {life_left:,.0f} unreserved life remains under {es:,.0f} Energy Shield. A second hit before recovery can be lethal.",
+                          "fix": "Check shield recovery between hits and disengage when the shield breaks."})
+    fragile: list[str] = []
+    if st_key in _FRAGILE_STAGES:
+        phys_line, chaos_line = tgt["max_hit_floor"] * _FRAGILE_PHYS_SHARE, tgt["max_hit_floor"] * _FRAGILE_CHAOS_SHARE
+        if 0 < phys_mh < phys_line:
+            fragile.append(f"a {_hit(phys_mh)} physical hit (under {phys_line:,.0f})")
+        if 0 < chaos_mh < chaos_line:
+            fragile.append(f"a {_hit(chaos_mh)} chaos hit (under {chaos_line:,.0f})")
+        elif 0 < chaos_mh < tgt["max_hit_floor"]:
+            surv_score = _clamp(surv_score - 0.8)
+            gates.append({"status": "WARN", "category": "Chaos Hits", "message": f"Survives a chaos hit of {_hit(chaos_mh)}, below the {tgt['max_hit_floor']:,.0f} minimum for {place}.{full_shield}",
+                          "fix": "Raise chaos resistance, life or Energy Shield."})
+    if fragile:
+        surv_score = _clamp(min(surv_score, 3.5))
+        fixes = []
+        if any("physical" in f for f in fragile):
+            fixes.append("armour, life or Energy Shield for physical hits")
+        if any("chaos" in f for f in fragile):
+            fixes.append("chaos resistance, life or Energy Shield for chaos hits")
+        gates.append({"status": "FAIL", "category": "Fragile", "message": f"Dies to {_join(fragile)} in {place}, where ordinary rares hit that hard.{full_shield}",
+                      "fix": f"Before more damage, raise {_join(fixes)}."})
+    elif full_shield and worst_mh < tgt["max_hit_good"]:
+        one_shot["message"] += full_shield
 
     # 4. Button Comfort
     btns = max(1, int(active_buttons))
@@ -423,7 +568,7 @@ def audit_build_feel(
     life_unres = float(dfn.get("life_unreserved", 0) or 0)
     mana_cost = float(off.get("mana_cost", 0) or 0)
     mana_rec = float(dfn.get("mana_regen", 0) or 0) + float(dfn.get("mana_leech_rate", 0) or 0)
-    mana_spend_ps = mana_cost * max(0.5, spd) + float(off.get("mana_cost_while_channelling", off.get("mana_cost_per_s", 0)) or 0)
+    mana_spend_ps = mana_cost * max(0, spd) + float(off.get("mana_cost_while_channelling", off.get("mana_cost_per_s", 0)) or 0)
 
     sustain_score = 8.8
     spirit_tot = float(dfn.get("spirit", 0) or 0)
@@ -443,16 +588,16 @@ def audit_build_feel(
     if mana_unres < 0 or life_unres <= 0:
         sustain_score -= 4.0
         gates.append({"status": "FAIL", "category": "Pool", "message": "Unreserved Mana or Life is invalid."})
-    elif mana_spend_ps > 0 and mana_rec < mana_spend_ps * 0.75:
+    elif mana_spend_ps > 0 and mana_rec < mana_spend_ps:
         # How long the main skill can be held down from a full pool. Under ~8 s the build stops mid-pack.
         empty_s = mana_unres / max(1e-6, mana_spend_ps - mana_rec)
         # In the early campaign packs die in a few uses and a mana flask covers the rest, as in upgrades.runs_dry.
         starved = mana_rec < mana_spend_ps * 0.4 and empty_s < (8 if char_level >= 45 else 4)
         # A weak sustain score keeps the grade at B or below; it is not a FAIL, which would cap the grade again.
         # Unless a long fight leaves well under half the damage: then the damage number itself is not what the player gets.
-        share = mana_rec / mana_spend_ps
-        crippled = starved and share < _LEAST_MANA_SHARE
-        sustain_score -= 4.5 if starved else 2.0
+        share = _uptime(mana_spend_ps, float(dfn.get("mana_regen") or 0), float(dfn.get("mana_leech_rate") or 0))
+        crippled = (starved and share < _LEAST_MANA_SHARE) or (char_level >= 45 and share == 0 and sustained_value == 0 and eff_dps > 0)
+        sustain_score -= 4.5 if starved else 2.0 if share < 0.75 else 0.5
         gates.append({
             "status": "FAIL" if crippled else "WARN", "category": "Mana Sustain",
             "message": f"Holding the main skill down spends {mana_spend_ps:.0f} mana per second and {mana_rec:.0f} comes back, so the mana runs out "
@@ -466,8 +611,9 @@ def audit_build_feel(
         life_empty_s = life_unres / max(1e-6, life_spend_ps - life_rec)
         slow_drain = life_empty_s >= 60
         sustain_score -= 0.5 if slow_drain else 2.0
-        gates.append({"status": "WARN", "category": "Life Sustain", "message": f"Skills cost {life_spend_ps:,.0f} Life/s, but regen and leech return {life_rec:,.0f}/s"
-                      + (f", so non-stop use would empty the life in about {life_empty_s:.0f} seconds. A life flask covers it." if slow_drain else ". Say what refills the rest.")})
+        no_refill = char_level >= 45 and sustained["life_uptime"] == 0 and sustained_value == 0 and eff_dps > 0
+        gates.append({"status": "FAIL" if no_refill else "WARN", "category": "Life Sustain", "message": f"Skills cost {life_spend_ps:,.0f} Life/s, but regen and leech return {life_rec:,.0f}/s"
+                      + (f", so non-stop use would empty the pool in about {life_empty_s:.0f} seconds. Plan pauses or flask charges." if slow_drain else ". Say what refills the rest.")})
     elif life_spend_ps > 0:
         gates.append({"status": "PASS", "category": "Life Sustain", "message": f"Regen and leech ({life_rec:,.0f}/s) cover the {life_spend_ps:,.0f} Life/s that skills cost, leaving {life_rec - life_spend_ps:,.0f}/s to heal. Leech stops when nothing is hit."})
 
@@ -519,12 +665,15 @@ def audit_build_feel(
     weak = [_SCORE_NAMES[k] for k, v in sorted(by_name.items(), key=lambda kv: kv[1]) if v < 5.0]
     # One good average must not hide a weak spot, so a build with one is not graded above B.
     graded = min(overall, 7.3) if weak else overall
-    if any(g["status"] == "FAIL" and g["category"] == "Mana Sustain" for g in gates):
-        graded = min(graded, 6.1)  # the damage it is graded on is not what a long fight gets: C at best
+    if any(g["status"] == "FAIL" and g["category"] in ("Mana Sustain", "Life Sustain", "Fragile") for g in gates):
+        # Mana: the damage it is graded on is not what a long fight gets. Fragile: ordinary hits kill it. C at best.
+        graded = min(graded, 6.1)
     grade = _grade_from_score(graded, fail_cnt)
 
     if fail_cnt:
         broken = list(dict.fromkeys(_GATE_NAMES.get(g["category"], g["category"]) for g in gates if g["status"] == "FAIL"))
+        if "surviving ordinary hits" in broken and "surviving big hits" in broken:
+            broken.remove("surviving big hits")
         verdict = f"Risky for {place}. Below the safe minimum: {_join(broken)}."
     elif weak:
         verdict = f"Works for {place}, but has a weak spot: {_join(weak)}."
@@ -532,6 +681,13 @@ def audit_build_feel(
         verdict = f"Strong in {place}, with no weak spot in these checks."
     else:
         verdict = f"Works for {place}. The checks below show what to improve."
+
+    # What to fix, worst first: failed checks before warnings, survival before damage.
+    _order = {"Fragile": 0, "1-Shot Safety": 1, "Chaos Hits": 2, "Resists": 3, "Mana Sustain": 4, "Life Sustain": 5}
+    remediation = [
+        g.get("fix") or g["message"]
+        for g in sorted((g for g in gates if g["status"] in ("FAIL", "WARN")), key=lambda g: (g["status"] != "FAIL", _order.get(g["category"], 9)))
+    ]
 
     return {
         "stage_type": st_key,
@@ -543,11 +699,12 @@ def audit_build_feel(
         "clear_tags": inferred_tags,
         "scores": {
             "clear_speed": {"score": clear_score, "note": f"Movement speed {(ms*100):.0f}%, {spd:.2f} uses per second, {', '.join(inferred_tags) or 'single target'}"},
-            "bossing": {"score": boss_score, "note": f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "")},
+            "bossing": {"score": boss_score, "note": f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "") + (f"; graded on about {graded_dps:,.0f} sustained over a long fight" if graded_dps != eff_dps else "")},
             "survivability": {"score": surv_score, "note": f"{hits}. Lowest elemental resistance {min_ele_res:.0f}%, chaos {_hit(math.inf) if dfn.get('chaos_inoculation') else f'{chaos_res:.0f}%'}"},
             "button_comfort": {"score": comfort_score, "note": f"{btns} button{'s' * (btns != 1)} to press, {spd:.2f} uses per second"},
             "sustain": {"score": sustain_score, "note": f"{spirit_unres:.0f} Spirit left. Mana: {mana_rec:.0f} back per second, {mana_spend_ps:.0f} spent while holding the skill down"},
             "swap_smoothness": {"score": swap_score, "note": ("Attribute requirements met" if not attr_warns else f"{len(attr_warns)} attribute requirement{'s' * (len(attr_warns) != 1)} not met") + ("" if mandatory_uniques is None else f", {uniques} required unique{'s' * (uniques != 1)}")},
         },
         "gates": gates,
+        "remediation": remediation,
     }

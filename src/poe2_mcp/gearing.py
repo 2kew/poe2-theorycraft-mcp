@@ -69,7 +69,7 @@ def _base_options(conn: sqlite3.Connection, item_class: str, level: int, attribu
 
 
 def _state(client: PoB2Client, build_id: str) -> dict[str, Any]:
-    return client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
+    return client.call("measure_changes", build_id=build_id, drafting=True, changes=[])["baseline"]
 
 
 def stage_for(level: int, price: str = "medium") -> str:
@@ -114,7 +114,7 @@ def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str
         options += list(dict.fromkeys([r["name"] for r in rows[:8]] + [r["name"] for r in holdable[:3]]))
     if not options:
         return None
-    res = client.call("measure_changes", build_id=build_id, changes=[{"slot": "Weapon 1", "raw": _plain(conn, "Weapon 1", b, level)} for b in options])
+    res = client.call("measure_changes", build_id=build_id, drafting=True, changes=[{"slot": "Weapon 1", "raw": _plain(conn, "Weapon 1", b, level)} for b in options])
     # A base the character cannot hold yet is no option; the shortfall the skill gem causes itself is the same for all.
     short = [sum((r.get("unmet") or {}).values()) for r in res["results"]]
     fits = [i for i in range(len(options)) if short[i] <= min(short)]
@@ -155,7 +155,7 @@ def _with_runes(client: PoB2Client, conn: sqlite3.Connection, build_id: str, slo
 
     now = _state(client, build_id)
     weights, hit_matters = _weights("balanced", now, stage)
-    res = client.call("measure_changes", build_id=build_id, hit_matters=hit_matters, changes=[{"slot": slot, "raw": raw}, *[{"slot": slot, "raw": filled(n)} for n in names]])
+    res = client.call("measure_changes", build_id=build_id, drafting=True, hit_matters=hit_matters, changes=[{"slot": slot, "raw": raw}, *[{"slot": slot, "raw": filled(n)} for n in names]])
     plain, rows = res["results"][0], res["results"][1:]
 
     def rank(row: dict[str, Any]) -> tuple[float, float]:
@@ -169,7 +169,7 @@ def _with_runes(client: PoB2Client, conn: sqlite3.Connection, build_id: str, slo
 
 def _shown(row: dict[str, Any]) -> dict[str, Any]:
     return {
-        "damage": round(row["dps"], 1), "life": round(row["life"]), "energy_shield": round(row["energy_shield"]),
+        "damage": round(row.get("reported_dps", row["dps"]), 1), "life": round(row["life"]), "energy_shield": round(row["energy_shield"]),
         "physical_hit_survived": round(row["phys_max_hit"]), "resistances": {k: round(v) for k, v in row["resists"].items()},
     }  # fmt: skip
 
@@ -241,7 +241,7 @@ def equip_realistic_gear(
             options = _base_options(conn, "Quiver" if slot == "Weapon 2" else _SLOTS[slot], level, attributes, str(stats["character"].get("class_name")))
             changes = [{"slot": slot, "raw": _plain(conn, slot, b, level)} for b in options]
             weights, hit_matters = _weights("balanced", before, stage)
-            res = client.call("measure_changes", build_id=build_id, changes=changes, hit_matters=hit_matters) if options else None
+            res = client.call("measure_changes", build_id=build_id, drafting=True, changes=changes, hit_matters=hit_matters) if options else None
             ranked = sorted(zip(options, res["results"]), key=lambda p: -upgrades.score(p[1], res["baseline"], weights)) if res else []
             base = ranked[0][0] if ranked else None
         if not base:
@@ -253,7 +253,7 @@ def equip_realistic_gear(
     # 2. Mods, one slot after the other: first what is still missing, then what helps most.
     def worth(now: dict[str, Any]) -> dict[str, Any]:
         (dps_weight, ehp_weight), hit_matters = _weights("balanced", now, stage)
-        return {i["key"]: i for i in client.call("trade_weights", build_id=build_id, dps_weight=dps_weight, ehp_weight=ehp_weight, hit_matters=hit_matters)["items"]}
+        return {i["key"]: i for i in client.call("trade_weights", build_id=build_id, drafting=True, dps_weight=dps_weight, ehp_weight=ehp_weight, hit_matters=hit_matters)["items"]}
 
     measured: dict[str, Any] = {}
     valued_for: Any = None
@@ -395,6 +395,9 @@ def build_kinds(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
     """The kinds of every enabled active skill in the build (slam, banner, curse, spell...), the words a granted skill
     such as "Your placed Banners..." needs one of."""
     kinds: set[str] = set()
+    offense = stats.get("offense") or {}
+    if offense.get("poison_chance") or offense.get("poison_dps"):
+        kinds.add("applies_poison")
     for group in stats.get("skills") or []:
         if group.get("enabled") is False:
             continue
@@ -409,7 +412,9 @@ def build_kinds(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
 
 
 def _useless(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) -> bool:
-    """The passive grants a skill that only works off a kind of skill this build does not use."""
+    """Prefer passives whose prerequisites the current build can meet."""
+    if option.get("name") == "Lethal Venom" and "applies_poison" not in focus:
+        return True
     for line in (str(s) for s in option.get("stats") or []):
         granted = re.match(r"Grants Skill: (.+)", line.strip(), re.I)
         if granted and (needs := _needs(conn, granted.group(1).strip())) and not needs & focus:
@@ -544,7 +549,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
             stopped = "no_notable_within_reach"
             break
         weights, hit_matters = _weights(goal, now_state, stage)
-        res = client.call("measure_changes", build_id=build_id, changes=[{"nodes": r["path"]} for r in options], hit_matters=hit_matters)
+        res = client.call("measure_changes", build_id=build_id, drafting=True, changes=[{"nodes": r["path"]} for r in options], hit_matters=hit_matters)
         now_state = res["baseline"]
         now = upgrades.score(res["baseline"], res["baseline"], weights)
         for r, row in zip(options, res["results"]):

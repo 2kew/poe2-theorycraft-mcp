@@ -136,7 +136,7 @@ def _audit(**defense: Any) -> dict[str, Any]:
 
 def test_verdict_names_the_problem_in_plain_words() -> None:
     bad = _audit(phys_max_hit=900)
-    assert bad["verdict"] == "Risky for pinnacle bosses. Below the safe minimum: surviving big hits."
+    assert bad["verdict"] == "Risky for pinnacle bosses. Below the safe minimum: surviving ordinary hits."
     for text in (bad["verdict"], *(g["message"] for g in bad["gates"])):
         assert "ship" not in text and "gate" not in text and "pinnacle floor" not in text
 

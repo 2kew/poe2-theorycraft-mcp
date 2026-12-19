@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Y1m/RNwMMtfBsASCnEEPXLivp5wve9CJENlh2NGO7rg='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ReASgRP1mBgAqsOSiNUS7kQoDy7j95ubXbmEQhtcEYg='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 :root {
@@ -4259,8 +4259,11 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
 
   function renderDamageProfilesHtml(st) {
     const rows = getDamageProfiles(st);
-    if (!rows.length) return "";
-    return '<div class="subpanel"><h4>Damage Estimates</h4>' + rows.map(({ label, p }) => {
+    const audit = st.feel_audit?.dps || {};
+    const sustain = audit.sustained_summary ? '<div class="dmg-row"><strong>Resource check</strong> ' +
+      esc(audit.sustained_summary) + '<div class="dmg-meta">' + asList(audit.sustained_assumptions).map(esc).join(' ') + '</div></div>' : '';
+    if (!rows.length && !sustain) return "";
+    return '<div class="subpanel"><h4>Damage Estimates</h4>' + sustain + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
       return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +

@@ -756,19 +756,26 @@ local function _tc_leech_rate(out, res)
 	return rate or (_tc_num(out[res .. "LeechRateTotal"]) + _tc_num(out[res .. "OnHitRate"]))
 end
 
--- The share of a long fight the main skill can be kept up with the mana that comes back. A mana flask covers about a
--- third of the spending, so it is never below that (drafting._sustained and feel_audit use the same rule). In the
--- campaign packs die in a few uses, so it counts from level 45, as upgrades.runs_dry does.
-local function _tc_mana_share(out)
+-- In a long boss fight regeneration continues during pauses, while leech is earned only during attacks.
+-- Do not assume permanent flask charges. Campaign ranking still prioritises short bursts until level 45.
+local function _tc_mana_share(out, drafting)
 	if _tc_num(build.characterLevel, 1) < 45 then return 1 end
 	-- A minion or totem pays when it is summoned or placed, not for each of its hits: PoB2's speed is theirs, not yours.
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local flags = env and env.player and env.player.mainSkill and env.player.mainSkill.skillFlags or {}
 	if flags.minion or flags.totem then return 1 end
-	local spend = _tc_num(out.ManaCost) * _tc_num(out.Speed) + _tc_cost_per_s(out, "Mana")
-	if spend <= 0 then return 1 end
-	local income = _tc_num(out.ManaRegenRecovery) + _tc_leech_rate(out, "Mana")
-	return math.min(1, math.max(1 / 3, income / spend + 1 / 3))
+	local function share(resource, regen)
+		local spend = _tc_num(out[resource .. "Cost"]) * _tc_num(out.Speed) + _tc_cost_per_s(out, resource)
+		if spend <= 0 then return 1 end
+		local leech = _tc_leech_rate(out, resource)
+		-- An unfinished character lacks its final recovery gear. Give burst damage a
+		-- one-third weight only while choosing equipment and paths, never in reported DPS.
+		if drafting then return math.min(1, math.max(0, (_tc_num(regen) + leech) / spend) + 1/3) end
+		local net = spend - leech
+		if net <= 0 then return 1 end
+		return math.min(1, math.max(0, _tc_num(regen) / net))
+	end
+	return math.min(share("Mana", out.ManaRegenRecovery), share("Life", out.NetLifeRegen or out.LifeRegenRecovery))
 end
 
 -- PoB2 measures the main skill with its own weapon set, but auras and Spirit with the selected one. When they differ,
@@ -1041,6 +1048,7 @@ local function _tc_collect_stats_table()
 			include_in_full_dps = grp.includeInFullDPS == true,
 			slot = grp.slot,
 			weapon_set = not build.skillsTab:IsSocketGroupInAllWeaponSets(grp) and build.skillsTab:GetSocketGroupWeaponSet(grp) or nil,
+			effective_weapon_set = build.itemsTab.activeItemSet.weaponSet,
 			is_main = (idx == build.mainSocketGroup),
 			main_active_skill = grp.mainActiveSkill or 1,
 			gems = g_list,
@@ -1285,6 +1293,7 @@ local function _tc_collect_stats_table()
 			bleed_dps = _tc_num(dps_out.BleedDPS),
 			ignite_dps = _tc_num(dps_out.IgniteDPS),
 			poison_dps = _tc_num(dps_out.PoisonDPS),
+			poison_chance = _tc_num(dps_out.PoisonChance),
 			shock_chance_on_hit = _tc_hand_stat(out, "ShockChanceOnHit"),
 			ignite_chance_on_hit = _tc_hand_stat(out, "IgniteChanceOnHit"),
 			freeze_chance_on_hit = _tc_hand_stat(out, "FreezeChanceOnHit"),
@@ -3037,7 +3046,7 @@ local _tc_query_mods, _tc_trade_helpers
 
 -- Damage and effective HP of one calculator result, as the rankings use them.
 -- With `hit_matters`, toughness also counts the biggest physical hit survived: evasion raises effective HP but not that.
-local function _tc_rank_metric(hit_matters)
+local function _tc_rank_metric(hit_matters, drafting)
 	local main_group = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
 	local main_in_full = main_group and main_group.includeInFullDPS
 	local average = _tc_shows_average()
@@ -3045,7 +3054,7 @@ local function _tc_rank_metric(hit_matters)
 		-- Damage a skill cannot pay for is not dealt: mana regeneration and leech count when the main skill runs dry.
 		-- Only the main skill's own share is scaled; `out` holds its costs, not those of the other ticked groups.
 		local main = _tc_combined_dps(out)
-		local share = _tc_mana_share(out)
+		local share = _tc_mana_share(out, drafting)
 		local dps = main * share
 		local full = _tc_full_dps(out)
 		if full > 0 and not average then
@@ -3068,7 +3077,8 @@ function tc_measure_changes(payload_json)
 	_tc_flush()
 	local calc_func = build.calcsTab:GetMiscCalculator()
 	local first_hit_nodes = _tc_first_hit_passives(build.calcsTab.mainOutput or {})
-	local metric = _tc_rank_metric(args.hit_matters)
+	local metric = _tc_rank_metric(args.hit_matters, args.drafting)
+	local reported = args.drafting and _tc_rank_metric(args.hit_matters)
 
 	local function row(override)
 		override.removeNodes = first_hit_nodes
@@ -3080,6 +3090,7 @@ function tc_measure_changes(payload_json)
 			if short > 0 then unmet[attr] = short end
 		end
 		return {
+			reported_dps = reported and reported(out) or nil,
 			dps = dps, ehp = ehp < math.huge and ehp or 0, phys_max_hit = _tc_num(out.PhysicalMaximumHitTaken),
 			life = _tc_num(out.Life), energy_shield = _tc_num(out.EnergyShield), spirit = _tc_num(out.SpiritUnreserved),
 			resists = { Fire = _tc_num(out.FireResist), Cold = _tc_num(out.ColdResist), Lightning = _tc_num(out.LightningResist), Chaos = _tc_num(out.ChaosResist) },
@@ -3146,7 +3157,7 @@ function tc_trade_weights(payload_json)
 		return calc_func(override, true)
 	end
 	local base_out = calc({})
-	local metric = _tc_rank_metric(args.hit_matters)
+	local metric = _tc_rank_metric(args.hit_matters, args.drafting)
 	local base_dps, base_ehp = metric(base_out)
 
 	local function score(out)

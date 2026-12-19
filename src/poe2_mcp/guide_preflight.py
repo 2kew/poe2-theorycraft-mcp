@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from poe2_mcp import keywords, privacy, profiles
+from poe2_mcp import db, draft_preferences, keywords, privacy, profiles
 from poe2_mcp.feel_audit import STAGE_TARGETS, STAGE_TYPES, resolve_stage_type
 from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_codec import check_build_xml, decode_pob_code, strip_identifiers
@@ -128,6 +128,7 @@ def guide_template(kind: str = "leveling") -> dict[str, Any]:
         "title": f"{PLACEHOLDER} descriptive guide title>",
         "core_mechanic": f"{PLACEHOLDER} 1-2 sentences on the pack-clear and boss loop>",
         "base_class": f"{PLACEHOLDER} class from get_class_overview>",
+        "requested_weapon": "",
         "ascendancy": f"{PLACEHOLDER} ascendancy from get_class_overview>",
         "overview": "",
         "how_to_play": {
@@ -1058,9 +1059,32 @@ def check_finished(spec: BuildGuideSpec) -> list[Finding]:
 def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
     """Run every check against a hydrated spec. Reads only; a pobb.in link in pob_code is not fetched."""
     out = [*check_authored_fields(spec), *check_finished(spec)]
+    weapon = ""
+    if spec.requested_weapon.strip():
+        try:
+            weapon = draft_preferences.resolve_weapon(spec.requested_weapon, db.weapon_class)
+        except ValueError as exc:
+            out.append(finding("error", "unknown_requested_weapon", "requested_weapon", str(exc)))
     sibling: list[Finding] = []
     for i, st in enumerate(spec.stages):
         base = f"stages[{i}]"
+        stats = st.live_stats or {}
+        actual = (stats.get("character") or {}).get("class_name")
+        if actual and str(actual).casefold() != spec.base_class.strip().casefold():
+            out.append(finding("error", "wrong_player_class", base + ".build_id",
+                               f"The build is a {actual}. This guide asks for {spec.base_class}. Redraft with that class."))
+        if weapon and "equipment" in stats:
+            main = next((g for g in stats.get("skills") or [] if g.get("is_main")), {})
+            active_set = str(main.get("effective_weapon_set") or main.get("weapon_set") or 1)
+            slot = {"1": "Weapon 1", "2": "Weapon 1 Swap", "3": "Weapon 1 Set 3"}.get(active_set)
+            if not slot:
+                out.append(finding("error", "unknown_weapon_set", base + ".build_id", "Check the active weapon set in PoB2."))
+                slot = "Unknown weapon set"
+            equipped = ((stats.get("equipment") or {}).get(slot) or {}).get("type")
+            if (equipped or "None") != weapon:
+                out.append(finding("error", "wrong_player_weapon", base + ".build_id",
+                                   f"The player asked for {weapon}, but {slot} has {equipped or 'no weapon'}. "
+                                   "Use the requested weapon when ranking skills and drafting every stage."))
         if not st.damage_profiles:
             modeled = has_modeled_dps((st.live_stats or {}).get("offense"))
             out.append(

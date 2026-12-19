@@ -26,9 +26,9 @@ DATAMINE_DIR: Path = Path(
     os.environ.get("POE2_DATAMINE_DIR", str(DATA_DIR / "datamine"))
 ).resolve()
 DB_PATH: Path = Path(os.environ.get("POE2_DB_PATH", str(DATA_DIR / "poe2.db"))).resolve()
-LEDGER_PATH: Path = Path(
+LEDGER_PATH: Path = Path(os.path.abspath(
     os.environ.get("POE2_LEDGER_PATH", str(DATA_DIR / "mechanics_ledger.json"))
-).resolve()
+))
 GUIDES_DIR: Path = Path(os.environ.get("POE2_GUIDES_DIR", str(WORKSPACE_ROOT / "guides"))).resolve()
 AGENT_PLAYBOOK_PATH: Path = WORKSPACE_ROOT / "AGENT_PLAYBOOK.md"
 DEFAULT_USER_POB2_BUILDS_DIR: Path = (

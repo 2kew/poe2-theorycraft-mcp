@@ -787,6 +787,65 @@ def _check_mechanics(
         )
 
 
+def _check_setup(report: _Report, spec: Any, stage: Any, path: str) -> None:
+    """Compare player-facing claims with the current stage, including the pre-curse measurement."""
+    stats = _dict(getattr(stage, "live_stats", None))
+    check = _dict(stats.get("curse_check"))
+    profiles = _dict(getattr(stage, "damage_profiles", None))
+    ordinary = _dict(profiles.get("ordinary"))
+    value = _number(ordinary.get("dps"))
+    before, after = _number(check.get("without_curses")), _number(check.get("with_curses"))
+    names = ", ".join(map(str, check.get("curses") or []))
+    boss_steps = _rotation_steps(spec, "bossing", stage)
+    if check.get("unverified"):
+        report.add("warning", "curse_unverified", path, _text(check["unverified"]))
+    elif before is not None and after and after > before * 1.01:
+        if value and value > before + max(0.51, before * 0.01):
+            report.add("error", "ordinary_includes_curse", f"{path}.damage_profiles.ordinary.dps",
+                       f"{value:,.0f} DPS exceeds the ordinary value without {names}. PoB2 measured {before:.1f} before casting it. "
+                       "Use the pre-curse value for ordinary and describe the curse window under buffed.")
+        for curse in check.get("curses") or []:
+            if not any(str(curse).casefold() in s.text.casefold() for s in boss_steps):
+                report.add("warning", "curse_missing_from_rotation", f"{path}.mechanic_upkeep",
+                           f"PoB2 counts {curse}. Explain how to apply it and when to refresh it on bosses.")
+
+    skills = getattr(stage, "skills", None) or []
+    equipped = {_active_gem(s).lower() for s in skills}
+    if "mana remnants" in equipped:
+        for i, skill in enumerate(skills):
+            supports = getattr(skill, "gems", [])[1:]
+            if any(re.fullmatch(r"Controlled Destruction(?: [IVX]+)?", str(g), re.I) for g in supports):
+                report.add("warning", "critical_refill_blocked", f"{path}.skills[{i}]",
+                           f"Controlled Destruction prevents {_active_gem(skill)} from critting. Mana Remnants can still "
+                           "trigger on kills of enemies with elemental ailments or qualifying crits from another skill. "
+                           "Explain how to pay for attacks or casts on an isolated boss.")
+
+    offense = _dict(stats.get("offense"))
+    if offense.get("main_skill_name") == "Cobra Lash":
+        if offense.get("poison_chance") == 0 and not offense.get("poison_dps"):
+            report.add("warning", "poison_source_unverified", path,
+                       "Cobra Lash replaces an existing Poison. PoB2 shows no chance to Poison with the main hit. "
+                       "Name a separate source before counting Necrotic Poison or spending points on Lethal Venom.")
+        mapping = _rotation_steps(spec, "mapping", stage)
+        if not any(re.search(r"\b(?:stealth|bloodstalker)\b", s.text, re.I) for s in mapping):
+            report.add("warning", "chain_requires_stealth", path,
+                       "Cobra Lash chains when thrown from Stealth. Explain how to enter Stealth or plan for single targets.")
+
+    if "apocalypse" in equipped:
+        steps = _rotation_steps(spec, "mapping", stage) + boss_steps
+        mentions = [s for s in steps if re.search(r"\bApocalypse\b", s.text, re.I)]
+        action = re.compile(r"\b(?:activate|press|cast|use|pop|trigger manually|turn on)\b", re.I)
+        denied = re.compile(r"\b(?:nothing to press|no button|no need to (?:press|cast|activate)|works on its own|(?:don't|do not) (?:press|cast|activate))\b", re.I)
+        activation = any(action.search(s.text) and not denied.search(s.text) for s in mentions)
+        glory = any("glory" in s.text.lower() for s in steps)
+        automatic = any(denied.search(s.text) or re.search(
+            r"\bApocalypse (?:itself )?(?:automatically |(?:triggers|activates|casts) (?:automatically|on its own))", s.text, re.I
+        ) for s in mentions)
+        if automatic or not (activation and glory):
+            report.add("error" if automatic else "warning", "glory_activation_missing", f"{path}.skills",
+                       "Build 100 Glory with elemental hits and activate Apocalypse. Only the disasters during the buff trigger automatically.")
+
+
 def _check_stage_rotation(report: _Report, spec: Any, stage: Any, path: str) -> None:
     all_steps = [s for phase in ("mapping", "bossing") for s in _rotation_steps(spec, phase, stage)]
     if not all_steps:
@@ -814,7 +873,7 @@ def _check_stage_rotation(report: _Report, spec: Any, stage: Any, path: str) -> 
                 f"The {phase} rotation uses {len(used)} different buttons in '{stage.label}': {', '.join(sorted(used))}. Mark the optional ones.",
             )
     note = _text(_dict(_dict(_dict(getattr(stage, "feel_audit", None)).get("scores")).get("button_comfort")).get("note"))
-    claimed = re.match(r"(\d+) active button", note)
+    claimed = re.match(r"(\d+) (?:active )?button", note)
     if claimed and most > int(claimed.group(1)):
         report.add(
             "warning", "comfort_button_mismatch", f"{path}.feel_audit.scores.button_comfort",
@@ -896,6 +955,7 @@ def validate_rotations(spec: Any) -> list[dict[str, str]]:
         _check_usage_limits(report, stage, path, strict)
         _check_mechanics(report, spec, stage, path, profiles, strict, inputs)
         _check_stage_rotation(report, spec, stage, path)
+        _check_setup(report, spec, stage, path)
         offense = _dict(_dict(getattr(stage, "live_stats", None)).get("offense"))
         rows, full, combined = _summed_rows(offense), _number(offense.get("full_dps")) or 0.0, _number(offense.get("combined_dps")) or 0.0
         if not profiles and len(rows) > 1 and full > combined * 1.05 and not offense.get("minion"):

@@ -748,7 +748,8 @@ def test_feel_audit_counts_life_costs() -> None:
         return next(g for g in res["gates"] if g["category"] == "Life Sustain")
 
     assert gate(1300)["status"] == "PASS"
-    assert gate(900)["status"] == "WARN"
+    # 900 leeched while attacking cannot fund 1,200 spent per second with no passive regeneration.
+    assert gate(900)["status"] == "FAIL"
 
 
 def test_editing_replies_stay_small_and_usable(pob: PoB2Client) -> None:
@@ -1069,12 +1070,13 @@ def test_a_slow_life_drain_costs_less_than_a_fast_one() -> None:
         stats = {
             "character": {"level": 70},
             "offense": {"combined_dps": 20000, "speed": 3.5, "life_cost": life_cost, "mana_cost": 0},
-            "defense": {"life": 1800, "life_unreserved": 1800, "mana_unreserved": 600},
+            # Keep some passive recovery so this measures drain speed independently of the zero-uptime failure.
+            "defense": {"life": 1800, "life_unreserved": 1800, "mana_unreserved": 600, "net_life_regen": 1},
         }
         res = feel_audit.audit_build_feel(stats, stage_type="early_maps")
         gate = next(g for g in res["gates"] if g["category"] == "Life Sustain")
         assert gate["status"] == "WARN"
         return res["scores"]["sustain"]["score"]
 
-    # 3 Life a cast at 3.5 casts a second empties 1,800 Life in about 170 s; 60 a cast in about 9 s.
+    # 3 Life a cast at 3.5 casts a second empties 1,800 Life in about 189 s. At 60 a cast it lasts about 9 s.
     assert sustain(3) - sustain(60) >= 1.4

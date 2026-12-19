@@ -24,6 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from poe2_mcp import db, draft_preferences
 from poe2_mcp.config import DB_PATH, POB2_SRC_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec, LevelingStep, ProgressionStageSpec, SkillGroupSpec
 from poe2_mcp.pob_codec import decode_pob_code
@@ -538,6 +539,7 @@ def _snapshot_from_live(live: dict[str, Any]) -> _Snapshot | None:
 class _Validator:
     def __init__(self, data: _GameData) -> None:
         self.data = data
+        self.requested_weapon = ""
         self.findings: list[Finding] = []
 
     def add(self, severity: str, code: str, path: str, message: str) -> None:
@@ -1001,6 +1003,10 @@ class _Validator:
         for i, name in enumerate(getattr(step, "gear_bases", None) or []):
             path = f"{at}.gear_bases[{i}]"
             base = self.data.base_in(str(name))
+            held = self.data.weapon_classes.get(base[0].lower()) if base else None
+            if self.requested_weapon and held and held != self.requested_weapon:
+                self.add("error", "wrong_player_weapon", path,
+                         f"{base[0]} is a {held}. Use a {self.requested_weapon} from the start of this step.")
             if base is None:
                 if self.data.bases:
                     self.add("warning", "base_unknown", path, f"'{name}' is not a known base type, so it was not checked.")
@@ -1096,6 +1102,11 @@ def validate_progression(
     """
     data = _game_data(Path(db_path or DB_PATH), Path(pob_src_dir or POB2_SRC_DIR))
     check = _Validator(data)
+    if getattr(spec, "requested_weapon", ""):
+        try:
+            check.requested_weapon = draft_preferences.resolve_weapon(spec.requested_weapon, db.weapon_class)
+        except ValueError as exc:
+            check.add("error", "unknown_requested_weapon", "requested_weapon", str(exc))
     missing = [
         label
         for label, present in (

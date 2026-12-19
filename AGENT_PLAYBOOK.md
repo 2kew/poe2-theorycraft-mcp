@@ -1,6 +1,10 @@
 # PoE2 Theorycrafting Agent Playbook (Patch 1.0.0+)
 
-Call `start_here(task)` first. It gives the questions to ask, the defaults and the steps for a leveling guide, an endgame guide, improving a character or changing a build. This file has the details.
+Call `start_here` first with the task and any class, weapon, skill or style the player already chose. Carry the returned preferences into ranking, every draft and the guide. A Shadow dagger player wants a Shadow wielding a Dagger. For a big hammer that clears the screen, pass `weapon_type="Two Hand Mace"` and `playstyle="clear"`. Compare how several skills reach packs. Explain what starts a chain and what happens on a lone boss. Respect a named skill even if another ranks higher. When the player leaves the choice open, compare different ways to play from the shortlist.
+
+Keep exports local. Use `install_to_game=true` only on an explicit request to install. Keep hypotheses in the guide. To persist a finding the player asked to save, pass `confirm_write=true`.
+
+Separate uninterrupted damage from what the player can afford to keep casting. Check the mana and life budgets, leech and shield recovery. For a curse, use the measured pre-curse number as ordinary damage and describe when to reapply it. Verify which button consumes Glory and which skills can actually trigger refills.
 
 **Do not wait for the player to notice what is missing.** Most players do not know that a build needs an anoint, that a buff has to be kept up while mapping, or that a damage number leaves something out. Every check below exists because an experienced player once had to point it out.
 

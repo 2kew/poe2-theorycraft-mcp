@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from poe2_mcp import db, draft_preferences
+
 # Asked together, in one message, and only when the player has not said it. Without an answer the default is used and named.
 _QUESTIONS: dict[str, dict[str, str]] = {
     "experience": {
@@ -32,11 +34,23 @@ _QUESTIONS: dict[str, dict[str, str]] = {
     },
 }
 
+_PREFERENCES = (
+    "Keep the player's class, weapon and signature skill through ranking, drafting and upgrades. Pass the weapon to both "
+    "rank_main_skills and every draft_stage. For a locked skill that unlocks later, give a compatible starter and the switch level. "
+    "If a combination cannot work, explain the conflict before suggesting a change. For a vague idea compare at least two "
+    "different ways to play it. When the player leaves everything open, compare different classes and weapon families."
+)
+
 _GUIDE_FINISH = [
+    "Carry the requested weapon into the guide. Compare sustained damage, full-shield hit limits and recovery after a hit. "
+    "For clear, explain the first kill and how damage reaches other monsters. Test area and coverage links separately from boss links.",
+    "Measure ordinary damage with manual curses off. For a buffed figure give the button and uptime. "
+    "Check which skill can trigger each refill and whether Glory enables a button or an automatic effect.",
     "Fill in get_guide_template. `how_to_play` needs what to press while mapping and on bosses, and every short buff that has to be kept up, with the reason. Auras that stay on are not a step.",
     "Say in `weapon_set` which weapon set each skill uses. List what keeps the damage conditions up in `mechanic_upkeep`.",
     "Run validate_build_guide until `ok` is true, then work through the `improve_before_publishing` list in its reply. Each entry is something an experienced player would notice: a weak item, a missing anoint, an empty slot.",
-    "publish_build_guide, then save_in_game_build_file so the passive tree can be followed inside the game.",
+    "publish_build_guide locally. For downloadable trees use save_in_game_build_file with its local default. "
+    "Only install into the game or write to the mechanics ledger when the player explicitly asks.",
 ]
 
 _DAMAGE_STEP = (
@@ -49,9 +63,10 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
         "for": "\"I'm new\", \"how do I level\", \"a build for the campaign\"",
         "questions": ["experience", "style"],
         "steps": [
+            _PREFERENCES,
             "get_patch_info, then get_class_overview for the class and its ascendancies. Run rank_main_skills at level 14 and again at about level 55, and choose a main skill that is fun and in the upper half. One skill may carry the early levels and another the rest.",
             "draft_stage with price=\"cheap\" for each part of the way, from low to high: level 15 (class_name), then 32, 60 and 72, each with from_build_id of the one before and the ascendancy. Each call returns a finished build and a filled-in `guide_stage`.",
-            "A stage graded D cannot be published. Draft it again with another main skill; do not give up and do not publish fewer stages. Read `still_to_fix` and `not_good_yet` on the others and fix what is cheap.",
+            "A stage graded D cannot be published. Fix gear, supports and defenses first. Keep the requested skill, class and weapon. Only change a skill the player left open. Read `still_to_fix` and `not_good_yet` on the others and fix what is cheap.",
             _DAMAGE_STEP,
             "Split the drafted `leveling_steps` into two to four per campaign stage: at which level to pick which gem, what to socket, which passives next, what to buy from vendors. Set gem_levels and gear_bases to what the player has at the START of the step, so level requirements are checked.",
             *_GUIDE_FINISH,
@@ -61,6 +76,7 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
         "for": "\"make me an OP / endgame / boss build\"",
         "questions": ["style", "budget"],
         "steps": [
+            _PREFERENCES,
             "get_patch_info, then rank_main_skills at level 85, and suggest_pivots, find_synergies and find_scaling_stacks for the class. draft_stage two or three ideas at level 85 and compare their grade, damage and toughness before choosing one.",
             "Make a ladder, not one perfect build, with draft_stage: level 75 price cheap (early_maps), level 88 price medium (endgame), level 95 price expensive (pinnacle). For a player with little currency use price cheap at 75 and 88 and medium at 95. Give the ascendancy from the first stage on. Use from_build_id for the second and third. Each returns a finished build and a filled-in `guide_stage`.",
             "Then improve each stage beyond the draft: keystones and jewel sockets (optimize_passives), jewels, uniques that fit (rank_uniques_for_slot), and a second skill if the build needs one for bosses.",
@@ -100,17 +116,31 @@ QUALITY_BAR = [
 ]
 
 
-def start_here(task: str) -> dict[str, Any]:
+def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "") -> dict[str, Any]:
     key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
     if key not in WORKFLOWS:
         return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": "Call start_here again with one of these."}
     flow = WORKFLOWS[key]
+    playstyle = draft_preferences.resolve_playstyle(playstyle)
+    weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""
+    constraints = {k: v for k, v in (("class_name", class_name.strip()), ("weapon_type", weapon)) if v}
+    draft = {**constraints, **({"main_skill": main_skill.strip()} if main_skill.strip() else {})}
+    rank = {**constraints, **({"playstyle": playstyle} if playstyle else {})}
+    hints = {
+        "rank_main_skills": rank, "draft_stage": draft,
+        "guide": {"requested_weapon": weapon} if weapon else {},
+        "compare": {
+            "clear": "Compare coverage, time to first kill, movement and a chain or explosion source. Single-target DPS cannot establish screen coverage.",
+            "boss": "Compare sustainable damage against the same boss, setup time, missed hits and recovery while dodging.",
+        }.get(playstyle, "Compare damage the character can keep up, survival and coverage at the same cost."),
+    }
     return {
         "task": key,
         "ask_once": {
             "how": "Ask only what the player has not said yet, all in one message. If they do not answer or do not know, use the default, say so, and go on.",
-            "questions": [_QUESTIONS[q] for q in flow["questions"]],
+            "questions": [_QUESTIONS[q] for q in flow["questions"] if q != "style" or not (rank or draft)],
         },
+        "preferences": hints,
         "steps": [f"{n}. {step}" for n, step in enumerate(flow["steps"], 1)],
         "quality_bar": QUALITY_BAR,
         "more": "The resource poe2://playbook has the details and the pitfalls.",

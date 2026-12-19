@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from poe2_mcp import damage_coverage, privacy
+from poe2_mcp.condition_checks import measure_curses
 from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
 from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
 from poe2_mcp.guide_preflight import (
@@ -4494,8 +4495,11 @@ __EXTRA_CSS__
 
   function renderDamageProfilesHtml(st) {
     const rows = getDamageProfiles(st);
-    if (!rows.length) return "";
-    return '<div class="subpanel"><h4>Damage Estimates</h4>' + rows.map(({ label, p }) => {
+    const audit = st.feel_audit?.dps || {};
+    const sustain = audit.sustained_summary ? '<div class="dmg-row"><strong>Resource check</strong> ' +
+      esc(audit.sustained_summary) + '<div class="dmg-meta">' + asList(audit.sustained_assumptions).map(esc).join(' ') + '</div></div>' : '';
+    if (!rows.length && !sustain) return "";
+    return '<div class="subpanel"><h4>Damage Estimates</h4>' + sustain + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
       return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
@@ -5648,6 +5652,11 @@ def _md_gap_status(gap: dict[str, Any], profiles: dict[str, Any]) -> str:
 
 def _damage_markdown(st: Any) -> list[str]:
     """Labeled damage profiles, or the nonzero PoB2 metrics by name when none were authored."""
+    audit = (getattr(st, "feel_audit", None) or {}).get("dps") or {}
+    resource = []
+    if audit.get("sustained_summary"):
+        resource.append("- **Resource check** " + _md_text(audit["sustained_summary"]))
+        resource.extend("  - " + _md_text(note) for note in audit.get("sustained_assumptions") or [])
     profiles = [(k, st.damage_profiles[k]) for k in DAMAGE_PROFILE_KEYS if st.damage_profiles.get(k)]
     if profiles:
         lines = ["- **Damage Estimates:**"]
@@ -5660,7 +5669,7 @@ def _damage_markdown(st: Any) -> list[str]:
             if assumes := _md_text(p.get("assumptions")):
                 lines.append(f"    - Assumes: {assumes}")
             lines.append(f"    - Method: {_md_text(p.get('method')) or 'not stated'}")
-        return lines
+        return lines + resource
     off = (st.live_stats or {}).get("offense", {})
     metrics = [
         f"{label} `{off[key]:,.1f}`"
@@ -5673,7 +5682,7 @@ def _damage_markdown(st: Any) -> list[str]:
         )
         if is_valid_dps(off.get(key))
     ]
-    return [f"- **PoB2 Damage Metrics:** {' | '.join(metrics) if metrics else 'not modeled'}"]
+    return [f"- **PoB2 Damage Metrics:** {' | '.join(metrics) if metrics else 'not modeled'}", *resource]
 
 
 def _step_scope(step: dict[str, Any]) -> list[str]:
@@ -6094,6 +6103,8 @@ def _shown_stats(stats: dict[str, Any]) -> dict[str, Any]:
 
 def _measured_stats(client: PoB2Client, build_id: str, stats: dict[str, Any]) -> dict[str, Any]:
     shown = _shown_stats(stats)
+    if check := measure_curses(client, build_id, stats):
+        shown["curse_check"] = check
     shown["warnings"] = [*(shown["warnings"] or []), *other_set_warnings(client, build_id, stats)]
     return {**shown, "damage_not_counted": damage_coverage.for_build(client, build_id)}
 
@@ -6184,22 +6195,18 @@ def _hydrate_guide(
                 sk.spirit_cost = float(measured)
         if st.live_stats and (refreshed or not st.feel_audit):
             kwargs: dict[str, Any] = {}
-            if st.feel_audit:
-                kwargs["clear_tags"] = st.feel_audit.get("clear_tags")
-                if st.scenarios.get("boss_sustained"):
-                    bs = st.scenarios["boss_sustained"]
-                    kwargs["boss_stats"] = {
-                        "character": st.live_stats.get("character", {}),
-                        "offense": bs,
-                        "defense": bs.get("defense", st.live_stats.get("defense", {})),
-                        "warnings": st.live_stats.get("warnings", []),
-                    }
+            # Authored scenarios and old scorecards are for display. They cannot override
+            # measured costs, recovery, skill tags or damage in the published grade.
             rotation = (st.damage_profiles or {}).get("rotation") or {}
             ordinary = (st.damage_profiles or {}).get("ordinary") or {}
             if is_valid_dps(rotation.get("dps")):
                 kwargs["guide_dps"] = (float(rotation["dps"]), "DPS over the whole rotation")
             elif is_valid_dps(ordinary.get("dps")):
-                kwargs["guide_dps"] = (float(ordinary["dps"]), "Ordinary DPS")
+                kwargs["ordinary_dps"] = float(ordinary["dps"])
+            else:
+                before_curse = (st.live_stats.get("curse_check") or {}).get("without_curses")
+                if before_curse is not None:
+                    kwargs["ordinary_dps"] = float(before_curse)
             buttons = _rotation_buttons(spec, st)
             if buttons:
                 kwargs["active_buttons"] = buttons

@@ -212,8 +212,9 @@ def test_stage_skill_gaps_and_stage_cues() -> None:
     assert "stage_skill_not_in_rotation" in _codes(_guide(_comet_stage(), how_to_play={"mapping": "Comet", "bossing": "Comet"}))
 
 
-def test_comfort_score_is_compared_with_the_rotation() -> None:
-    stage = _comet_stage(feel_audit={"scores": {"button_comfort": {"note": "1 active button(s), Speed 0.69/s"}}})
+@pytest.mark.parametrize("note", ["1 active button(s), Speed 0.69/s", "1 button to press, 0.69 uses per second"])
+def test_comfort_score_is_compared_with_the_rotation(note) -> None:
+    stage = _comet_stage(feel_audit={"scores": {"button_comfort": {"note": note}}})
     assert _codes(_guide(stage)) == {"comfort_button_mismatch"}
     steps = [{"skill": "Comet", "detail": "Drop it."}, {"skill": "Living Bomb", "detail": "Fire Infusion.", "optional": True}]
     assert _codes(_guide(stage, how_to_play={"mapping": steps, "bossing": steps})) == set()

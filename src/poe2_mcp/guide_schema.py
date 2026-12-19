@@ -117,6 +117,7 @@ class BuildGuideSpec(BaseModel):
     core_mechanic: str = ""
     patch: str = "1.0.0"
     base_class: str
+    requested_weapon: str = ""  # Only set for a player who wants this weapon throughout.
     ascendancy: str
     endgame_pivot_ascendancy: str | None = None
     budget: str = ""  # blank shows as "not stated"

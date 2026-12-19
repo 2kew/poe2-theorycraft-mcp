@@ -239,7 +239,7 @@ def build_poe2_build_planner_dict(
 def save_poe2_build_file(
     spec: BuildGuideSpec,
     stage_index: int = -1,
-    install_to_game: bool = True,
+    install_to_game: bool = False,
     out_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:

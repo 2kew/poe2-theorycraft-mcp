@@ -13,8 +13,9 @@ import sqlite3
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation, safety, upgrades
+from poe2_mcp import damage_coverage, db, draft_preferences, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation, safety, upgrades
 from poe2_mcp.pob_client import PoB2Client
+from poe2_mcp.condition_checks import measure_curses, prepare_draft
 
 _SUPPORT_SOCKETS = {"campaign_early": 2, "campaign_late": 3, "early_maps": 4, "endgame": 5, "pinnacle": 5}
 _LABELS = {"campaign_early": "Early campaign", "campaign_late": "Late campaign", "early_maps": "First maps", "endgame": "Endgame", "pinnacle": "Best gear"}
@@ -116,8 +117,14 @@ def _read_skill(conn: sqlite3.Connection, name: str, level: int) -> dict[str, An
         "SELECT name, weapon_types, gem_type, availability, tags_json FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' ORDER BY unique_triggered, availability = 'retired_or_unavailable' LIMIT 1",
         (name.strip().lower(),),
     ).fetchone()
+    asked = name
     if row is None:
-        raise ValueError(f"'{name}' is not a skill gem. Find one with search_gems.")
+        names = [r[0] for r in conn.execute("SELECT name FROM gems WHERE gem_type != 'Support' AND unique_triggered = 0 ORDER BY availability != 'craftable', name")]
+        close = draft_preferences.closest_skill_names(name, names)
+        if len(close) != 1:
+            hint = f" Did you mean: {', '.join(close)}?" if close else ""
+            raise ValueError(f"'{name}' is not a skill gem.{hint} Find one with search_gems.")
+        return {**_read_skill(conn, close[0], level), "asked_as": asked}
     if row["availability"] != "craftable":
         holder = conn.execute("SELECT name FROM bases WHERE implicit LIKE ? ORDER BY req_level LIMIT 1", (f"%Grants Skill:%{row['name']}%",)).fetchone()
         if holder:
@@ -143,7 +150,7 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
     """Give the main skill a weapon it can use. Spells get a wand and a focus."""
     kinds = skill["weapon_types"]
     if weapon_type:
-        wanted = db.weapon_class(weapon_type)
+        wanted = draft_preferences.resolve_weapon(weapon_type, db.weapon_class)
         if kinds and wanted not in kinds:
             raise ValueError(f"{skill['name']} cannot be used with a {wanted}. It works with: {', '.join(kinds)}.")
         if wanted == "Trap" and not kinds:
@@ -279,19 +286,12 @@ def _support_usable(name: str, level: int) -> bool:
     return need is None or need <= level
 
 
-def _sustained(dps: float, spend: float, income: float) -> float:
-    """Damage over a long fight, from the mana spent per second. A mana flask covers about a third of the spending, so
-    the skill is never graded below that."""
-    return dps * min(1.0, max(1 / 3, income / spend + 1 / 3)) if spend > 0 else dps
-
-
 def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, index: int, skill: str, supports: list[str], level: int) -> str | None:
     """Swap one support if that gives more damage over a whole fight."""
     stats = client.call("get_stats", build_id=build_id)["stats"]
     if not supports or not upgrades.runs_dry(stats):
         return None
-    cost, rate, income, _ = upgrades.mana_use(stats)
-    now = _sustained(float(stats["offense"].get("combined_dps") or 0), upgrades.mana_spend(stats), income)
+    now = float(stats["offense"].get("kept_up_dps", stats["offense"].get("combined_dps")) or 0)
     tier = optimizer.resolve_support_tier_cap(None, profiles.campaign_state(level)[0] if level < 65 else None)
     removals = client.call("eval_supports", build_id=build_id, group_index=index, candidates=[], measure_removals=True)["removals"]
     weakest = max(removals, key=lambda r: float(r.get("delta_combined_dps") or 0))
@@ -304,12 +304,9 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
     rows = [r for r in rows if float(r.get("delta_life_cost") or 0) < 1]  # paying with Life instead is not a solution for a player who dies
     if not rows:
         return None
-    def spend(r: dict[str, Any]) -> float:
-        # Per use times uses per second, plus what holding a channelled skill drains.
-        return float(r.get("mana_cost") or 0) * rate + float(r.get("mana_cost_per_s") or 0)
-
-    best = max(rows, key=lambda r: _sustained(float(r["combined_dps"]), spend(r), income))
-    if _sustained(float(best["combined_dps"]), spend(best), income) < 1.1 * now:
+    # The worker measures each candidate at its own speed, costs and leech rate.
+    best = max(rows, key=lambda r: float(r.get("kept_up_dps") or 0))
+    if float(best.get("kept_up_dps") or 0) <= 1.1 * now:
         return None
     supports[supports.index(next(s for s in supports if s.lower() == weakest["name"].lower()))] = best["name"]
     _set_skill(client, build_id, index, [skill, *supports], level)
@@ -701,6 +698,12 @@ def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main
             mapping.append({"skill": name, "detail": f"Use it until {guide_stage['skills'][0]['gems'][0]} is available.", "stages": where})
         else:
             mapping.append({"skill": name, "detail": "Optional: use it when it helps.", "stages": where, "optional": True})
+    if guide_stage["skills"] and guide_stage["skills"][0]["gems"][0] == "Cobra Lash":
+        if any(s["gems"][0] == "Bloodstalker" for s in guide_stage["skills"]):
+            mapping = [step for step in mapping if step["skill"] != "Bloodstalker"]
+            mapping.insert(0, {"skill": "Bloodstalker", "detail": "Enter Stealth before throwing Cobra Lash so the projectile chains.", "stages": where})
+        else:
+            mapping.append({"skill": "Cobra Lash", "detail": "Aim for individual enemies. Chaining requires Stealth.", "stages": where, "optional": True})
     return {"mapping": mapping, "bossing": bossing}, upkeep
 
 
@@ -721,15 +724,20 @@ def _class_of(conn: sqlite3.Connection, base: str) -> str:
 
 def rank_main_skills(
     client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, ascendancy: str | None = None, weapon_type: str | None = None, top: int = 12,
-    kind: str | None = None,
+    kind: str | None = None, playstyle: str = "",
 ) -> dict[str, Any]:
-    """Every skill a character of this level can use, measured alone with a plain weapon of its level."""
+    """Every skill a character of this level can use, measured alone with a plain weapon of its level.
+
+    `weapon_type` takes the player's words too ('big hammer', 'daggers', 'two handed mace'). `playstyle` is 'clear', 'boss',
+    'balanced' or '': 'clear' puts skills that hit packs first, each group still in measured order; the others keep the measured order.
+    A request that names no weapon and no kind also gets `shortlist`, the strongest usable skill of each weapon or mechanical family."""
+    style = draft_preferences.resolve_playstyle(playstyle)
     if weapon_type and weapon_type.strip().lower().rstrip("s") in _KINDS and not kind:
         kind, weapon_type = weapon_type, None  # traps and totems are a kind of skill, not a weapon
     only = kind.strip().lower().rstrip("s") if kind else None
     if only and only not in _KINDS:
         raise ValueError(f"kind is one of: {', '.join(sorted(_KINDS))}.")
-    wanted = db.weapon_class(weapon_type) if weapon_type else None
+    wanted = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type else None
     build_id = client.call("create_build", class_name=class_name, ascendancy=ascendancy, level=level, name="Skill comparison", build_id=None, config=profiles.campaign_state(level)[1])["build_id"]
     rows: list[dict[str, Any]] = []
     unmeasured: list[str] = []
@@ -821,9 +829,23 @@ def rank_main_skills(
         rows = [r for r in rows if r["weapon"] in usual_weapons or r["weapon"] == "any" or r.get("minions")]
     for r in (*rows, *others):
         r["weapon"] = _WEAPON_LABELS.get(r["weapon"], r["weapon"])
+    for r in (*rows, *others):
+        if r.get("skill") == "Cobra Lash":
+            r["clear_requirement"] = "Throw from Stealth to chain. Necrotic Poison separately needs a Poison already on the target."
+        if draft_preferences.clears_packs(r):
+            r["clears_packs"] = True
+    rows = draft_preferences.order_for_playstyle(rows, style)
+    generic = not wanted and not only
+    unusual = wanted and usual_weapons and wanted not in usual_weapons and wanted not in ("Wand", "Sceptre")
     return {
         "level": level,
+        **({"weapon_type": wanted} if wanted else {}),
+        **({"playstyle": style} if style else {}),
         "skills": rows[: max(1, min(int(top), 40))],
+        **({"shortlist": draft_preferences.diverse_shortlist(rows, playstyle=style)} if generic else {}),
+        **({"weapon_note": (
+            f"A {class_name.strip().title()} usually holds {' or '.join(_USUAL_WEAPONS.get(class_name.strip().title(), ()))}: a {wanted} works, but its passives lie "
+            "farther from the class start, so the real build is weaker than this list suggests.")} if unusual else {}),
         **({"with_weapons_unusual_for_the_class": others[:6]} if others else {}),
         **({"ascendancies_to_choose_from": _ascendancies(conn, class_name)} if level >= _ASCENDANCY_FROM_LEVEL and not ascendancy else {}),
         "not_measurable": unmeasured,
@@ -839,6 +861,9 @@ def rank_main_skills(
             "a minion that needs more Spirit than the character has switches off. `minions`: the number is the minions' damage before any minion passive or support, "
             "and minions grow much more from those than skills do, so a summoner is a fine choice when the player wants one. `held_down`: PoB2 counts quick presses, so its number is too high. `needs_resource`: the skill can only be used once another skill has built this up (Glory, Frenzy Charges), but PoB2 counts it used back to back, so it is a finisher for another main skill, never the main skill itself: these come after the others. `totem` in tags: a totem or ballista does the attacking once placed, and the number is what the totems deal. `every_hit_counted`: PoB2 assumes that everything it drops or throws hits the same enemy, so its number is a best case. `usable_from_level` is when the player can get it: before that another skill has to do the work. "
             "No passives are taken, so every class that can use the weapon gets nearly the same list: run draft_stage once per class or ascendancy to compare those. "
+            "`clears_packs`: the skill hits an area, chains or fires projectiles (or is minions), so it reaches more than one enemy; `playstyle='clear'` puts these first, "
+            "but the damage number is still against one target, so the order inside each group stays measured. `shortlist`: one strong usable skill per weapon or "
+            "mechanical family, to offer a player who named no weapon real choices; when the player named a weapon, a class or a feel, stay with what they asked for. "
             "Pick one that is in the upper half and fun, then run draft_stage with it."
         ),
         **({"ascendancy_note": (
@@ -853,13 +878,26 @@ def _ascendancies(conn: sqlite3.Connection, class_name: str) -> list[str]:
     return [a["name"] for a in json.loads(row["ascendancies_json"])] if row else []
 
 
-def _starter(client: PoB2Client, conn: sqlite3.Connection, class_name: str, weapon_kinds: list[str], before: int) -> tuple[str, str] | None:
-    """The skill (and its weapon type) to use from level 1 until the main skill can be had, with the same weapon if possible."""
-    ranked = rank_main_skills(client, conn, class_name, max(before - 1, 2), top=40)
-    rows = [*ranked["skills"], *ranked.get("with_weapons_unusual_for_the_class", [])]
-    rows = [r for r in rows if r["usable_from_level"] <= 1 and not r.get("needs_setup") and not r.get("held_down")]
-    labels = {_WEAPON_LABELS.get(k, k) for k in weapon_kinds or ["Wand"]}
-    found = next((r for r in [*[r for r in rows if r["weapon"] in labels], *rows]), None)
+def _starter(
+    client: PoB2Client, conn: sqlite3.Connection, class_name: str, weapon_kinds: list[str], before: int, held: str | None = None,
+) -> tuple[str, str] | None:
+    """The skill (and its weapon type) to use from level 1 until the main skill can be had, with the same weapon if possible.
+
+    `held` is the weapon class the main skill was given: a dagger build starts with a dagger skill, not with the class's best bow skill."""
+    def starters(weapon_type: str | None) -> list[dict[str, Any]]:
+        ranked = rank_main_skills(client, conn, class_name, max(before - 1, 2), weapon_type=weapon_type, top=40)
+        rows = [*ranked["skills"], *ranked.get("with_weapons_unusual_for_the_class", [])]
+        return [r for r in rows if r["usable_from_level"] <= 1 and not r.get("needs_setup") and not r.get("held_down") and not r.get("needs_resource")]
+
+    prefer = [held] if held and held in weapon_kinds else weapon_kinds
+    labels = {_WEAPON_LABELS.get(k, k) for k in prefer or ["Wand"]}
+    rows = starters(None)
+    found = next((r for r in rows if r["weapon"] in labels), None)
+    if found is None and prefer and prefer[0] in gearing.WEAPON_KINDS:
+        # The class's own list may not reach the weapon: ask for it by name before giving the player another weapon to start with.
+        found = next((r for r in starters(prefer[0]) if r["weapon"] in labels), None)
+    if not held:
+        found = found or next(iter(rows), None)
     return (found["skill"], found["weapon"]) if found else None
 
 
@@ -952,6 +990,9 @@ def draft_stage(
     kept_gear: list[str] = []
     if from_build_id:
         was = client.call("get_stats", build_id=from_build_id)["stats"]
+        original = (was.get("character") or {}).get("class_name")
+        if class_name and original and class_name.strip().casefold() != original.casefold():
+            raise ValueError(f"The earlier stage is a {original}. Start a fresh {class_name} draft or keep the earlier class.")
         previous = int(was["character"].get("level") or 0)
         previous_skill = str(((_main_group(was) or {}).get("gems") or [{}])[0].get("name") or "") or None
         previous_base = str(((was.get("equipment") or {}).get("Weapon 1") or {}).get("base_name") or "") or None
@@ -1011,7 +1052,8 @@ def draft_stage(
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     coverage = damage_coverage.summarize(audit)
     stats = client.call("get_stats", build_id=build_id)["stats"]
-    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn)
+    curses = measure_curses(client, build_id, stats)
+    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=curses.get("without_curses"))
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
     granted = _granted_skills(conn, stats, [skill["name"], *[a["skill"] for a in auras]])
     first_level = previous + 1 if previous else 1
@@ -1026,7 +1068,9 @@ def draft_stage(
         need = progression_validation.usable_from_level(skill["name"]) or 1
         before = previous_skill if previous else None
         before_weapon: str | None = None
-        if need > first_level and not previous and (start := _starter(client, conn, str(stats["character"].get("class_name")), skill["weapon_types"], need)):
+        held = _class_of(conn, weapon) if weapon else None
+        kinds = skill["weapon_types"] or ([held] if held and held in gearing.WEAPON_KINDS else [])
+        if need > first_level and not previous and (start := _starter(client, conn, str(stats["character"].get("class_name")), kinds, need, held)):
             before, before_weapon = start
         guide_stage["leveling_steps"] = _leveling_steps(
             conn, skill["name"], before, first_level, level, weapon, tree["taken_in_order"], before_weapon, previous_base if previous else None
@@ -1042,6 +1086,8 @@ def draft_stage(
     out: dict[str, Any] = {
         "build_id": build_id,
         "grade": feel["grade"],
+        "damage_budget": feel["dps"],
+        "remediation": feel["remediation"],
         "measured": {**gearing._shown(gearing._state(client, build_id)), "spirit_free": stats["defense"].get("spirit_unreserved")},
         "not_good_yet": [
             *([f"{skill['name']} and the buffs need {-spirit:.0f} more Spirit than the character has at level {level}, so the game switches something off. "
@@ -1067,6 +1113,8 @@ def draft_stage(
         out["defensive_swap"] = safer["comparison"]
     if notes:
         out["changed_for_mana"] = notes
+    if skill.get("asked_as"):
+        out["skill_name_resolved"] = f"'{skill['asked_as']}' is not a gem name, so {skill['name']} was drafted. Check that it is the skill the player meant."
     free = float(stats["defense"].get("spirit_unreserved") or 0)
     if free >= 30 and (buffs := _buffs_to_consider(conn, free, fitting, skill["name"], stats["offense"], str(((stats.get("equipment") or {}).get("Weapon 2") or {}).get("base_name") or ""))):
         out["spirit_unused"] = {
@@ -1086,7 +1134,7 @@ def draft_stage(
             f"{skill['name']} is too weak for this stage even with supports, passives and gear, and a guide with it will be refused. "
             "Draft the stage again with another main skill (rank_main_skills) and compare. A leveling guide may use one skill early and another later."
         )
-    return out
+    return prepare_draft(out, curses)
 
 
 __all__ = ["draft_stage", "rank_main_skills"]

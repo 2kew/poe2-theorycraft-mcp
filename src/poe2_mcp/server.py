@@ -23,7 +23,7 @@ from poe2_mcp.pob_client import get_pob_client
 # Some apps cut this text after about 2,000 characters, so everything a model must know stands before DETAILS.
 INSTRUCTIONS = """You help Path of Exile 2 players build, check and improve characters. Many are new and do not know what to ask, so do the thinking for them.
 
-START: for any build, guide or "how do I improve" request, call `start_here` first (leveling_guide, endgame_guide, improve_character, change_build). It returns the few questions worth asking, the defaults and the steps an experienced player follows.
+START: call `start_here` first (leveling_guide, endgame_guide, improve_character, change_build). Pass the player's class_name, weapon_type, main_skill and playstyle when known. Keep their choices. "Shadow dagger" means Shadow + Dagger. "Big hammer that blows up the screen" means Two Hand Mace + clear. Use the returned preferences at every stage. Only install files into the game or persist mechanic findings on explicit request.
 
 RULES
 1. Every gem, item, passive, oil and number comes from a tool result in this conversation. PoE1 knowledge and memories of older PoE2 patches are wrong here.
@@ -40,7 +40,7 @@ DETAILS
 - Build and verify live in PoB2: `create_build`, `set_skill_setup`, `equip_item`, `modify_passives`, `set_config`, `get_build_stats`. Check Spirit >= 0, resistances, attributes, mana (`estimate_rotation_cost`, `simulate_combat_loop`) and comfort (`audit_build_feel`).
 - Respect `unlock_requires` (hidden passives that need another notable first) and take anoint oils from `anoint_recipe` in `search_passives`.
 - A support, skill or item with no PoB2 gain can still be good: see `unmeasured_supports` in `optimize_supports`. Never infer a rule from a keyword's name.
-- Check `query_mechanics_ledger` before assuming hidden interactions, `audit_unparsed_mods` for everything PoB2 ignored, and save confirmed or disproved findings with `record_mechanic_finding`. Keep `[PoB2 Floor]`, `[Hypothesis]` and `[In-Game Confirmed]` apart.
+- Check `query_mechanics_ledger` before assuming hidden interactions and `audit_unparsed_mods` for everything PoB2 ignored. Keep hypotheses inside the guide. Only record confirmed or disproved findings with the player's permission.
 - Guides put every damage number in `damage_profiles` (ordinary, buffed, rotation) with skill, variant, enemy, assumptions and method, and use null when nothing models it. Every `damage_not_counted` mechanic needs an entry in `damage_gaps`, or publishing is refused. List what keeps conditions active in `mechanic_upkeep`.
 - `stage_type` is `campaign_early`, `campaign_late`, `early_maps`, `endgame` or `pinnacle`. Only campaign stages have `leveling_steps`, each with `gem_levels` and `gear_bases`. Gear that cannot be obtained needs `simulation_only: true`.
 - Every guide has a clear `title` and a `core_mechanic` of one or two sentences on how it clears packs and kills bosses. Keep the text short: what to equip, which stats, the order of skills and supports, and `easy_upgrades`.
@@ -173,12 +173,13 @@ def _shutdown_worker() -> None:
 
 
 @mcp.tool()
-def start_here(task: str = "") -> dict[str, Any]:
+def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "") -> dict[str, Any]:
     """Call this first when a player wants a build, a guide or advice on a character.
 
     `task`: leveling_guide, endgame_guide, improve_character or change_build. Returns the few questions worth asking (with
-    defaults, so a new player never gets stuck), the steps an experienced player follows, and what a good answer looks like."""
-    return workflows.start_here(task)
+    defaults), and matching rank, draft and guide fields. Translate a player's idea to class_name, weapon_type, main_skill
+    and playstyle (clear, boss, balanced). Leave undecided fields blank. A big hammer is a Two Hand Mace."""
+    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill)
 
 
 @mcp.tool()
@@ -936,14 +937,16 @@ def rank_main_skills(
     weapon_type: str | None = None,
     top: int = 12,
     kind: str | None = None,
+    playstyle: str = "",
 ) -> dict[str, Any]:
     """Which skills are strong at this level? Measures every skill gem the character can already use, each with a fitting weapon.
 
     Use it before choosing a main skill, above all for leveling: many skills that are good later do almost no damage early on.
     `weapon_type` limits it, e.g. 'Bow' or 'Quarterstaff'. `kind` limits it to one kind of skill: trap, totem, minion, spell,
-    attack, projectile, melee, slam, strike, channelling, warcry or grenade. It takes about half a minute."""
+    attack, projectile, melee, slam, strike, channelling, warcry or grenade. Pass playstyle='clear' for pack coverage,
+    'boss' or 'balanced'. Stick to the requested class and weapon. Compare distinct options before choosing."""
     with _conn() as conn:
-        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind)
+        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind, playstyle=playstyle)
 
 
 @mcp.tool()
@@ -963,6 +966,7 @@ def draft_stage(
     for the next ones, so that the passive tree grows instead of starting over. `level` is the level the stage ends at.
     `price`: 'cheap', 'medium' or 'expensive'. Returns the live build_id, a grade, what is still wrong, and `guide_stage`,
     the filled-in entry for the guide's `stages`. The result is an ordinary build: improve it with the other tools.
+    Read damage_budget for sustained damage and resource costs. curse_check separates ordinary hits from cursed hits.
     When `defensive_swap` is present, explain the before/after damage, evasion, hit limits and mana budget. The selected
     gear needs a full Energy Shield for those hit limits. Allow time to recharge between hits. Drafting takes a few minutes."""
     with _conn() as conn:
@@ -1164,8 +1168,11 @@ def record_mechanic_finding(
     pob_custom_mods: list[str] | None = None,
     sandbox_override: dict[str, Any] | None = None,
     experiment_protocol: dict[str, Any] | None = None,
+    confirm_write: bool = False,
 ) -> dict[str, Any]:
-    """Persist an in-game verification result (optionally with executable PoB2 custom mods, sandbox override, match conditions, and test protocol)."""
+    """Persist a finding only if the player asked to save it (confirm_write=true). Drafting a guide never requires this."""
+    if not confirm_write:
+        return {"saved": False, "reason": "Keep the hypothesis in the guide. Only pass confirm_write=true if the player asked to update the shared ledger."}
     return ledger.record_finding(
         title=title,
         category=category,
@@ -1347,9 +1354,9 @@ def import_build_guide(
 def save_in_game_build_file(
     guide_slug_or_code: str,
     stage_id: str | None = None,
-    install_to_game: bool = True,
+    install_to_game: bool = False,
 ) -> dict[str, Any]:
-    """Export a Patch 1.0 native PoE2 BuildPlanner `.build` file for any saved guide slug, `.guide.json` path, or `POE2GUIDE1:`/`POE2VIEW1:` code, and optionally save it directly into `Documents/My Games/Path of Exile 2/BuildPlanner/`."""
+    """Export a native PoE2 .build beside the guide. Set install_to_game=true only if the player explicitly asked to install into BuildPlanner."""
     import json
     from pathlib import Path
 

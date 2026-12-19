@@ -529,8 +529,13 @@ def test_full_dps_and_cast_speed_agree_with_the_cooldown_correction():
     client = get_pob_client()
     build_id = server.create_build("Ranger", level=88, name="Full")["build_id"]
     server.equip_realistic_gear(build_id, slots=["Weapon 1"], weapon_base="Zealot Bow")
+    # Isolate the cooldown effect. A bare Ranger cannot fund repeated attacks without help,
+    # so Hourglass can legitimately improve long-fight DPS by giving mana time to recover.
+    server.set_custom_mods(build_id, mods=["1000% increased Mana Regeneration Rate"], group_title="Test")
     index = server.set_skill_setup(build_id, gems=[{"name": "Rain of Arrows"}], include_in_full_dps=True)["group_index"]
     plain = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]["dps"]
+    draft = client.call("measure_changes", build_id=build_id, changes=[], drafting=True)["baseline"]
+    assert draft["reported_dps"] == plain
     server.set_skill_setup(build_id, gems=[{"name": "Rain of Arrows"}, {"name": "Hourglass"}], group_index=index, include_in_full_dps=True)
     assert len(client.call("get_stats", build_id=build_id)["stats"]["offense"]["full_dps_breakdown"]) == 1
     assert client.call("measure_changes", build_id=build_id, changes=[])["baseline"]["dps"] < plain

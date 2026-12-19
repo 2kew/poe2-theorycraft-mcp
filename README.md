@@ -31,12 +31,18 @@ You do not need to know the game well. The AI asks at most three short questions
 | You want | Say |
 |---|---|
 | A first character | "I'm new to Path of Exile 2. Make me a leveling guide for an easy, safe build." |
+| A specific weapon | "I want to play Shadow with daggers. What do I take first and how do I get to maps with gear I find?" |
+| A way to play | "I want a big hammer that blows up the screen. Start cheap and show me how to handle bosses." |
 | A strong endgame build | "Make me an endgame guide for a Deadeye. I can spend about 50 exalted per item." |
 | Your character improved | "Look at my character *Name* and tell me the best upgrades, cheapest first." |
 | To stop dying | "Why does my character *Name* keep dying, and what fixes it?" |
 | Something different | "I have a level 90 Monk. What else could I play?" |
 
 A guide shows what to press while mapping and on bosses, the passive tree step by step, gear for a cheap, a normal and an expensive version with trade links (log in to the trade site first), and a build file that you can follow inside the game.
+
+Guides and exported trees stay in `guides/` by default. Ask for installation explicitly to copy a tree into the game's BuildPlanner folder. Recording a finding in the shared mechanics ledger also requires a separate opt-in.
+
+The resource check estimates how much damage you can keep dealing after your starting pools run out. It counts leech while attacking and excludes flask refills. Ordinary damage for a drafted build excludes manually applied curses. The buffed estimate can include them. A skill with good pack coverage still needs testing in maps.
 
 Reading your character uses Path of Building's own sign-in on the official website. Never paste a password, cookie or token into a chat.
 
