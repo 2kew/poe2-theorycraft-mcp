@@ -2975,7 +2975,23 @@ function tc_skill_windows(payload_json)
 					if effect.grantedEffect and effect.grantedEffect.support then supports = supports + 1 end
 				end
 				local mods, scfg = skill and skill.skillModList, skill and skill.skillCfg
+				-- Each hand's own reading (AverageDamage already includes the chance to hit), so a caller can
+				-- check how PoB2 combines dual-wielded hits before counting them per contact.
+				local hand_rows = {}
+				for _, hand in ipairs({ "MainHand", "OffHand" }) do
+					local h = out[hand]
+					if type(h) == "table" and h.AverageDamage ~= nil then
+						table.insert(hand_rows, {
+							hand = hand, average_damage = _tc_num(h.AverageDamage), average_hit = _tc_num(h.AverageHit),
+							hit_chance = _tc_num(h.HitChance), speed = _tc_num(h.Speed), time = _tc_num(h.Time),
+							mana_on_hit = _tc_num(h.ManaOnHit), life_on_hit = _tc_num(h.LifeOnHit),
+							es_on_hit = _tc_num(h.EnergyShieldOnHit),
+						})
+					end
+				end
 				table.insert(rows, {
+					hands = hand_rows,
+					double_hits = (sdata.doubleHitsWhenDualWielding or sdata.combinesHitsWhenDualWielding) and true or false,
 					-- The clock before PoB2 caps Speed at the cooldown (CalcOffence sets CastRate first),
 					-- and what else shapes Speed, so a caller can tell an action from a use rate.
 					cast_rate = _tc_same_hand_stat(out, "CastRate"),

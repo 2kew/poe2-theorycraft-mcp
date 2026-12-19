@@ -298,15 +298,21 @@ class Scenario(Inputs):
     sigil_swap_seconds: Annotated[float, Field(gt=0, le=10)] | None = None
     life_threshold: Probability = 0.55
     mana_threshold: Probability = 0.35
+    start_life: Positive | None = None
+    start_mana: Amount | None = None
     start_fuel_seconds: Annotated[float, Field(ge=0, le=60)] | None = None
     phases: list[Phase] | None = Field(default=None, min_length=2, max_length=8)
     enemy_defences: EnemyDefences | None = None
     use_basic_attack: bool = False
+    # Hypothesis: connected Strikes per tap of uncharged Bloodied Blade (2 Strikes, plus a main hand Hit if dual wielding).
+    bloodied_blade_contacts: Annotated[int, Field(ge=1, le=3)] | None = None
 
     @model_validator(mode="after")
     def check_timing(self):
         if self.use_basic_attack and self.bite_after_stabs:
             raise ValueError("use_basic_attack cannot be combined with bite_after_stabs.")
+        if self.bloodied_blade_contacts is not None and (self.use_basic_attack or self.bite_after_stabs):
+            raise ValueError("bloodied_blade_contacts cannot be combined with use_basic_attack or bite_after_stabs.")
         if self.enemy_defences is not None and self.kind == "pinnacle":
             raise ValueError("enemy_defences describes campaign bosses, rares, mapping packs and emergencies. "
                              "Pinnacle and uber fights use PoB2's own presets.")
@@ -341,6 +347,8 @@ PRESETS = {
 
 
 def scenario_inputs(scenario: dict) -> dict:
+    from poe2_mcp.encounter import START_RESOURCE_FIELDS
+
     if not isinstance(scenario, dict):
         raise ValueError("Provide an encounter object with kind and target_life.")
     kind = scenario.get("kind", "boss")
@@ -352,10 +360,15 @@ def scenario_inputs(scenario: dict) -> dict:
                     packs=5 if mapping else 1, kills_per_pack=6 if mapping else 1,
                     travel_seconds=1.5 if mapping else 0)
     inputs = Scenario.model_validate({**defaults, **scenario}).model_dump()
+    for key in START_RESOURCE_FIELDS:
+        if inputs[key] is None:
+            del inputs[key]
     if inputs["enemy_defences"] is None:
         del inputs["enemy_defences"]  # absent: the scenario echo keeps its earlier shape
     if not inputs["use_basic_attack"]:
         del inputs["use_basic_attack"]  # off: the echo and the engine call keep their earlier shape
+    if inputs["bloodied_blade_contacts"] is None:
+        del inputs["bloodied_blade_contacts"]  # absent: Bloodied Blade keeps its one averaged hit per use
     return inputs
 
 
@@ -428,12 +441,18 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
     basic = inputs.get("use_basic_attack", False)
     if basic and combo is not None:
         raise ValueError("use_basic_attack cannot be combined with a combo hypothesis.")
+    contacts = inputs.get("bloodied_blade_contacts")
+    if contacts is not None and combo is not None:
+        raise ValueError("bloodied_blade_contacts cannot be combined with a combo hypothesis.")
     measurement = measure_profile(client, build_id, enemy=enemy,
                                   **({"with_bite": True} if inputs["bite_after_stabs"] else {}),
                                   **({"enemy_defences": target} if target else {}),
-                                  **({"with_basic_attack": True} if basic else {}))
+                                  **({"with_basic_attack": True} if basic else {}),
+                                  **({"bloodied_blade_contacts": contacts} if contacts is not None else {}))
     if target and not measurement.get("enemy_target"):
         raise ValueError("The measurement did not confirm the supplied enemy level and defences.")
+    if contacts is not None and (measurement.get("measured", {}).get("bloodied_blade") or {}).get("contacts") != contacts:
+        raise ValueError("The measurement did not confirm the requested Bloodied Blade contacts.")
     profile = Profile.model_validate({**measurement["profile"], **overrides, "combo": combo}).model_dump(exclude_none=True)
     if basic and not profile.get("basic_attack"):
         raise ValueError("The measurement did not supply the requested basic attack.")

@@ -145,6 +145,134 @@ def _refuse_main(row: dict[str, Any], stats: dict[str, Any]) -> None:
         raise ValueError(f"{skill} cannot be profiled as one timed use per press: " + "; ".join(dict.fromkeys(reasons)) + ".")
 
 
+_SWORD_SLASH_IDS = ("Melee1HSwordPlayer", "Melee2HSwordPlayer", "MeleeSwordShieldPlayer", "MeleeSwordSwordPlayer")
+_SWORD_SLASH_SETS = ["Strike", "Shockwave", "Blood Wave", "Sand Disk"]
+_BLOODIED_BLADE_ID = "ChannelledBloodiedBladePlayer"
+_BLOODIED_BLADE_SETS = {"Strikes", "Explosion"}
+BLOODIED_BLADE_OMITTED = ("Bloodied Blade's gem describes two slashing Strikes per use, and an extra main hand Hit when "
+                          "dual wielding, but the profile counts PoB2's one averaged hit per use, which likely "
+                          "undercounts. Set bloodied_blade_contacts to test how many Strikes connect per tap.")
+
+
+def _close(a: Any, b: Any, rel: float = 1e-6) -> bool:
+    x, y = _num(a), _num(b)
+    return x is not None and y is not None and abs(x - y) <= rel * max(abs(x), abs(y)) + 1e-12
+
+
+def _hand_mean(row: dict[str, Any], what: str) -> float:
+    """PoB2's damage per use as the mean of its hands' AverageDamage (accuracy included), refusing anything else."""
+    hands = row.get("hands")
+    if not isinstance(hands, list) or not 1 <= len(hands) <= 2 or [h.get("hand") for h in hands] not in (
+            ["MainHand"], ["MainHand", "OffHand"]):
+        raise ValueError(f"PoB2 gives {what} no clear main hand and off hand readings.")
+    if row.get("double_hits"):
+        raise ValueError(f"PoB2 combines or doubles {what}'s hits when dual wielding, so one hit per use is not its reading.")
+    damage = [_num(h.get("average_damage")) for h in hands]
+    if any(d is None or d <= 0 for d in damage):
+        raise ValueError(f"PoB2 gives {what} no positive damage for each hand.")
+    mean = sum(damage) / len(damage)
+    if not _close(_per_use(row), mean):
+        raise ValueError(f"PoB2's damage per use of {what} ({_per_use(row):.6g}) is not the mean of its hands "
+                         f"({mean:.6g}), so how its hits combine is unverified.")
+    return mean
+
+
+def _sword_slash_strike(main_rows: list[dict[str, Any]], group: dict[str, Any]) -> dict[str, Any]:
+    """The selected plain Strike of PoB2's weapon-granted Sword Slash, after checking every identity it can.
+
+    Sword Slash's other stat sets are stance variants (Ready, Blood, Sand) that the selected Strike does not use, so
+    only the selected row is held to the main-skill guards. Anything that is not a plain, unsupported Strike is refused.
+    """
+    labels = [r.get("stat_set_label") for r in main_rows]
+    ids = {r.get("skill_id") for r in main_rows}
+    current = [r for r in main_rows if r.get("current")]
+    gems = [g for g in group.get("gems") or [] if g.get("enabled", True)]
+    if (labels != _SWORD_SLASH_SETS or len(ids) != 1 or not ids <= set(_SWORD_SLASH_IDS)
+            or [r.get("stat_set_index") for r in main_rows] != [1, 2, 3, 4]
+            or any(r.get("group_source") != "Default Attack" or r.get("measured_skill") != "Sword Slash"
+                   for r in main_rows)
+            or not group.get("granted") or len(gems) != 1 or gems[0].get("name") != "Sword Slash"
+            or gems[0].get("support") or len(current) != 1):
+        raise ValueError("Sword Slash is profiled only as PoB2's own weapon-granted default attack with its four known "
+                         "stat sets (Strike, Shockwave, Blood Wave, Sand Disk); this one does not match ("
+                         + ", ".join(map(str, labels)) + ").")
+    row = current[0]
+    if row.get("stat_set_label") != "Strike":
+        raise ValueError(f"Sword Slash is selected as {row.get('stat_set_label')}, a stance variant whose pattern is "
+                         "unverified. Select its plain Strike on a copy to profile it.")
+    if row.get("support_count") != 0:
+        raise ValueError("Sword Slash has supports applied to it, whose conditions are not tracked.")
+    if row.get("repeats") != 1:
+        raise ValueError("Sword Slash repeats, which one hit per use cannot describe.")
+    _hand_mean(row, "Sword Slash")
+    return row
+
+
+def _bloodied_blade(parts: dict[str, Any], main_rows: list[dict[str, Any]], contacts: int, *,
+                    simple: bool) -> dict[str, Any]:
+    """Expected connected Strikes per tap of uncharged Bloodied Blade, each worth PoB2's averaged hit per use.
+
+    This is a scenario hypothesis: PoB2 reads one hit per use. Only a clean direct hit is accepted, with no leech, gain
+    on hit, supports, repeats, damage over time or charges, and with equal hands when dual wielding.
+    """
+    row = parts["hit_row"]
+    labels = {r.get("stat_set_label") for r in main_rows}
+    if (row.get("skill") != "Bloodied Blade" or row.get("measured_skill") != "Bloodied Blade"
+            or row.get("skill_id") != _BLOODIED_BLADE_ID or row.get("stat_set_label") != "Strikes"
+            or not row.get("current") or not labels <= _BLOODIED_BLADE_SETS
+            or any(r.get("skill_id") != _BLOODIED_BLADE_ID for r in main_rows)):
+        raise ValueError("bloodied_blade_contacts needs PoB2's Bloodied Blade (ChannelledBloodiedBladePlayer) with its "
+                         "Strikes stat set selected; got " + ", ".join(sorted(map(str, labels))) + ".")
+    reasons = []
+    if not simple or parts.get("dot_row"):
+        reasons.append("it is profiled with a curse, Sigil of Power, channel, poison or debuff")
+    for flag, text in (("channelled", "it is channelled"), ("triggered", "it is triggered"),
+                       ("shows_average", "PoB2 shows average damage over a pattern")):
+        if row.get(flag):
+            reasons.append(text)
+    if row.get("support_count") != 0:
+        reasons.append("supports are applied to it")
+    if row.get("repeats") != 1:
+        reasons.append("it repeats")
+    if (_num(row.get("cooldown")) or 0) > 0 or (_num(row.get("stored_uses")) or 0) > 1:
+        reasons.append("it has a cooldown or stored uses")
+    for key, text in (("dot_dps", "it deals damage over time"), ("impale_dps", "it Impales"),
+                      ("es_cost", "it costs energy shield")):
+        if (_num(row.get(key)) or 0) != 0:
+            reasons.append(text)
+    for pool in ("mana", "life"):
+        if _num(row.get(f"{pool}_leech_rate")) != 0:
+            reasons.append(f"it leeches {pool}, which would be counted per contact")
+    if row.get("time_hitting") != 1:
+        reasons.append("its hits are limited over time")
+    if any((_num((row.get("charges") or {}).get(k)) or 0) > 0 for k in _KEPT_CHARGES):
+        reasons.append("PoB2 counts charges for it, so it is not the uncharged use")
+    hands = row.get("hands") or []
+    for h in hands:
+        for key in ("mana_on_hit", "life_on_hit", "es_on_hit"):
+            if _num(h.get(key)) != 0:
+                reasons.append(f"it gains {key.replace('_on_hit', '').replace('es', 'energy shield')} on hit")
+    if reasons:
+        raise ValueError("bloodied_blade_contacts needs a clean direct hit: " + "; ".join(dict.fromkeys(reasons)) + ".")
+    per_contact = _hand_mean(row, "Bloodied Blade")
+    dual = len(hands) == 2
+    if dual and not (_close(hands[0].get("average_damage"), hands[1].get("average_damage"))
+                     and _close(hands[0].get("speed"), hands[1].get("speed"))):
+        raise ValueError("bloodied_blade_contacts needs equal main hand and off hand damage and speed when dual "
+                         "wielding, so no hand order has to be assumed.")
+    if not _close(per_contact, parts["hit"]):
+        raise ValueError("Bloodied Blade's profiled hit is not PoB2's averaged hit per use.")
+    limit = 3 if dual else 2
+    if contacts > limit:
+        raise ValueError(f"bloodied_blade_contacts is at most {limit} {'when dual wielding' if dual else 'with one sword'}"
+                         f"; got {contacts}.")
+    return {"contacts": contacts, "dual_wielding": dual, "hit_per_contact": per_contact,
+            "hit_per_press": per_contact * contacts, "pob2_hit_per_use": _per_use(row),
+            "hands": [{k: h.get(k) for k in ("hand", "average_damage", "hit_chance", "speed")} for h in hands],
+            "action_seconds": parts["action_seconds"], "mana_cost": parts["mana_cost"],
+            "life_cost": parts["life_cost"], "stat_set_label": "Strikes", "skill_id": _BLOODIED_BLADE_ID}
+
+
 def _per_use(row: dict[str, Any]) -> float:
     speed = _num(row.get("uses_per_second"))
     hit_dps = _num(row.get("hit_dps"))
@@ -400,8 +528,8 @@ def _cooldown_clock(parts: dict[str, Any], skill: str, *, simple: bool) -> dict[
     speed = _num(row.get("uses_per_second")) or 0.0
     rate = _num(row.get("cast_rate"))
     if rate is None:
-        if use_seconds < cooldown and _changed(use_seconds, cooldown):
-            return None  # the action is shorter than the cooldown, so PoB2 did not cap it
+        if _changed(use_seconds, cooldown):
+            return None  # PoB2 did not set this use time to one cooldown.
         raise ValueError(f"PoB2 limits {skill} to one use per {cooldown:g} s cooldown but gives no cast rate before "
                          "that limit, so the time one use takes is unknown.")
     if not _changed(rate, speed):
@@ -710,7 +838,8 @@ def _flask(reading: dict[str, Any], assumptions: list[str], warnings: list[str])
 
 
 def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool = False,
-                    enemy_defences: dict[str, Any] | None = None, with_basic_attack: bool = False) -> dict[str, Any]:
+                    enemy_defences: dict[str, Any] | None = None, with_basic_attack: bool = False,
+                    bloodied_blade_contacts: int | None = None) -> dict[str, Any]:
     """Measure a realistic-fight profile of ``build_id``'s main skill against ``enemy`` (Normal, Boss, Pinnacle or Uber).
 
     Returns {"profile", "assumptions", "warnings", "enemy", "enemy_setting", "flasks", "measured", "method"}. Raises
@@ -718,6 +847,7 @@ def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool =
     ``enemy_defences`` (Normal or Boss only) sets the enemy level and any given base armour, evasion and resistances
     on that copy, checks PoB2's calculated enemy, and adds the readback as "enemy_target". ``with_basic_attack`` also
     reads the weapon's enabled default attack on the same copy, enemy and weapon set as profile "basic_attack".
+    ``bloodied_blade_contacts`` (1 to 3) counts that many connected Strikes per press of uncharged Bloodied Blade.
     """
     if enemy not in ENEMY_SETTINGS:
         raise ValueError(f"enemy must be one of {', '.join(ENEMY_SETTINGS)}, not {enemy!r}.")
@@ -727,6 +857,11 @@ def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool =
         raise ValueError("with_basic_attack must be true or false.")
     if with_basic_attack and with_bite:
         raise ValueError("A basic attack cannot be combined with the Viper's Bite rotation.")
+    if bloodied_blade_contacts is not None:
+        if type(bloodied_blade_contacts) is not int or not 1 <= bloodied_blade_contacts <= 3:
+            raise ValueError("bloodied_blade_contacts must be an integer from 1 to 3.")
+        if with_bite or with_basic_attack:
+            raise ValueError("bloodied_blade_contacts cannot be combined with a basic attack or the Viper's Bite rotation.")
     if enemy_defences is not None:
         from poe2_mcp.encounter_runner import EnemyDefences
 
@@ -738,7 +873,8 @@ def measure_profile(client: Any, build_id: str, *, enemy: str, with_bite: bool =
     try:
         result = _measure(client, clone, enemy, with_bite=with_bite,
                           **({"enemy_defences": enemy_defences} if enemy_defences is not None else {}),
-                          **({"with_basic_attack": True} if with_basic_attack else {}))
+                          **({"with_basic_attack": True} if with_basic_attack else {}),
+                          **({"contacts": bloodied_blade_contacts} if bloodied_blade_contacts is not None else {}))
         failed = False
         return result
     finally:
@@ -983,7 +1119,8 @@ def _target_notes(target: dict[str, Any], enemy: str, kept: list[str]) -> tuple[
 
 
 def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
-             enemy_defences: dict[str, Any] | None = None, with_basic_attack: bool = False) -> dict[str, Any]:
+             enemy_defences: dict[str, Any] | None = None, with_basic_attack: bool = False,
+             contacts: int | None = None) -> dict[str, Any]:
     setting = ENEMY_SETTINGS[enemy]
     assumptions: list[str] = []
     warnings: list[str] = []
@@ -996,6 +1133,8 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
     skill = (before.get("offense") or {}).get("main_skill_name") or ""
     if with_bite and skill != "Viper Strike":
         raise ValueError("bite_after_stabs requires Viper Strike as the main skill.")
+    if contacts is not None and skill != "Bloodied Blade":
+        raise ValueError(f"bloodied_blade_contacts requires Bloodied Blade as the main skill, not {skill or 'none'}.")
     if _sigil_group(before):
         config["sigilOfPowerStages"] = 0
     inputs, custom = _config_inputs(client.call("export_build", build_id=work)["xml"])
@@ -1062,11 +1201,16 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
     main_rows = [r for r in rows if r.get("role") == "main"]
     if not main_rows or any(r.get("skill") != skill for r in main_rows):
         raise ValueError(f"PoB2's skill timings are not for the main skill {skill!r}.")
-    for r in main_rows:
-        _refuse_main(r, stats)
     main_group = first.get("main_group")
-
     groups = {g.get("index"): g for g in stats.get("skills") or []}
+    if skill == "Sword Slash":
+        # Only the selected plain Strike is used; the stance variants are checked as identities, not as hits.
+        _refuse_main(_sword_slash_strike(main_rows, groups.get(main_group) or {}), stats)
+        assumptions.append("Sword Slash: PoB2's weapon-granted default attack is profiled as its selected plain Strike. "
+                           "Shockwave, Blood Wave and Sand Disk need a stance and are left out.")
+    else:
+        for r in main_rows:
+            _refuse_main(r, stats)
     bite_group = _bite_group(groups, main_group) if with_bite else None
     curse_rows = [r for r in rows if r.get("role") == "curse"]
     manual = [r for r in curse_rows if not (groups.get(r.get("group")) or {}).get("spirit_reserved")]
@@ -1186,6 +1330,20 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
     simple = not (fuelled or curse_row or sigil_group or parts.get("dot_row") or parts.get("poison")
                   or parts["hit_row"].get("channelled"))
     clock = _cooldown_clock(parts, skill, simple=simple)
+    blade = None
+    if contacts is not None:
+        blade = _bloodied_blade(parts, main_rows, contacts, simple=simple and not clock)
+        parts = {**parts, "hit": blade["hit_per_press"]}
+        assumptions.append(
+            f"Bloodied Blade (hypothesis): {contacts} connected Strike{'s' if contacts != 1 else ''} per press, each worth "
+            f"PoB2's averaged hit per use of {blade['hit_per_contact']:.6g} (the mean of "
+            f"{'both hands' if blade['dual_wielding'] else 'the main hand'}, accuracy included), counted together when "
+            f"the {parts['action_seconds']:.4f} s press completes. Cost and time per press are PoB2's. Exact contact "
+            "counts and timings in game, Parry, explosions, stances and Bleeding are not modelled.")
+        warnings.append("bloodied_blade_contacts is a scenario hypothesis, not a PoB2 measurement. PoB2 reads one "
+                        f"averaged hit per use; {contacts} is the expected number of connected Strikes per tap.")
+    elif skill == "Bloodied Blade":
+        warnings.append(BLOODIED_BLADE_OMITTED)
     basic = basic_read = None
     if with_basic_attack:
         if not simple or not parts["hit"] > 0:
@@ -1238,6 +1396,9 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
         "phys_max_hit": need("phys_max_hit"),
         "block_chance": block,
     }
+    if blade and (profile["mana_leech"] or profile["life_leech"]):
+        raise ValueError("bloodied_blade_contacts needs a clean direct hit: PoB2 shows leech for the main skill, "
+                         "which would be counted per contact.")
     if d.get("es_recharge_to_life"):
         warnings.append("Energy Shield recharge applied to life is omitted from the simulation.")
     if profile["energy_shield"] and "es_recharge_rate" in d:
@@ -1404,6 +1565,7 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
             **({"sigil": sigil_data} if sigil_data else {}),
             **({"clock": clock} if clock else {}),
             **({"basic_attack": basic_read} if basic_read else {}),
+            **({"bloodied_blade": blade} if blade else {}),
             "hit": {k: parts["hit_row"].get(k) for k in ("skill", "stat_set_index", "stat_set_label", "hit_dps", "uses_per_second")},
             "debuff": {k: parts["dot_row"].get(k) for k in ("stat_set_index", "stat_set_label", "dot_dps", "duration")} if parts["dot_row"] else None,
             "curse": {k: curse_row.get(k) for k in ("skill", "group", "action_time", "curse_delay", "duration", "mana_cost")} if curse_row else None,

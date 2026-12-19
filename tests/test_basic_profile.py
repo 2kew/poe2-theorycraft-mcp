@@ -118,6 +118,7 @@ def test_capped_cooldown_skill_acts_at_its_cast_rate_and_keeps_hit_cost_and_leec
 
 def test_uncapped_and_cooldown_free_skills_keep_pob2_time() -> None:
     for main in (_row("Shroud", 2, action_time=0.8, cast_rate=1.25, uses_per_second=1.25, cooldown=0.5),
+                 _row("Shroud", 2, action_time=0.8, cast_rate=None, uses_per_second=1.25, cooldown=0.5),
                  _row("Shroud", 2, action_time=0.8, cast_rate=1.25, uses_per_second=1.25),
                  _row("Shroud", 2, action_time=0.8, uses_per_second=1.25, cast_rate=None, cooldown=4.0)):
         res = _measure(Scripted(_groups(), {1: [_stab()], 2: [main]}, mana_leech=3.0))

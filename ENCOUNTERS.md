@@ -33,6 +33,12 @@ PoB2's physical maximum hit already includes usable Runic Ward. The simulator sc
 
 The presets are editable assumptions. Mapping treats each pack as one target with `target_life` and credits `kills_per_pack` kills on clear. To compare six weak enemies hit simultaneously against six fought in sequence you would need different effective pack life. Geometry, monster AI, individual rare modifiers and server timing are outside this model.
 
+### Starting life and mana
+
+Set `start_life` and `start_mana` to the points shown when the player first has control. For example, a character at 40 of 50 life and 48 of 48 mana can use `"start_life": 40` and omit mana. Omitted or null pools start full. Life must be positive, mana can be zero and neither can exceed the measured maximum.
+
+The simulator applies these values once, before checking whether to drink a flask. Each comparison starts with the same values. Recovery, pack changes and phase breaks follow the normal timeline. Maximum pools, incoming hit scaling, starting flask charges, Energy Shield and Ward stay unchanged. With a positive `trace_limit`, inspect `example.start_resources` and the first trace event.
+
 ### A specific campaign target
 
 PoB2's presets assume a level that follows the character and endgame-style defences: the Boss preset gives 30% Fire, Cold and Lightning resistance. A real campaign enemy can differ a lot. The example below assumes a level 1 boss with 3 armour and zero elemental and Chaos resistance. For `boss`, `rare`, `mapping` and `emergency`, add `enemy_defences` with the enemy's `level` (required, 1 to 85) and any of `armour`, `evasion`, `fire_resist`, `cold_resist`, `lightning_resist` and `chaos_resist` you actually know. Values are whole numbers. Armour and evasion range from 0 to 10,000,000 and resistances from -100 to 75. A literal `0` is applied as zero. Pinnacle and uber fights keep PoB2's own presets.
@@ -97,11 +103,19 @@ Hits use the stage when they land. Lingering damage retains the multiplier at ap
 
 ### Basic attacks between casts
 
+PoB2 can list defensives such as Raise Shield or Parry as default attacks too. If it lists two enabled candidates on the same weapon set, the simulator refuses the fallback.
+
 Set `use_basic_attack: true` to let the character swing the weapon's own default attack while the main skill waits for mana or its cooldown. It is off by default. Off, the profile, the scenario echo and every result keep their earlier shape. The simulator reads the attack PoB2 grants for the weapons, such as Dagger Stab or Bow Shot, on the same disposable copy, enemy and weapon set as the main skill. It accepts exactly one enabled Default Attack group on that weapon set with one stat set and no supports, cost, cooldown, reload, repeats, charges, Impale or damage over time. A default attack on another weapon set, or more than one candidate, is refused rather than guessed. The main skill must be a standalone direct hit. Curses, Sigil of Power, channels, poison, Viper's Bite, Falling Thunder combos and damage-over-time profiles are refused.
 
 The basic attack is never used just because the main skill would not fit the window. Once started it finishes. It pays nothing, starts no cooldown and leeches at its own PoB2 rate. Compare `prediction.basic_attack` (mean uses, damage and `seconds` per trial) with `alternatives.without_basic_attack`, which repeats the same trials with the basic attack switched off.
 
 PoB2 reports a cooldown-limited skill's time per use as its cooldown. Shroud, for example, shows 9.009 seconds. For a standalone direct hit the simulator uses one over PoB2's cast rate before that limit as the time each use takes. Shroud takes about 0.676 seconds. The cooldown runs separately from the start of each use. Damage, cost and leech per use stay as PoB2 gives them. This correction applies with or without `use_basic_attack`. Skills whose use rate also depends on repeats, reloads, stored uses, a chance to skip the cooldown or a linked debuff, curse or Sigil are refused instead. Check `measured.clock`.
+
+### Swords: Sword Slash and Bloodied Blade
+
+Sword Slash, the default attack PoB2 grants for swords, can be the main skill when its plain Strike is selected. The simulator checks that the group is PoB2's own weapon-granted Sword Slash with exactly its four known stat sets (Strike, Shockwave, Blood Wave and Sand Disk), no supports and no repeats, and that its damage per use is the mean of the hands' damage. Only the Strike is held to the usual main-skill guards. The stance variants are left out. A selected stance variant is refused. As a basic attack between casts Sword Slash is still refused, because it has several stat sets.
+
+Bloodied Blade's gem describes two slashing Strikes per use, and an extra main hand Hit when dual wielding. PoB2 reads one averaged hit per use, and that stays the default, with a warning that it likely undercounts. Set `bloodied_blade_contacts` (an integer, 1 or 2 with one sword, up to 3 when dual wielding) to test how many Strikes connect per tap of uncharged Bloodied Blade. Each contact is worth PoB2's averaged hit per use, the mean of the hands' damage with accuracy included. The contacts land together when the press completes, and the cost and time per press stay PoB2's. This is a scenario hypothesis. It does not claim exact contact counts or timings in game, and Parry, explosions, stances and Bleeding are not modelled. Only a clean direct hit is accepted: the Strikes stat set of `ChannelledBloodiedBladePlayer`, no supports, repeats, leech, gain on hit, charges, curse, Sigil, damage over time, basic attack or Viper's Bite, and when dual wielding equal hand damage and speed. Anything else is refused. Check `measured.bloodied_blade`.
 
 ### Energy Shield recharge
 

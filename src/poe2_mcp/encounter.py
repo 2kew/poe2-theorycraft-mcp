@@ -30,7 +30,7 @@ from typing import Any
 
 __all__ = [
     "simulate", "ASSUMPTIONS", "COMPOUND_ASSUMPTIONS", "WARD_ASSUMPTIONS", "ES_RECHARGE_ASSUMPTIONS", "POISON_ASSUMPTIONS", "BITE_ASSUMPTIONS", "PHASE_ASSUMPTIONS", "SIGIL_ASSUMPTIONS", "KINDS", "TIME_FIELDS",
-    "BASIC_ATTACK_ASSUMPTIONS", "BASIC_ATTACK_FIELDS", "MODEL",
+    "BASIC_ATTACK_ASSUMPTIONS", "BASIC_ATTACK_FIELDS", "START_RESOURCE_ASSUMPTIONS", "START_RESOURCE_FIELDS", "MODEL",
 ]
 
 MODEL = "abstract_encounter_v1"
@@ -282,6 +282,17 @@ BASIC_ATTACK_ASSUMPTIONS = (
     "are refused with a basic attack.",
 )
 
+START_RESOURCE_FIELDS = ("start_life", "start_mana")  # optional scenario keys, absolute points at first control
+START_RESOURCE_ASSUMPTIONS = (
+    "start_life and start_mana are absolute life and mana when the player first has control (for example when the "
+    "boss bar appears). They are set once before the first engagement and never restored on kills or phase changes; "
+    "a pool without one starts full. Maximum life and mana are unchanged.",
+    "Only current life and mana move: energy shield, Ward, flask charges and channel fuel keep their usual starts. "
+    "Flasks may be drunk at time 0 if a starting pool is below its threshold or cannot pay the next main use.",
+    "Incoming physical damage still scales with the full maximum pool (life + energy shield + Ward) relative to "
+    "phys_max_hit, not with the reduced starting life, so a lower start_life only means less to lose.",
+)
+
 
 def _num(d: dict[str, Any], key: str, default: float = 0.0) -> float:
     v = d.get(key)
@@ -290,6 +301,26 @@ def _num(d: dict[str, Any], key: str, default: float = 0.0) -> float:
 
 def _prob(v: Any) -> float:
     return max(0.0, min(1.0, float(v or 0.0)))
+
+
+def _start_resource(s: dict[str, Any], key: str, maximum: float, *, zero_ok: bool) -> float | None:
+    """Validate an optional absolute start_life/start_mana; None (absent) means start full. Never clamped."""
+    v = s.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, numbers.Real) or isinstance(v, bool):
+        raise ValueError(f"{key} must be a number of {key.split('_')[1]} points, not {type(v).__name__}")
+    try:
+        v = float(v)
+    except OverflowError:
+        raise ValueError(f"{key} exceeds the supported range") from None
+    if not math.isfinite(v):
+        raise ValueError(f"{key} must be finite")
+    low_ok = v >= 0 if zero_ok else v > 0
+    if not low_ok or v > maximum:
+        bound = "0 <=" if zero_ok else "0 <"
+        raise ValueError(f"{key} must satisfy {bound} {key} <= maximum {key.split('_')[1]} ({maximum:g}), got {v:g}")
+    return v
 
 
 def _es_recharge_spec(raw: Any, max_es: float) -> dict[str, float] | None:
@@ -428,6 +459,9 @@ class _Encounter:
         )
         self.max_mana = max(0.0, float(p["mana"]))
         self.max_life = max(0.0, float(p["life"]))
+        self.start_life_set = _start_resource(scenario, "start_life", self.max_life, zero_ok=False)
+        self.start_mana_set = _start_resource(scenario, "start_mana", self.max_mana, zero_ok=True)
+        self.start_overridden = self.start_life_set is not None or self.start_mana_set is not None
         self.max_es = max(0.0, float(p["energy_shield"]))
         self.es_recharge = _es_recharge_spec(p.get("es_recharge"), self.max_es)
         self.mana_regen = float(p["mana_regen"])
@@ -694,7 +728,11 @@ class _Encounter:
 
         # State.
         self.t = 0.0
-        self.mana, self.life, self.es = self.max_mana, self.max_life, self.max_es
+        # Set once, before the first engagement; nothing later restores them (kills and phases keep current pools).
+        self.mana = self.max_mana if self.start_mana_set is None else self.start_mana_set
+        self.life = self.max_life if self.start_life_set is None else self.start_life_set
+        self.start_mana, self.start_life = self.mana, self.life
+        self.es = self.max_es
         self.ward = self.max_ward
         self.min_mana, self.min_life = self.mana, self.life
         self.outcome: str | None = None
@@ -1918,6 +1956,8 @@ class _Encounter:
         if self.end <= EPS:
             self.outcome = "timeout"
             return
+        if self.start_overridden:
+            self._trace("start", start_life=self.start_life, start_mana=self.start_mana)
         self._engage()
         while self.outcome is None:
             if self.t >= self.end - EPS:
@@ -2090,8 +2130,26 @@ class _Encounter:
             + (list(POISON_ASSUMPTIONS) if self.poison else [])
             + (list(POISON_RECENT_ASSUMPTIONS) if self.poison and self.poison["durations"] is not None else [])
             + (list(BITE_ASSUMPTIONS) if self.bite else [])
-            + (list(BASIC_ATTACK_ASSUMPTIONS) if self.basic else []),
+            + (list(BASIC_ATTACK_ASSUMPTIONS) if self.basic else [])
+            + (list(START_RESOURCE_ASSUMPTIONS) if self.start_overridden else []),
         }
+        if self.start_overridden:
+            out.update({
+                "start_life": r6(self.start_life),
+                "start_mana": r6(self.start_mana),
+                "start_resources": {
+                    "life": r6(self.start_life),
+                    "mana": r6(self.start_mana),
+                    "max_life": r6(self.max_life),
+                    "max_mana": r6(self.max_mana),
+                    "life_fraction": r6(self.start_life / self.max_life) if self.max_life > 0 else None,
+                    "mana_fraction": r6(self.start_mana / self.max_mana) if self.max_mana > 0 else None,
+                    "overridden": [k for k, v in (("start_life", self.start_life_set),
+                                                  ("start_mana", self.start_mana_set)) if v is not None],
+                    "applied_at_seconds": 0.0,
+                    "applied": "once_before_first_engagement",
+                },
+            })
         if self.basic:
             out.update({
                 "basic_attack_skill": self.basic["skill"],

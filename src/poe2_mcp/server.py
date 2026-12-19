@@ -1363,6 +1363,8 @@ def simulate_encounter(
     Viper's Bite after that many presses. bite_conversion selects all live regular poisons ("all")
     or just the damaging stacks ("strongest"). Both are hypotheses. Serpent hits, Ambush, Virulent
     Burst and Plague Bearer releases are omitted. Compare prediction.bite with alternatives.without_bite.
+    Optional start_life and start_mana are absolute points at first control, at most the measured maxima.
+    Life must be positive. Mana can be zero. Omitted pools start full. Neither value resets between targets.
     use_basic_attack=true (default false) also measures the enabled weapon default attack PoB2 grants on the
     main skill's own weapon set (for example Dagger Stab beside Shroud, or Bow Shot) and swings it only while
     the main skill waits for mana or its cooldown. Only one unambiguous, single-stat-set, cost-free direct hit
@@ -1370,6 +1372,11 @@ def simulate_encounter(
     skill. Swaps, curses, Sigil, channels, poison, combos and damage-over-time profiles are refused. Compare
     prediction.basic_attack with alternatives.without_basic_attack. A main skill PoB2 limits by its cooldown
     uses 1/cast rate for each use and waits out the cooldown separately.
+    Sword Slash (the sword default attack) can be the main skill only as its selected plain Strike.
+    bloodied_blade_contacts (integer, optional) is a hypothesis of connected Strikes per tap of uncharged
+    Bloodied Blade: 1 or 2 with one sword, up to 3 when dual wielding. Each counts PoB2's averaged hit per use;
+    cost and time stay per press. Without it Bloodied Blade counts one hit and warns that this likely undercounts.
+    Only a clean direct hit with equal hands is accepted. Check measured.bloodied_blade.
     For Sigil of Power set sigil_position to return (default) or leave after movement. If the skill
     uses another weapon set supply sigil_swap_seconds for both swaps combined or set use_sigil=false.
     flask_overrides accepts mana_flask or life_flask with charges, capacity, cost, recovery, seconds, per_kill
