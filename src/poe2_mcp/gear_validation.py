@@ -180,6 +180,7 @@ class _Item:
     has_sockets: bool = False
     socket_count: int = 0
     rune_names: list[str] = field(default_factory=list)
+    declared_runes: list[str] = field(default_factory=list)  # each 'Rune:' value as written, None included
     catalyst_tags: frozenset[str] = frozenset()
     catalyst_quality: int = 0
     uncertain: list[str] = field(default_factory=list)
@@ -282,6 +283,8 @@ def _parse_item(raw_text: str, bases: dict[str, Any]) -> _Item:
 
         spec = _SPEC_RE.match(text)
         key, value = spec.groups() if spec else ("", "")
+        if text == "Rune:":
+            key = "Rune"
         if key == "Item Level":
             digits = re.match(r"\d+", value)
             item.item_level = int(digits.group()) if digits else None
@@ -293,8 +296,10 @@ def _parse_item(raw_text: str, bases: dict[str, Any]) -> _Item:
             item.has_sockets = True
             count = len(value.split()) if key == "Sockets" else 0
             item.socket_count = max(item.socket_count, min(_MAX_SOCKETS, count))
-            if key == "Rune" and value.lower() != "none":
-                item.rune_names.append(value.lower())
+            if key == "Rune":
+                item.declared_runes.append(value.strip())
+                if value.lower() != "none":
+                    item.rune_names.append(value.lower())
         elif key == "Selected Variant":
             selected_variant = value
         elif key == "CatalystQuality":
@@ -370,6 +375,7 @@ class _Data:
     essences: dict[str, set[str]]
     emotions: list[dict[str, Any]]
     runes: dict[str, list[_Mod]]  # keyed by augment slot
+    rune_table_names: frozenset[str] = frozenset()  # ModRunes keys: PoB2 matches 'Rune:' names to these exactly
 
 
 def _id_fits_base(mod_id: str, tags: frozenset[str]) -> bool:
@@ -478,7 +484,8 @@ def _load_data() -> _Data:
             essences.setdefault(item_class, set()).add(mod_id)
 
     runes: dict[str, list[_Mod]] = {}
-    for rune, slots in load("ModRunes").items():
+    rune_table = load("ModRunes")
+    for rune, slots in rune_table.items():
         for slot, raw in slots.items():
             if isinstance(raw, dict):
                 runes.setdefault(slot, []).append(_make_mod(f"{rune} ({slot})", raw))
@@ -493,6 +500,7 @@ def _load_data() -> _Data:
         essences=essences,
         emotions=list(load("LiquidEmotions").values()),
         runes=runes,
+        rune_table_names=frozenset(str(name) for name in rune_table),
     )
 
 
@@ -1001,6 +1009,39 @@ class _Checker:
                     **details,
                 )
 
+    def check_rune_names(self) -> None:
+        """Flag 'Rune:' values PoB2 does not know. PoB2 looks the exact name up and skips an unknown one, so that socket gives nothing."""
+        known = self.data.rune_table_names
+        if not self.item.declared_runes:
+            return
+        by_lower = {name.lower(): name for name in known}
+        for socket, value in enumerate(self.item.declared_runes, 1):
+            if value == "None" or value in known:
+                continue
+            exact = by_lower.get(value.lower())
+            looks_like_modifier = bool(re.search(r"\d|%", value))
+            details: dict[str, Any] = {"rune": value, "socket": socket, "looks_like_modifier": looks_like_modifier}
+            if not value or value.lower() == "none":
+                fix = "Write 'Rune: None' for an empty socket or supply the exact rune name."
+            elif exact:
+                details["exact_name"] = exact
+                fix = f"Write it exactly as 'Rune: {exact}'."
+            else:
+                words = " ".join(re.sub(r"[^A-Za-z' ]+", " ", value).split())
+                details["lookup"] = {"tool": "search_bases_and_runes", "kind": "runes", "query": words}
+                what = "the rune's modifier, not its name" if looks_like_modifier else "not a rune or soul core name in the PoB2 tables"
+                fix = (
+                    f"This is {what}. Find the exact name for each socket with search_bases_and_runes "
+                    f"(kind 'runes', query '{words}') and write 'Rune: <name>', or 'Rune: None' for an empty socket."
+                )
+            self.report(
+                "error",
+                "unknown_rune_name",
+                f"runes[{socket - 1}]",
+                f"'Rune: {value}' does not name a rune PoB2 knows, so PoB2 ignores it and that socket gives nothing. {fix}",
+                **details,
+            )
+
     def check_runes(self, unique: _Unique | None = None) -> None:
         """Check that the item's sockets can hold runes that give all of its rune lines together."""
         effects: dict[str, dict[str, float]] = {}
@@ -1119,6 +1160,7 @@ class _Checker:
                 unique_bases=sorted(unique.bases),
             )
         self.check_implicits(unique, known_unique=unique is not None)
+        self.check_rune_names()
         self.check_runes(unique)
         for template, value in self.wanted.items():
             lines = self.stats[template]
@@ -1183,6 +1225,7 @@ class _Checker:
 
     def run(self) -> list[dict[str, Any]]:
         self.check_implicits()
+        self.check_rune_names()
         self.check_runes()
         if self.item.rarity == "RARE" and self.base.get("type") in ("Flask", "Charm"):
             self.report(

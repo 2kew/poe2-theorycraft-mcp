@@ -23,7 +23,7 @@ from poe2_mcp.pob_client import get_pob_client
 # Some apps cut this text after about 2,000 characters, so everything a model must know stands before DETAILS.
 INSTRUCTIONS = """You help Path of Exile 2 players build, check and improve characters. Many are new and do not know what to ask, so do the thinking for them.
 
-START: call `start_here` first (leveling_guide, endgame_guide, improve_character, change_build). Pass the player's class_name, weapon_type, main_skill and playstyle when known. Keep their choices. "Shadow dagger" means Shadow + Dagger. "Big hammer that blows up the screen" means Two Hand Mace + clear. Use the returned preferences at every stage. Only install files into the game or persist mechanic findings on explicit request.
+START: call `start_here` first. A player with a character or a problem (dying, low damage, mana, upgrades) gets improve_character: fix that character, no new build. leveling_guide, endgame_guide or change_build only when they ask for a guide, new build or reroll. Pass class_name, weapon_type, main_skill and playstyle when known and keep them. "Shadow dagger" means Shadow + Dagger. "Big hammer that blows up the screen" means Two Hand Mace + clear. Use the returned preferences throughout. Install into the game or record findings only on explicit request.
 
 RULES
 1. Every gem, item, passive, oil and number comes from a tool result in this conversation. PoE1 knowledge and memories of older PoE2 patches are wrong here.
@@ -176,15 +176,18 @@ def _shutdown_worker() -> None:
 
 @mcp.tool()
 def start_here(task: str = "", class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
-               player_limits: dict[str, Any] | None = None, ascendancy: str = "") -> dict[str, Any]:
-    """Call this first when a player wants a build, a guide or advice on a character.
+               player_limits: dict[str, Any] | None = None, ascendancy: str = "", character: str = "", concern: str = "") -> dict[str, Any]:
+    """Call this first when a player wants help with their character, a build or a guide.
 
-    `task`: leveling_guide, endgame_guide, improve_character or change_build. Returns the few questions worth asking (with
-    defaults), and matching rank, draft and guide fields. Use weapon_type="shield" for shield attacks,
+    `task`: improve_character (the default route whenever the player has a character or a concern such as dying, low damage,
+    mana or what to upgrade), leveling_guide, endgame_guide or change_build (only for a new build, guide or reroll).
+    For improve_character pass `character` (use "export" for a code or link, "name" for a named character) and `concern` in the player's words when
+    given; it returns only the missing questions and the steps to fix that character. Guides return the questions worth
+    asking (with defaults), and matching rank, draft and guide fields. Use weapon_type="shield" for shield attacks,
     "mace and shield" for both hands, max_buttons for controller limits. Pass class_name, ascendancy, main_skill
     and playstyle (clear, boss, balanced). Pass hard requirements in player_limits: level (exact checkpoint),
     spirit (reservation ceiling), max_buttons, no_swap, no_uniques, no_minions (no_pets), no_totems, self_found, total_exalted (all purchases). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
-    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode, player_limits, ascendancy)
+    return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode, player_limits, ascendancy, character, concern)
 
 
 @mcp.tool()
@@ -415,6 +418,7 @@ def create_build(
         build_id=build_id,
         config=cfg,
     )
+    upgrades.BUILD_ORIGIN.pop(str(res["build_id"]), None)
     return {"build_id": res["build_id"], "progression": progression_profile or assumed, "stats": _compact_stats(res["stats"])}
 
 
@@ -426,6 +430,7 @@ def import_build(
 ) -> dict[str, Any]:
     """Import an existing PoB2 share code, pobb.in URL, or XML string into a live session."""
     res = get_pob_client().call("import_build", code_or_xml=code_or_xml, name=name, build_id=build_id)
+    upgrades.BUILD_ORIGIN.pop(str(res["build_id"]), None)
     return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
 
 
@@ -474,7 +479,8 @@ def refresh_pob_character(name: str) -> dict[str, Any]:
     """
     res = saved_builds.run_pob_refresh_action("refresh", name=name)
     if res.get("ok") and res.get("build_id"):
-        origin = upgrades.BUILD_ORIGIN.setdefault(str(res["build_id"]), {})
+        origin: dict[str, Any] = {}
+        upgrades.BUILD_ORIGIN[str(res["build_id"])] = origin
         # The league is kept as the game names it and matched to a trade league when links are made, so a refresh
         # while the trade site is down does not pin a league that has since ended.
         origin["league"] = res.get("league")
@@ -482,8 +488,13 @@ def refresh_pob_character(name: str) -> dict[str, Any]:
             origin["can_trade"] = False
         elif trade := trade_search.trade_league_for(res.get("league")):
             res["trade_league"] = trade
-        if missing := (res.get("import_notes") or {}).get("passives_not_loaded"):
+        notes = res.get("import_notes") or {}
+        if missing := notes.get("passives_not_loaded"):
             origin["passives_not_loaded"] = int(missing.get("not_loaded") or 0)
+        if dropped := notes.get("items_not_imported"):
+            origin["missing_items"] = len(dropped)
+        if hands := notes.get("weapon_sets_without_main_hand"):
+            origin["check_weapon_sets"] = tuple(hand["set"] for hand in hands if not hand.get("assumed_shared"))
         try:
             res["skill_dps"] = _pick_main_skill(res["build_id"])
         except (RuntimeError, TimeoutError, KeyError):
@@ -504,6 +515,8 @@ def clone_build(
     res = get_pob_client().call("clone_build", source_build_id=source_build_id, new_build_id=new_build_id)
     if source_build_id in upgrades.BUILD_ORIGIN:
         upgrades.BUILD_ORIGIN[str(res["build_id"])] = dict(upgrades.BUILD_ORIGIN[source_build_id])
+    else:
+        upgrades.BUILD_ORIGIN.pop(str(res["build_id"]), None)
     return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
 
 
@@ -715,6 +728,9 @@ def equip_item(
     anoint: str = "",
 ) -> dict[str, Any]:
     """Equip a rare/custom item (`raw_text`), equip a Patch 1.0 unique by `unique_name`, or unequip `slot_name`.
+
+    Use one `Rune: Soul Core of Tacati` line per socket for that soul core. Use search_bases_and_runes
+    for exact names. Do not put a modifier such as +13% to Chaos Resistance in the name field.
 
     `anoint` alone anoints the worn amulet with that passive (replacing its anoint) and returns the oils it takes; it costs
     no passive points. `find_upgrades` with areas=['anoint'] measures every anoint first.
@@ -1012,10 +1028,17 @@ def find_upgrades(
     areas: list[str] | None = None,
     active_seconds: float = 1.0,
     period_seconds: float = 4.0,
+    self_found: bool = False,
+    equipment_checked: bool = False,
 ) -> dict[str, Any]:
     """What would improve this build most? Measures it the way an experienced player checks a character.
 
-    Use it for "what should I upgrade" and on every guide stage before publishing. `fix_first` lists unused slots, unmet
+    Read `advice.next_steps` first. Each step names the action, evidence and how to check it. When
+    `purchases_held_back` is present, treat rankings as provisional until you fix the setup and measure again.
+    Set equipment_checked=True only after verifying the missing gear against the game and correcting the copy.
+    This applies to one call and leaves other setup warnings in place.
+    Set self_found=True to skip shopping for any build, including imported codes. Check import warnings and
+    the active weapon set before deciding whether a change fits. `fix_first` lists unused slots, unmet
     requirements, low resistances and gem levels. `upgrades` ranks realistic gear for every worn rare (with a trade link),
     every possible anoint and better supports, each with its measured gain in damage and toughness. `best_for_survival` ranks
     the same changes by toughness alone, so there is no need to run it again for a character that dies. `next_passives` are the best
@@ -1024,17 +1047,18 @@ def find_upgrades(
     It takes one or two minutes. `areas` limits it to some of 'gear', 'anoint', 'supports', 'passives' if your app stops long calls."""
     with _conn() as conn:
         origin = upgrades.BUILD_ORIGIN.get(build_id, {})
+        can_trade = not self_found and origin.get("can_trade") is not False
         found = upgrades.find_upgrades(
             get_pob_client(), conn, build_id, goal=goal, budget=budget_exalted, areas=areas or upgrades.AREAS,
-            league=trade_search.trade_league_for(origin.get("league")) if origin.get("league") else None,
-            can_trade=origin.get("can_trade") is not False, active_seconds=active_seconds, period_seconds=period_seconds,
+            league=trade_search.trade_league_for(origin.get("league")) if can_trade and origin.get("league") else None,
+            can_trade=can_trade, active_seconds=active_seconds, period_seconds=period_seconds, equipment_checked=equipment_checked,
         )
-    if origin.get("can_trade") is False:
+    if not can_trade:
         # A solo self-found character cannot buy: the items are what to look for in drops and crafts.
         for key in ("upgrades", "best_for_survival"):
             for row in found.get(key) or []:
                 row.pop("trade_url", None)
-        found["trade_note"] = "This character is in a solo self-found league and cannot trade, so there are no trade links. Look for these stats on drops and crafts."
+        found["trade_note"] = "Trading is disabled for this analysis. Look for these stats on drops and crafts."
     return found
 
 
@@ -1940,9 +1964,10 @@ def _steps(task: str) -> str:
 
 @mcp.prompt()
 def improve_my_character(character_name: str, goal: str = "balanced", budget_exalted: str = "") -> str:
-    """Read my live character and tell me the best upgrades."""
-    money = f" They can spend about {budget_exalted} exalted orbs per item." if budget_exalted else ""
-    return f"Find the best upgrades for the player's character '{character_name}' (goal: {goal}).{money}\n" + _steps("improve_character")
+    """Read my live character, find what holds it back and tell me how to fix it, cheapest first."""
+    money = f" They can spend about {budget_exalted} exalted orbs per item." if budget_exalted else " They named no spending limit: free fixes first, and price anything that costs currency."
+    return (f"Help the player fix their existing character '{character_name}' (goal: {goal}). Keep the character; do not make a new build.{money}\n"
+            + _steps("improve_character"))
 
 
 @mcp.prompt()

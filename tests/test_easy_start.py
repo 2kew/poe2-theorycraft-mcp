@@ -87,6 +87,7 @@ def test_workflows_only_name_tools_that_exist() -> None:
         "how_to_play", "weapon_set", "mechanic_upkeep", "baseline_build_id", "second_pass", "live_checks_run", "improve_before_publishing", "damage_not_counted", "campaign_early", "campaign_late",
         "early_maps", "leveling_steps", "gem_levels", "gear_bases", "progression_profile", "max_level", "sign_in_required", "import_warnings",
         "build_id", "endgame_guide", "still_to_fix", "weapon_base", "class_name", "from_build_id", "guide_stage", "not_good_yet",
+        "setup_check", "fix_first", "budget_exalted", "player_limits",
     }  # fmt: skip
     for task, flow in workflows.WORKFLOWS.items():
         assert 1 <= len(flow["questions"]) <= 3
@@ -141,6 +142,17 @@ def test_upgrades_are_measured_and_explained(found: dict[str, Any]) -> None:
 def test_free_fixes_come_first(found: dict[str, Any]) -> None:
     text = " ".join(f["fix"] for f in found["fix_first"])
     assert "Boots: empty" in text and "Raise resistances to 75%" in text and "ascendancy points" in text
+
+
+def test_existing_character_can_skip_trade_even_outside_ssf(ranger: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(*args, **kwargs):
+        pytest.fail("Self-found advice must not construct a trade search")
+
+    monkeypatch.setattr(upgrades.trade_search, "trade_url", unexpected)
+    result = server.find_upgrades(ranger, goal="damage", areas=["gear"], self_found=True)
+    assert result["upgrades"] and "trade_url" not in json.dumps(result)
+    assert "Buy " not in json.dumps(result)
+    assert all(row["change"].startswith("Find or craft") for row in result["upgrades"])
 
 
 def test_suggested_items_are_possible_in_the_game(ranger: str) -> None:

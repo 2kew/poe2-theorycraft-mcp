@@ -6,6 +6,7 @@ a player who asks the right follow-up questions.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from poe2_mcp import db, draft_preferences
@@ -25,12 +26,16 @@ _QUESTIONS: dict[str, dict[str, str]] = {
         "default": "Starting from nothing: only items that drop or cost a few exalted.",
     },
     "character": {
-        "ask": "What is your character's name? (It is read through Path of Building on your PC; you may be asked to sign in on the official website once.) A Path of Building code or link also works.",
-        "default": "Skip this if they already gave a code or link. Otherwise take the highest-level character in the newest league from list_pob_characters, name it in the answer, and offer to redo it for another one.",
+        "ask": "Which character should I look at? Give its name (read through Path of Building on your PC; you may be asked to sign in on the official website once), or paste a Path of Building code or link.",
+        "default": "Use the character the player picked. If none is identified, ask for a name or export before accessing an account. Give general checks meanwhile.",
     },
     "problem": {
-        "ask": "What bothers you most: dying, bosses taking too long, or slow clearing?",
-        "default": "Balanced: more damage and more toughness.",
+        "ask": "What bothers you most: dying, low damage or slow bosses, running out of mana, or just what to upgrade next?",
+        "default": "Find the weakest part of the character first, then balanced upgrades: more damage and more toughness.",
+    },
+    "constraints": {
+        "ask": "Is there anything I must keep or avoid (your main skill, weapon or uniques, no trading, a spending limit)?",
+        "default": "Keep the class, ascendancy, main skill and weapon. Free fixes first. Price anything that costs currency and say whether it can drop or be crafted instead.",
     },
 }
 
@@ -70,6 +75,30 @@ _DAMAGE_STEP = (
 )
 
 WORKFLOWS: dict[str, dict[str, Any]] = {
+    # First on purpose: a player who already has a character, or a problem with one, wants it fixed, not a new build.
+    "improve_character": {
+        "for": "the player has a character or a concern about one: \"why do I die\", \"my damage is low\", \"I run out of mana\", \"what should I upgrade\"",
+        "questions": ["character", "problem", "constraints"],
+        "steps": [
+            "Read the character: refresh_pob_character with the name (list_pob_characters if unsure, pob_login only when sign_in_required), or import_build for a code or link. "
+            "Report any live refresh `import_warnings` first. A code or link is a snapshot. Confirm toggles, quest rewards, reservations and enemy settings before relying on it.",
+            "Keep the imported build_id as the untouched original. Make every change on a clone_build and compare each clone against the original.",
+            "Check the loadout before judging it: get_build_stats on the original. Confirm the main skill is what the player actually presses, which weapon set is active and what the swap set does, and read `setup_check`. "
+            "If the skill or weapon set looks wrong, ask once or say what you assumed. Run audit_unparsed_mods for anything PoB2 ignored.",
+            "Baseline checks before any spending: resistances, life and energy shield, hit limits, attributes, Spirit not negative, mana per use (estimate_rotation_cost, simulate_combat_loop) and comfort (audit_build_feel). "
+            "Name the one current bottleneck that best explains the concern: dying means defences, hit limits and recovery; low damage means setup, supports and `damage_not_counted`; mana means cost against regeneration, leech and flasks.",
+            "Practical low-cost fixes first, each measured on a clone: wrong configuration or quest rewards, unspent or wasted passives, empty slots and sockets, gem levels, better supports (optimize_supports), anoints, flasks. "
+            "Keep the main skill, class, ascendancy, weapon and player_limits. Never suggest a reroll unless the player asks for one.",
+            "find_upgrades on the original with the goal that matches the concern (survival for dying, damage for low damage, balanced otherwise). "
+            "Use the returned upgrade settings. Read advice and `fix_first` first. If purchases are held back, verify the setup and remeasure. Pass budget_exalted only for a per-item limit. For self-found players use drops and crafts.",
+            "Measure the best three or four upgrades on one clone each, then together, because gains do not add up exactly. Compare before and after at the same level, target and configuration. "
+            "For each one note the cost (free, drops, or price), the risk (what gets worse: resistances, attributes, hit limits, mana) and what the numbers do not show.",
+            _ENCOUNTER_STEP,
+            "Run review_build on the upgraded clone with baseline_build_id set to the original. Drop anything that breaks a player limit or the budget and recheck.",
+            "Answer the player in this order: the bottleneck in one sentence; what to fix now for free; then the upgrades from cheapest to most expensive with the measured before and after, cost and risk; "
+            "what is already fine; what is unknown or only estimated, and what to try in the game to confirm it. No guide, no new build, unless they ask.",
+        ],
+    },
     "leveling_guide": {
         "for": "\"I'm new\", \"how do I level\", \"a build for the campaign\"",
         "questions": ["experience", "style"],
@@ -100,18 +129,6 @@ WORKFLOWS: dict[str, dict[str, Any]] = {
             *_GUIDE_FINISH,
         ],
     },
-    "improve_character": {
-        "for": "\"what should I upgrade\", \"why do I die\", \"why is my damage low\"",
-        "questions": ["character", "problem", "budget"],
-        "steps": [
-            "refresh_pob_character with the name (list_pob_characters if unsure, pob_login only when sign_in_required), or import_build for a code or link. Tell the player about `import_warnings` first.",
-            "find_upgrades on the returned build_id with the matching goal (damage, survival or balanced) and their budget (10 exalted per item if they start from nothing). It checks unused slots, every worn rare, every anoint, supports and passives by measuring them.",
-            "If one gain looks too good, try it on a clone_build and measure again. Combine the top three on the clone, because gains do not add up exactly.",
-            _ENCOUNTER_STEP,
-            "Run review_build on the upgraded copy with baseline_build_id set to the original. Discard any over-budget tree and repeat the comparison at the same level and target.",
-            "Answer in this order: what is free to fix now; then three to five upgrades with the gain in percent and the trade link; then what is already good. Say what the numbers leave out.",
-        ],
-    },
     "change_build": {
         "for": "\"I have a level 90 Monk, what else can I play\"",
         "questions": ["style", "budget"],
@@ -131,11 +148,101 @@ QUALITY_BAR = [
 ]
 
 
+# The player's words for what is wrong, and the find_upgrades goal each one needs.
+_CONCERNS: dict[str, tuple[str, ...]] = {
+    "survival": ("die", "dies", "dying", "dead", "death", "deaths", "killed", "getting hit", "tank", "tanky", "defence", "defense",
+                 "one shot", "one-shot", "oneshot", "one-shotted", "survival", "survive", "squishy", "defences", "defenses", "tankier"),
+    "mana": ("mana", "resource", "out of mana", "sustain"),
+    "damage": ("damage", "dps", "slow boss", "bosses take", "kill", "clear", "clearing", "feels weak"),
+    "upgrades": ("upgrade", "improve", "better", "buy", "next", "gear"),
+}
+_GOAL_FOR_CONCERN = {"survival": "survival", "damage": "damage", "mana": "balanced", "upgrades": "balanced"}
+
+CHOOSE_TASK = (
+    "If the player already has a character, or mentions a problem with one (dying, low damage, mana, what to upgrade), use improve_character. "
+    "Use leveling_guide or endgame_guide only for a new build or guide, and change_build only when they want to play something else. Call start_here again with one of these."
+)
+
+
+def _concern(text: str) -> str:
+    words = (text or "").strip().lower()
+    if not words:
+        return ""
+    # Distinguish the enemy surviving from the player dying before matching isolated words.
+    words = re.sub(r"\b(?:kill(?:s|ing)?|one[- ]?shot(?:s|ting)?) me\b", "dying", words)
+    words = re.sub(r"\bone[- ]?shot (?:boss(?:es)?|enem(?:y|ies)|mobs?|monsters?)\b", "damage", words)
+    words = re.sub(r"\b(?:boss(?:es)?|enem(?:y|ies)|mobs?|monsters?|nothing|things|everything)\b[ '\w-]{0,64}?\b(?:die|dies|tanky)\b",
+                   lambda m: m.group() if re.search(r"\b(?:i|me|my)\b", m.group()) else "damage", words)
+    matches = {name for name, needles in _CONCERNS.items()
+               if any(re.search(r"\b" + re.escape(n) + r"\b", words) for n in needles)}
+    if {"survival", "damage"} <= matches:
+        return "mixed"
+    for name in _CONCERNS:
+        if name in matches:
+            return name
+    return "other"
+
+
+def _limits(player_limits: dict[str, Any] | None) -> dict[str, Any]:
+    if not player_limits:
+        return {}
+    from poe2_mcp.player_limits import normalize_limits
+    return normalize_limits(player_limits)
+
+
+def _improve_character(class_name: str, weapon: str, playstyle: str, main_skill: str, ascendancy: str,
+                       player_limits: dict[str, Any] | None, character: str, concern: str) -> dict[str, Any]:
+    """The intake for a player's existing character: read it, keep it, find what holds it back, fix the cheapest things first."""
+    flow = WORKFLOWS["improve_character"]
+    limits = _limits(player_limits)
+    keep = {k: v for k, v in (("class_name", class_name.strip()), ("ascendancy", ascendancy.strip()), ("main_skill", main_skill.strip()),
+                              ("weapon_type", weapon), ("playstyle", playstyle)) if v}
+    source = (character or "").strip()
+    kind = _concern(concern)
+    spending = limits.get("self_found") or "total_exalted" in limits
+    upgrades_hint: dict[str, Any] = {"goal": _GOAL_FOR_CONCERN.get(kind, "balanced")}
+    if limits.get("self_found") or limits.get("total_exalted") == 0:
+        upgrades_hint["self_found"] = True
+    questions = []
+    if not source:
+        questions.append(_QUESTIONS["character"])
+    if not kind:
+        questions.append(_QUESTIONS["problem"])
+    if not spending:
+        questions.append(_QUESTIONS["constraints"])
+    preferences: dict[str, Any] = {"keep": keep, "find_upgrades": upgrades_hint}
+    if source:
+        # Route using a source hint. Keep names, long share codes and XML out of the response.
+        export = source.lower() in {"export", "code", "link"} or "/" in source or source.startswith("<") or len(source) > 23
+        preferences["character"] = {"tool": "import_build" if export else "refresh_pob_character"}
+    if kind:
+        preferences["concern"] = {"means": kind}
+    if limits:
+        preferences["player_limits"] = limits
+    steps = list(flow["steps"])
+    if limits:
+        steps.insert(0, "Keep player_limits on every suggestion. Drop any upgrade that breaks one, and compare total prices against total_exalted, not only the price per item.")
+    return {
+        "task": "improve_character",
+        "ask_once": {
+            "how": "Ask only what the player has not said yet, all in one message. If they do not answer or do not know, use the default, say so, and go on. "
+                   "Do not ask about anything the character import can tell you.",
+            "questions": questions,
+        },
+        "preferences": preferences,
+        "steps": [f"{n}. {step}" for n, step in enumerate(steps, 1)],
+        "quality_bar": QUALITY_BAR,
+        "more": "The resource poe2://playbook has the details and the pitfalls (section: Improving a character).",
+    }
+
+
 def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
-               player_limits: dict[str, Any] | None = None, ascendancy: str = "") -> dict[str, Any]:
+               player_limits: dict[str, Any] | None = None, ascendancy: str = "", character: str = "", concern: str = "") -> dict[str, Any]:
     key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if key in ("", "fix_my_character") and (character.strip() or concern.strip()):
+        key = "improve_character"
     if key not in WORKFLOWS:
-        return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": "Call start_here again with one of these."}
+        return {"choose_task": {name: w["for"] for name, w in WORKFLOWS.items()}, "then": CHOOSE_TASK}
     flow = WORKFLOWS[key]
     mode = mode.strip().lower()
     if mode not in ("standard", "creative", "discovery"):
@@ -145,6 +252,8 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
         weapon = weapon_type.strip()
     else:
         weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""
+    if key == "improve_character":
+        return _improve_character(class_name, weapon, playstyle, main_skill, ascendancy, player_limits, character, concern)
     constraints = {k: v for k, v in (("class_name", class_name.strip()), ("weapon_type", weapon)) if v}
     if ascendancy.strip():
         constraints["ascendancy"] = ascendancy.strip()
@@ -182,8 +291,7 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
         draft.pop("main_skill", None)
         steps.insert(0, "Choose a ranked minion gem as the main skill for draft_stage. Minions is a family of skills.")
     if player_limits:
-        from poe2_mcp.player_limits import normalize_limits
-        limits = normalize_limits(player_limits)
+        limits = _limits(player_limits)
         for action in ("rank_main_skills", "discover_builds", "draft_stage", "guide"):
             if action in hints:
                 hints[action]["player_limits"] = limits

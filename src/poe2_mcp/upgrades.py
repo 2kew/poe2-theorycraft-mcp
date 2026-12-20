@@ -32,7 +32,7 @@ _WEAK_ANOINT = 8.0
 _KEEP_RE = re.compile(r"movement speed|to spirit$", re.I)
 _GEM_FIELDS = ("name", "gem_id", "variant_id", "level", "quality", "count", "enabled", "stat_set_index", "skill_part", "stage_count")
 AREAS = ("gear", "anoint", "supports", "passives")
-# What the refresh learned about a live character, by build id: its trade league and how many of its passives did not load.
+# Trade league and gaps in the live import. Keep counts and set numbers only for missing equipment.
 BUILD_ORIGIN: dict[str, dict[str, Any]] = {}
 _SUPPORTS_TESTED = 90  # the most fitting ones first; all of them would take half a minute per skill
 _ANOINT_LEVEL = 65  # the oils come from endgame content
@@ -186,7 +186,8 @@ def _lost(row: dict[str, Any], base: dict[str, Any]) -> tuple[str, ...]:
 
 
 def gear_upgrades(
-    client: PoB2Client, build_id: str, goal: str = "balanced", budget: float | None = None, stage_type: str = "endgame", league: str | None = None
+    client: PoB2Client, build_id: str, goal: str = "balanced", budget: float | None = None, stage_type: str = "endgame",
+    league: str | None = None, *, can_trade: bool = True,
 ) -> dict[str, Any]:
     """Compare every worn rare with a realistic item for the same slot. The gain shows how weak the worn one is."""
     measured = client.call("trade_weights", build_id=build_id, dps_weight=GOALS[goal][0], ehp_weight=GOALS[goal][1])
@@ -231,8 +232,11 @@ def gear_upgrades(
         if lost:
             skipped[key] = "A stronger item would cost resistances or attributes that the build needs. Fix those on another item first."
             continue
-        target = {**item, "lines": [x for x in item["lines"] if x["kind"] != "explicit"] + plan["keep"] + plan["lines"]}
-        search = trade_search.build_trade_searches({"items": [target], "level": level}, stage_type, level, budget)[key]
+        trade = {}
+        if can_trade:
+            target = {**item, "lines": [x for x in item["lines"] if x["kind"] != "explicit"] + plan["keep"] + plan["lines"]}
+            search = trade_search.build_trade_searches({"items": [target], "level": level}, stage_type, level, budget)[key]
+            trade["trade_url"] = trade_search.trade_url(search, league)
         rows.append(
             {
                 "slot": key,
@@ -240,7 +244,7 @@ def gear_upgrades(
                 "look_for": [line["text"] for line in plan["lines"]],
                 "keep_if_possible": [line["text"] for line in plan["keep"]],
                 **gain,
-                "trade_url": trade_search.trade_url(search, league),
+                **trade,
                 "_raw": row.get("raw"),
             }
         )
@@ -439,7 +443,8 @@ def _seconds(t: float) -> str:
 
 
 def fix_first(
-    client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage_type: str | None = None, review: dict[str, Any] | None = None
+    client: PoB2Client, conn: sqlite3.Connection, build_id: str, stage_type: str | None = None, review: dict[str, Any] | None = None,
+    *, equipment_checked: bool = False,
 ) -> list[dict[str, str]]:
     """Problems and unused things that cost nothing or little to fix. These come before any purchase.
 
@@ -468,7 +473,7 @@ def fix_first(
         quests = defence.get("spirit_from_quests")
         add(
             f"The skills that use Spirit need {-spirit:.0f} more than the character has" + (f" ({listed})." if listed else "."),
-            "The game switches off what cannot be paid. Drop one of them, or find more Spirit on gear."
+            "Verify the active buffs and quest rewards. If the deficit remains, reduce reservations or check how much Spirit the gear needs to supply."
             + (" The quest Spirit rewards are already counted here." if quests else
                " On an imported character, first check that the quest Spirit rewards are counted."),
         )
@@ -494,8 +499,7 @@ def fix_first(
             + f", and {income:.0f} mana per second comes back.",
             f"A full pool of {pool:.0f} lasts {_seconds(pool / (spend - income))}. "
             + (f"After that it can be used {income / cost:.1f} times per second instead of {rate:.1f}, " if cost and spend <= cost * rate + 1e-6 else "After that it can only be kept up part of the time, ")
-            + f"so real damage in a long fight "
-            f"is about {100 * income / spend:.0f}% of the number shown, before flasks. Look for a lower gem level, a support without a cost increase, mana leech, or more mana regeneration.",
+            + f"since recovery covers about {100 * income / spend:.0f}% of nonstop spending before flasks. Test a lower gem level, a cheaper support, mana leech or mana regeneration.",
         )
     target = RESIST_CAP if level >= 60 else 60 if level >= 45 else 0
     low = [f"{n} {defence[k]:.0f}%" for n, k in (("Fire", "fire_res"), ("Cold", "cold_res"), ("Lightning", "lightning_res")) if defence.get(k) is not None and defence[k] < target]
@@ -508,10 +512,13 @@ def fix_first(
     least = feel_audit.STAGE_TARGETS[stage]["max_hit_floor"]
     if 0 < weakest < least:
         add(
-            f"Too easy to kill in one hit: the biggest hit survived is {weakest:,.0f}, and about {least:,.0f} is the safe minimum for {stage.replace('_', ' ')}.",
-            "More maximum Life and Energy Shield help against everything. `best_for_survival` in find_upgrades lists the changes that add the most toughness.",
+            f"Check one-hit survival. The lowest measured hit limit is {weakest:,.0f}. The {stage.replace('_', ' ')} benchmark is {least:,.0f}.",
+            "Check the weakest hit type after each change. Average toughness can improve while one hit limit falls.",
         )
+    origin = {} if equipment_checked else BUILD_ORIGIN.get(build_id, {})
     for free in stats.get("unused_slots") or []:
+        if _EMPTY_ITEM_SLOT.match(free) and (origin.get("missing_items") or (origin.get("check_weapon_sets") and free.startswith("Weapon"))):
+            continue
         if "anoint" in free and level < _ANOINT_LEVEL:
             continue
         add(f"Use what is empty: {free}.", "An empty slot is the cheapest upgrade there is.")
@@ -639,6 +646,144 @@ def _window_gains(client, build_id, rows, apply, window):
     rows[:] = measured
 
 
+_UNMET_RE = re.compile(r"Unmet (Strength|Dexterity|Intelligence): (\d+) / (\d+)")
+_ADVICE_STEPS = 3
+_EMPTY_ITEM_SLOT = re.compile(r"^(Weapon 1|Weapon 2|Helmet|Body Armour|Gloves|Boots|Amulet|Ring 1|Ring 2|Belt): (empty|no quiver)")
+
+
+def _change(r: dict[str, Any]) -> str | None:
+    return r.get("change") or (f"Anoint the amulet with {r['anoint']}" if "anoint" in r else f"Take the passive {r['passive']}" if "passive" in r else None)
+
+
+def advice(
+    stats: dict[str, Any],
+    goal: str,
+    build_id: str = "",
+    review: dict[str, Any] | None = None,
+    ranked: list[dict[str, Any]] | None = None,
+    tough: list[dict[str, Any]] | None = None,
+    no_effect: list[str] | None = None,
+    can_trade: bool = True,
+    equipment_checked: bool = False,
+) -> dict[str, Any]:
+    """At most three next steps for an existing character, from numbers find_upgrades already has. No PoB2 calls.
+
+    Setup problems come first, because measured upgrades assume the build is set up as the game plays it. Only problems the
+    numbers show produce a step, so a healthy build gets its best measured change and nothing generic."""
+    char, defence = stats["character"], stats["defense"]
+    level = int(char.get("level") or 1)
+    setup: list[dict[str, Any]] = []
+    other: dict[str, dict[str, Any]] = {}
+
+    def step(kind: str, do: str, why: str, check: str, **extra: Any) -> dict[str, Any]:
+        return {"kind": kind, "do": do, "why": why, "check": check, **extra}
+
+    origin = BUILD_ORIGIN.get(build_id, {})
+    missing_items = origin.get("missing_items", 0)
+    sets = origin.get("check_weapon_sets", ())
+    check_gear = bool(missing_items or sets) and not equipment_checked
+    if check_gear:
+        why = []
+        if missing_items:
+            why.append(f"{missing_items} equipped item{'s' if missing_items != 1 else ''} did not load.")
+        if sets:
+            why.append(f"The main hand is missing or inferred for weapon set {', '.join(map(str, sets))}.")
+        setup.append(step("import_incomplete", "Compare the equipped items and weapon sets with the game.",
+                          " ".join(why), "Correct a copy and verify it against the game. Only then rerun with equipment_checked=True."))
+    if lost := int(origin.get("passives_not_loaded") or 0):
+        setup.append(step(
+            "import_incomplete", "Check the passive tree in game against this one, then refresh the character.",
+            f"{lost} allocated passive{'' if lost == 1 else 's'} did not load, so damage, attributes and Spirit here can be wrong.",
+            "Re-run after the refresh: the passive count should match the game.", passives_not_loaded=lost))
+    spare = 0 if lost or level < 30 else progression_validation.usual_passive_points(level) - int(char.get("passive_points_used") or 0)
+    unmet = [m for w in stats.get("warnings") or [] if (m := _UNMET_RE.search(w))]
+    if unmet:
+        need = {a: (int(have), int(want)) for a, have, want in (m.groups() for m in unmet)}
+        setup.append(step(
+            "unmet_requirement", "Get " + ", ".join(f"{w - h} more {a}" for a, (h, w) in need.items())
+            + (f" (about {spare} passive points are unspent)" if spare >= 5 else "") + ", or use a gem level or item with a lower requirement.",
+            "Gems and items whose requirement is not met do not work.",
+            "The requirement warning is gone from the build stats.", attributes={a: {"have": h, "need": w} for a, (h, w) in need.items()}))
+    if (spirit := defence.get("spirit_unreserved")) is not None and spirit < 0:
+        setup.append(step(
+            "spirit_overspent", f"Check active buffs and quest rewards against the game. If they match, free at least {math.ceil(-spirit)} Spirit by adjusting reservations.",
+            "The selected skills reserve more Spirit than this setup provides." + ("" if defence.get("spirit_from_quests") else " Quest Spirit may be missing from an import."),
+            "Unreserved Spirit is 0 or more.", spirit_unreserved=round(float(spirit))))
+    if no_effect:
+        setup.append(step("counted_but_inactive", "Fix what PoB2 counts but the game does not apply: " + "; ".join(no_effect[:2]),
+                          "The damage shown, and every gain measured from it, is too high until this is fixed.", "Re-run find_upgrades after the change."))
+
+    target = RESIST_CAP if level >= 60 else 60 if level >= 45 else 0
+    res = {n: float(defence[k]) for n, k in (("Fire", "fire_res"), ("Cold", "cold_res"), ("Lightning", "lightning_res")) if defence.get(k) is not None}
+    low = {n: v for n, v in res.items() if v < target}
+    stage = feel_audit.resolve_stage_type("campaign_early" if level < 34 else "campaign_late" if level < 65 else "early_maps" if level < 85 else "endgame", level)
+    hits = {k: float(v) for k in ("phys", "fire", "cold", "lightning") if (v := defence.get(f"{k}_max_hit"))}
+    benchmark = feel_audit.STAGE_TARGETS[stage]["max_hit_floor"]
+    if low:
+        worst = min(low, key=low.get)
+        other["defence"] = step(
+            "low_resistance", f"Raise {worst} resistance from {low[worst]:.0f}% to {target}%" + (f" (also low: {', '.join(f'{n} {v:.0f}%' for n, v in low.items() if n != worst)})" if len(low) > 1 else "") + ".",
+            f"Measured {worst} resistance is {low[worst]:.0f}%; {target}% is the usual aim at level {level}. Low resistance multiplies every elemental hit taken.",
+            "Resistances on gear, runes or passives; the in-game character sheet shows the same numbers.", measured={n: round(v) for n, v in low.items()}, aim=target)
+    elif hits and (weakest := min(hits, key=hits.get)) and hits[weakest] < benchmark:
+        other["defence"] = step(
+            "small_max_hit", f"Raise the biggest {weakest} hit survived with more Life, Energy Shield or mitigation.",
+            f"PoB2 says the biggest {weakest} hit survived is {hits[weakest]:,.0f}. A rough benchmark for {stage.replace('_', ' ')} is {benchmark:,.0f}; it is a guide, not a guarantee.",
+            "Compare the max hit after each change; best_for_survival lists measured options.", measured_max_hit=round(hits[weakest]), benchmark=benchmark)
+    if review and review.get("starved"):
+        cur = review["current"]
+        fix = review.get("best_swap") if review.get("superior") else None
+        other["resource"] = step(
+            "mana_shortfall", f"{review['skill']}: swap {fix['remove']} for {fix['add']}." if fix else "Add mana regeneration, mana leech or cost reduction, or carry a mana flask.",
+            f"Against a {review['enemy'].lower()} a full pool lasts about {_seconds(cur['seconds_to_empty'] or 0)} of nonstop use.",
+            "Use the skill on a boss and watch the mana globe; flasks and pauses are not counted.")
+    elif runs_dry(stats):
+        _, _, income, pool = mana_use(stats)
+        spend = mana_spend(stats)
+        other["resource"] = step(
+            "mana_shortfall", "Add mana regeneration, mana leech or cost reduction, or lower the skill's gem level.",
+            f"Used nonstop, the main skill spends about {spend:.0f} mana per second and {income:.0f} comes back, so a full pool of {pool:.0f} lasts about {_seconds(pool / (spend - income))}. "
+            "Real fights have pauses and flasks, so this is the worst case, not your damage.",
+            "Hold the skill on a tough enemy and watch the mana globe.")
+    if spare >= 5 and not unmet:
+        other["cheap"] = step("unspent_passives", f"Spend about {spare} unused passive points.",
+                              "Unspent points give nothing. This assumes every quest that gives points is done.",
+                              "next_passives lists measured choices near the current tree.", points=spare)
+    empty = [s.split(":")[0] for s in stats.get("unused_slots") or [] if _EMPTY_ITEM_SLOT.match(s)]
+    if empty and not check_gear and "cheap" not in other:
+        slots = ["Weapon 2 (quiver)" if s == "Weapon 2" and "Weapon 2: no quiver" in stats["unused_slots"] else s for s in empty[:3]]
+        other["cheap"] = step("empty_slot", f"Try compatible drops in {', '.join(slots)}.", "These slots appear empty in the selected setup.",
+                              "Check the active weapon set and compare the result before keeping the change.", slots=empty)
+
+    held = bool(setup)
+    if not held:
+        pool = (tough or []) if goal == "survival" else []
+        pick = next((r for r in [*pool, *(ranked or [])] if _change(r)), None)
+        if pick:
+            pick = {**pick, "change": _change(pick)}
+            gain = {k: pick[k] for k in ("damage_pct", "toughness_pct") if k in pick}
+            trade_off = [t for t in (pick.get("warning"), pick.get("needs_respec")) if t]
+            for metric, amount in gain.items():
+                label = metric.removesuffix("_pct")
+                if amount < 0 and f"Lowers {label} by" not in (pick.get("warning") or ""):
+                    trade_off.append(f"Lowers {label} by {-amount:.1f}%.")
+            other["measured"] = step(
+                "measured_change", (f"Test a replacement for {pick['slot']} on a copy." if can_trade and "slot" in pick else pick["change"] + "."),
+                "Measured on this build in PoB2: " + ", ".join(f"{k.split('_')[0]} {v:+.1f}%" for k, v in gain.items())
+                + (f" ({pick['damage_includes']})" if pick.get("damage_includes") else "") + ". One change on its own; gains do not add up.",
+                ("Look for the listed stats in drops and crafts." if not can_trade and "slot" in pick else
+                 "Compare a candidate's stats with look_for before paying." if "slot" in pick else "Re-check the numbers after the change."),
+                measured=gain, **({"trade_off": " ".join(trade_off)} if trade_off else {}),
+                **({"look_for": pick["look_for"]} if pick.get("look_for") else {}))
+    order = ("resource", "defence", "cheap", "measured") if goal == "damage" else ("defence", "resource", "cheap", "measured")
+    steps = [*setup, *(other[k] for k in order if k in other)][:_ADVICE_STEPS]
+    return {
+        "next_steps": [{"step": i, **s} for i, s in enumerate(steps, 1)],
+        **({"purchases_held_back": "Fix the setup first: measured upgrades assume the build works as shown, so none is suggested yet."} if held else {}),
+        **({} if steps else {"note": "No setup problem or clear measured gain was found."}),
+    }
+
+
 def find_upgrades(
     client: PoB2Client,
     conn: sqlite3.Connection,
@@ -651,6 +796,7 @@ def find_upgrades(
     can_trade: bool = True,
     active_seconds: float = 1.0,
     period_seconds: float = 4.0,
+    equipment_checked: bool = False,
 ) -> dict[str, Any]:
     if unknown := set(areas) - set(AREAS):
         raise ValueError(f"Unknown area {', '.join(sorted(unknown))}. Use {', '.join(AREAS)}.")
@@ -667,7 +813,8 @@ def find_upgrades(
     stats = client.call("get_stats", build_id=build_id)["stats"]
     level = int(stats["character"].get("level") or 1)
     stage = "endgame" if level >= 85 else "early_maps" if level >= 65 else "campaign_late" if level >= 34 else "campaign_early"
-    missing = [m["mechanic"] for m in damage_coverage.for_build(client, build_id).get("mechanics") or [] if m["needs_answer"] and m["mechanic"] != "Damage"]
+    coverage = damage_coverage.for_build(client, build_id)
+    missing = [m["mechanic"] for m in coverage.get("mechanics") or [] if m["needs_answer"] and m["mechanic"] != "Damage"]
     found_combo = find_impale_combo(client, build_id) if "Impale" in missing else None
     # Only a combo of the main skill, as the build uses it, replaces PoB2's damage. Anything else is reported, not used.
     combo = found_combo if found_combo and found_combo.get("available") else None
@@ -676,7 +823,7 @@ def find_upgrades(
         return _weight(r, goal)
 
     nothing: dict[str, Any] = {"upgrades": [], "already_fine": [], "not_checked": {}, "now": None}
-    gear = gear_upgrades(client, build_id, goal, budget, stage, league) if "gear" in areas else nothing
+    gear = gear_upgrades(client, build_id, goal, budget, stage, league, can_trade=can_trade) if "gear" in areas else nothing
     anoint = anoint_upgrades(client, conn, build_id, goal, top=8 if combo else 5) if "anoint" in areas and level >= _ANOINT_LEVEL else nothing
     window = {}
     if stats["offense"].get("main_skill_name") == "Essence Drain":
@@ -695,7 +842,7 @@ def find_upgrades(
     ranked: list[dict[str, Any]] = []
     for r in gear["upgrades"]:
         if can_trade:
-            ranked.append({"change": f"Buy a better item for {r['slot']}", "cost": "trade", **r})
+            ranked.append({"change": f"Compare a replacement for {r['slot']}", "cost": "trade", **r})
         else:
             # A solo self-found character cannot buy: the stats are what to look for in drops and crafts.
             r.pop("trade_url", None)
@@ -783,7 +930,7 @@ def find_upgrades(
         key=lambda r: -r["toughness_pct"],
     )[:3]
     ranked = sorted((r for r in ranked if weighed(r) >= 1), key=weighed, reverse=True)
-    fixes = fix_first(client, conn, build_id, review=review)
+    fixes = fix_first(client, conn, build_id, review=review, equipment_checked=equipment_checked)
     if runs_dry(stats) or (review and review.get("starved")):
         for r in ranked:
             # Anoints list what they give in `gives`, gear what to look for in `look_for`.
@@ -791,12 +938,12 @@ def find_upgrades(
                 r["warning"] = r.get("warning", "") + (" " if r.get("warning") else "") + (
                     "Faster use also spends mana faster, and the main skill already runs out of mana."
                 )
-    if any(f["fix"].startswith("Too easy to kill") for f in fixes):
+    if any(f["fix"].startswith("Check one-hit survival") for f in fixes):
         for r in ranked:
             if r.get("toughness_pct", 0) < 0:
                 r["warning"] = r.get("warning", "") + (" " if r.get("warning") else "") + (
-                    f"Lowers toughness by {-r['toughness_pct']:.1f}%, and this character already dies to one big hit. "
-                    "Buy one that also keeps the Life or Energy Shield of the item it replaces."
+                    f"Lowers toughness by {-r['toughness_pct']:.1f}%, and a hit limit is already below the stage benchmark. "
+                    "Look for a replacement that also keeps the current Life or Energy Shield bonus."
                 )
     for r in supports:
         if not r.get("replaces"):
@@ -808,6 +955,8 @@ def find_upgrades(
     return {
         "build_id": build_id,
         "goal": goal,
+        "advice": advice(stats, goal, build_id=build_id, review=review, ranked=ranked, tough=tough,
+                         no_effect=coverage.get("counted_but_has_no_effect") or [], can_trade=can_trade, equipment_checked=equipment_checked),
         "fix_first": fixes,
         "upgrades": ranked[:top],
         "best_for_survival": [
@@ -841,8 +990,9 @@ def find_upgrades(
             "PoB2's effective life against an average mix of hits, not in the biggest hit survived, so a conditional or evasion bonus can look "
             "better there than against one big hit. `passive_points_left` assumes every campaign quest that gives points is done. "
             "A support with `uses_free_socket` goes into an empty support socket. Items in `look_for` are realistic, "
-            "not perfect, rolls. Tell the player `fix_first` before any purchase, then the top upgrades in plain words with their links "
-            "(the trade site needs a login)."
+            "not perfect, rolls. Check `advice` and `fix_first` before acting on a ranking. "
+            + ("Trade links are searches. Check price and availability before spending." if can_trade else
+               "Use the listed stats to compare drops and crafts.")
             + (" Supports and passives are ranked without the mechanics in damage_not_counted or Impale, so check them before recommending." if missing else "")
         ),
     }

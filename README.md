@@ -1,10 +1,12 @@
 # PoE2 Theorycraft MCP
 
-Ask an AI for Path of Exile 2 builds, guides and upgrades, and have it check its answers in [Path of Building for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2) instead of guessing. It runs on your own PC and plugs into Claude, Codex, OpenCode or any other app that supports MCP tools.
+Bring the Path of Exile 2 character you already play. Give your AI a character name or a Path of Building export and tell it where you're struggling.
 
-**See what it makes:** [example guides](https://2kew.github.io/poe2-theorycraft-mcp/)
+> My Ranger keeps dying in maps. Keep Lightning Arrow. I don't trade. What can I fix tonight with what I already have?
 
-**Test a fight.** Ask the agent to compare a lone boss and a pack with your available mana flask, time to dodge and real attack windows. The new `simulate_encounter` tool gives conditional forecasts. [The encounter guide](ENCOUNTERS.md) shows how to compare them with held-out gameplay video. Real-game accuracy has not been established.
+The advisor checks your setup in [Path of Building for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2), tests changes on copies and explains what each one gains and gives up. Start with free fixes. If you trade, name a total budget or a limit per item. Trade links are searches, and prices need checking.
+
+The tools run on your PC and work with Claude, Codex, OpenCode or any other app that supports MCP tools.
 
 MIT licensed (see [LICENSE](LICENSE)). This project is independent of Grinding Gear Games and the Path of Building maintainers. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
 
@@ -30,23 +32,31 @@ That downloads everything, tests it, and prints the exact lines to paste into yo
 
 You do not need to know the game well. The AI asks at most three short questions, uses sensible defaults for the rest, and checks the things an experienced player would check.
 
+Already playing a character? Start there. The AI reads it, keeps your skill and class, finds what holds it back, and suggests free fixes before anything you have to buy.
+
 | You want | Say |
 |---|---|
+| To stop dying | "Why does my character *Name* keep dying, and what fixes it?" |
+| More damage | "My character *Name* kills bosses too slowly. What is holding the damage back?" |
+| Enough mana | "*Name* runs out of mana in long fights. Fix it without dropping my main skill." |
+| Your character improved | "Look at my character *Name* and tell me the best upgrades, cheapest first. I don't trade." |
 | A first character | "I'm new to Path of Exile 2. Make me a leveling guide for an easy, safe build." |
 | A specific weapon | "I want to play Shadow with daggers. What do I take first and how do I get to maps with gear I find?" |
 | A way to play | "I want a big hammer that blows up the screen. Start cheap and show me how to handle bosses." |
 | A strong endgame build | "Make me an endgame guide for a Deadeye. I can spend about 50 exalted per item." |
-| Your character improved | "Look at my character *Name* and tell me the best upgrades, cheapest first." |
-| To stop dying | "Why does my character *Name* keep dying, and what fixes it?" |
 | Something different | "I have a level 90 Monk. What else could I play?" |
 
-A guide shows what to press while mapping and on bosses, the passive tree step by step, gear for a cheap, a normal and an expensive version with trade links (log in to the trade site first), and a build file that you can follow inside the game.
+For an existing character, expect up to three priorities, the evidence behind each one and a way to check it in game. If the import looks incomplete, verify it before spending currency.
+
+**Test a fight.** Ask the agent to compare a lone boss and a pack with your available mana flask, time to dodge and attack windows. The [encounter guide](ENCOUNTERS.md) explains the simulation assumptions. Real-game accuracy has not been established.
+
+Starting fresh? [Example guides](https://2kew.github.io/poe2-theorycraft-mcp/) show what to press while mapping and on bosses, the passive tree step by step, gear at three budgets and a build file you can follow inside the game.
 
 Guides and exported trees stay in `guides/` by default. Ask for installation explicitly to copy a tree into the game's BuildPlanner folder. Recording a finding in the shared mechanics ledger also requires a separate opt-in.
 
 The resource check estimates how much damage you can keep dealing after your starting pools run out. It counts leech while attacking and excludes flask refills. Ordinary damage for a drafted build excludes manually applied curses. The buffed estimate can include them. A skill with good pack coverage still needs testing in maps.
 
-Reading your character uses Path of Building's own sign-in on the official website. Never paste a password, cookie or token into a chat.
+Refreshing your character by name uses Path of Building's own sign-in on the official website. You can also supply a build export. Never paste a password, cookie or token into a chat.
 
 **How far to trust it.** Damage numbers are Path of Building calculations plus labelled estimates for things it does not model. They are good for comparing two choices and are not a promise of what you will see in the game. Traps are counted once per cooldown, and their poison, ignite and bleed are scaled to match, which is close but not exact. Totems show one totem's damage, with a note that estimates the total when you can place more than one. A weaker AI model can still make mistakes, so use the strongest one you have for a full guide.
 
@@ -145,7 +155,7 @@ The normal workflow needs only PoB2 and the small lookup files in this repositor
 
 ## Tool reference
 
-- **Start:** `start_here` (which questions, defaults and steps fit a request), `find_upgrades` (what would improve a build most), `rank_main_skills` (which skills are strong at a level), `draft_stage` (a complete, measured guide stage in one call), `spend_passive_points` and `equip_realistic_gear` (its tree and gear parts on their own)
+- **Start:** `start_here` (which questions, defaults and steps fit a request; `improve_character` for a character you already play), `find_upgrades` (what would improve a build most), `rank_main_skills` (which skills are strong at a level), `draft_stage` (a complete, measured guide stage in one call), `spend_passive_points` and `equip_realistic_gear` (its tree and gear parts on their own)
 - **Game Data & Routing:** `get_patch_info`, `get_class_overview`, `search_gems`, `search_uniques`, `search_passives`, `search_bases_and_runes`, `find_shortest_passive_path`
 - **Interaction Discovery:** `find_synergies`, `find_mechanic_loops`, `find_scaling_stacks`, `suggest_pivots`
 - **Live PoB2 Builder:** `create_build`, `import_build`, `clone_build`, `set_class_and_level`, `modify_passives`, `set_skill_setup`, `equip_item`, `set_config`, `get_build_stats`

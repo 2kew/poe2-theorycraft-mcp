@@ -1,6 +1,8 @@
 # PoE2 Theorycrafting Agent Playbook (Patch 1.0.0+)
 
-Call `start_here` first with the task and any class, weapon, skill or style the player already chose. Carry the returned preferences into ranking, every draft and the guide. A Shadow dagger player wants a Shadow wielding a Dagger. For a big hammer that clears the screen, pass `weapon_type="Two Hand Mace"` and `playstyle="clear"`. Compare how several skills reach packs. Explain what starts a chain and what happens on a lone boss. Respect a named skill even if another ranks higher. When the player leaves the choice open, compare different ways to play from the shortlist.
+**Fix the character the player has before offering a new one.** For example, call `start_here("improve_character", character="export", concern="mana runs out on bosses")` and follow "Improving a character". Use `character="name"` for a live character or omit it if the source is unknown. Send the actual name or export only to the tool that reads it. Offer a guide, a new build or a reroll only on request.
+
+For guides, call `start_here` first with the task and any class, weapon, skill or style the player already chose. Carry the returned preferences into ranking, every draft and the guide. A Shadow dagger player wants a Shadow wielding a Dagger. For a big hammer that clears the screen, pass `weapon_type="Two Hand Mace"` and `playstyle="clear"`. Compare how several skills reach packs. Explain what starts a chain and what happens on a lone boss. Respect a named skill even if another ranks higher. When the player leaves the choice open, compare different ways to play from the shortlist.
 
 Keep exports local. Use `install_to_game=true` only on an explicit request to install. Keep hypotheses in the guide. To persist a finding the player asked to save, pass `confirm_write=true`.
 
@@ -26,12 +28,18 @@ Keep the returned build ID as the baseline and clone it for changes. Verify the 
 
 If a live import reports negative Spirit, check PoB's quest reward settings before recommending a gear or aura change. PoB can import the Spirit rewards for King In The Mists, Ignagduk and Lythara as unchecked. Test confirmed rewards on a clone. Label unconfirmed rewards as assumptions and keep the raw result available for comparison.
 
-### Improving a character ("what should I upgrade?")
+### Improving a character ("why do I die", "my damage is low", "I run out of mana", "what should I upgrade?")
 
-1. `refresh_pob_character`, or `import_build` for a code or link. Mention `import_warnings` first.
-2. `find_upgrades(build_id, goal, budget_exalted)`. It measures realistic replacements for every worn rare, every possible anoint, supports and reachable passives, and lists unused slots and unmet requirements in `fix_first`. On an Impale build it measures the whole combo.
-3. Check surprising gains on a `clone_build`. Put the top changes together there, because the gains do not add up exactly.
-4. Answer with free fixes first, then three to five upgrades (gain, what to look for, trade link), then what is already good.
+This is the first route for anyone who already plays a character. Ask only for what is missing: which character (name, code or link), what bothers them, and anything they must keep or avoid. Do not assume they trade or have a budget; ask, or price each purchase separately.
+
+1. **Read it.** `refresh_pob_character`, or `import_build` for a code or link. Mention `import_warnings` first, and say what an import does not carry (toggles, quest rewards, reservations, enemy settings).
+2. **Keep the original.** The imported build ID is the baseline and is never edited. Make every change on a `clone_build` and compare it against the original.
+3. **Check the loadout.** Confirm the main skill is the button the player presses, which weapon set is active and what the swap holds, and read `setup_check`. If something looks wrong, ask once or name the assumption. Run `audit_unparsed_mods` for modifiers PoB2 ignored. When a refresh misses equipped items or a main hand, correct a copy and verify it against the game. Only then run `find_upgrades` on that copy with `equipment_checked=True`. This confirmation applies to one call.
+4. **Baseline before spending.** Resistances, life and energy shield, hit limits, attributes, Spirit, mana per use (`estimate_rotation_cost`, `simulate_combat_loop`) and comfort (`audit_build_feel`). Name the one bottleneck behind the concern: dying means defences, hit limits and recovery; low damage means setup, supports and `damage_not_counted`; mana means cost against regeneration, leech and flasks.
+5. **Cheap fixes first**, each measured on a clone: configuration and quest rewards, unspent or wasted passives, empty slots and sockets, gem levels, supports, anoints and flasks. Keep the main skill, class, ascendancy, weapon and player limits.
+6. **Check upgrades.** Call `find_upgrades` with the baseline build ID and the settings in `preferences.find_upgrades`. Use `self_found=True` for no trade or zero spend, including on imports. Read `advice.next_steps` and `fix_first`. If `advice.purchases_held_back` is present, resolve the setup and measure again before recommending purchases. Use `budget_exalted` only for a named per-item limit. Check actual prices against any total budget and label unknown costs. Trade links are searches.
+7. **Matched before and after.** Measure the top three or four on clones, alone and together (gains do not add up exactly), at the same level, target and configuration. Note each one's cost, its risk (what gets worse) and what the numbers do not show. Run `review_build` on the upgraded clone with `baseline_build_id` set to the original.
+8. **Answer the player**: the bottleneck in one sentence; free fixes; upgrades from cheapest to most expensive with before and after, cost and risk; what is already fine; what is unknown and how to check it in the game. No guide checklist, no new build unless asked.
 
 ### A. Fresh Build ("I want an OP Deadeye / Assassin / etc.")
 1. Call `get_patch_info` and `get_class_overview(class_name)`.
