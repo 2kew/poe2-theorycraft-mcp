@@ -479,7 +479,9 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
     response = {**common, "finalists": optimized, "prototypes": probes, **plan, "mode": mode, "prior_research": prior,
                 "prototype_ids": [c["id"] for c in candidates],
                 "scope": "Bare characters with a typical weapon. Costs and stats will change with a full tree and gear. Linked DPS tests only those links. Treat all other interactions and pack coverage as hypotheses.",
-                "next": "Use draft_args to compare finalists, adding the chosen ascendancy. Keep discovery_factors, check the actual links, then run test_interaction. Grade survival and sustain separately from discovery potential."}
+                "next": "Use draft_args to compare finalists, adding the chosen ascendancy. Keep discovery_factors, check the actual links, then run test_interaction. "
+                        "The drafted build already has its discovery_factors, so test those on a draft made without them, and test only new changes on the drafted build. "
+                        "Grade survival and sustain separately from discovery potential."}
     if len(optimized) < winners:
         response["finalist_shortfall"] = winners - len(optimized)
         response["next"] = ("Inspect prototype blockers. Test missing setups manually before recommending them. "

@@ -196,6 +196,52 @@ def _c_inflate_b64(bridge: LuaJITBridge, state: int) -> int:
     return 1
 
 
+def _plain_node_id(key: Any) -> int | None:
+    """A passive node ID written as an int, an integral float or plain decimal digits; None for anything else."""
+    if isinstance(key, bool):
+        return None
+    if isinstance(key, int):
+        return key if key >= 0 else None
+    if isinstance(key, float):
+        return int(key) if key.is_integer() and key >= 0 else None
+    if isinstance(key, str):
+        # A float key reaches the worker as JSON text such as "8616.0".
+        m = re.fullmatch(r"\s*([0-9]+)(?:\.0*)?\s*", key)
+        return int(m.group(1)) if m else None
+    return None
+
+
+def normalize_attr_switches(value: Any) -> dict[str, Any]:
+    """`attr_switches` keyed by the node ID's plain digits, so 8616, 8616.0, "8616" and " 8616 " are one node.
+
+    JSON object keys are text; a Python caller may pass ints, and two spellings of one node must not both reach PoB2
+    with different choices. Keys that are not node IDs are passed on as text, and PoB2 reports them in `warnings`.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("attr_switches must map Attribute node IDs to 'str', 'dex' or 'int', e.g. {\"55342\": \"dex\"}.")
+
+    def same(choice: Any) -> Any:
+        # "str", " STR " and "Str" are one choice, as are 2, 2.0 and "2"; PoB2 reads them alike.
+        if isinstance(choice, str):
+            text = choice.strip().lower()
+            return int(text) if text.isdigit() and text.isascii() else text
+        number = _plain_node_id(choice)
+        return number if number is not None else choice
+
+    out: dict[str, Any] = {}
+    for key, choice in value.items():
+        node = _plain_node_id(key)
+        text = str(node) if node is not None else str(key)
+        if text in out and same(out[text]) != same(choice):
+            raise ValueError(
+                f"attr_switches gives node {text} two choices, {out[text]!r} and {choice!r}. Give it one. Nothing was changed."
+            )
+        out[text] = choice
+    return out
+
+
 class PoB2Runtime:
     """Manages an initialized LuaJIT PoB2 engine and named build sessions."""
 
@@ -301,6 +347,9 @@ class PoB2Runtime:
     def handle(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if action in self._NO_ROLLBACK_ACTIONS:
             return self._handle(action, params)
+        if action == "modify_passives":
+            # Checked before anything changes, so a bad request needs no rollback.
+            params = {**params, "attr_switches": normalize_attr_switches(params.get("attr_switches"))}
         if self.active_build_id:
             self._remember(self.active_build_id)
         # Any other failure (a mutation, create/import/clone, or a session switch inside _ensure_active) may

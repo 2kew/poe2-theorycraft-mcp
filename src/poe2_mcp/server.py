@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import json
 import re
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
@@ -37,7 +40,7 @@ RULES
 9. Write for the person playing: item names, levels, numbers, buttons. No tool names. Explain game terms to new players.
 
 DETAILS
-- Preserve player_limits (level, spirit, max_buttons, no_swap, no_uniques, no_minions/no_pets, no_totems, self_found, total_exalted) through start_here, discover_builds, draft_stage and guide_spec. Run a checkpoint at the exact requested level. Use covers_only for one requested version. Total prices in purchases are separate from per-item filters.
+- Preserve player_limits (level, spirit, max_buttons, no_swap, no_uniques, no_minions/no_pets, no_totems, self_found, total_exalted, total_divines) through start_here, discover_builds, draft_stage and guide_spec. Run a checkpoint at the exact requested level. Use covers_only for one requested version. Total prices in purchases are separate from per-item filters. Exalted and divine totals are separate; never assume an exchange rate.
 - Check setup_check from get_build_stats before quoting damage. Manual debuffs belong in buffed, not added again. Count sustained pack Exposure using stage mapping_skills and mapping_uptime (0 to 1, share of main-skill uses, explain assumptions). Compare a lone boss from zero stacks against the same skill, gear, time and target. Never claim which wins if setup is unmeasured.
 - Build and verify live in PoB2: `create_build`, `set_skill_setup`, `equip_item`, `modify_passives`, `set_config`, `get_build_stats`. Check Spirit >= 0, resistances, attributes, mana (`estimate_rotation_cost`, `simulate_combat_loop`) and comfort (`audit_build_feel`).
 - Respect `unlock_requires` (hidden passives that need another notable first) and take anoint oils from `anoint_recipe` in `search_passives`.
@@ -89,7 +92,23 @@ class _ExplainingServer(MCPServer):
                 said = [f"{name} has no option called {', '.join(wrong)}."] if wrong else []
                 said += [f"{name} needs {', '.join(missing)}."] if missing else []
                 raise ToolError(" ".join([*said, f"Its options are: {', '.join(options) or 'none'}. Nothing was done."]))
-        return await super().call_tool(name, arguments, context)
+        result = await super().call_tool(name, arguments, context)
+        # An empty list reaches the model as no content at all, which reads like a failed call. Say that nothing matched.
+        # The structured result stays the same list, so its schema and Python callers are unchanged.
+        if (isinstance(result, CallToolResult) and not result.is_error and not result.content
+                and isinstance(result.structured_content, dict) and result.structured_content.get("result") == []):
+            note = _NO_MATCHES.get(name, "Nothing matched these options. The call worked; try broader options.")
+            result = result.model_copy(update={"content": [TextContent(type="text", text=note)]})
+        return result
+
+
+# What an empty result means, for tools that return a list.
+_NO_MATCHES = {
+    "search_gems": "No gems matched. The search worked. Try a shorter query, another gem_type or weapon_type, or include_unavailable=true "
+                   "to include retired gems (never recommend those). Do not name a gem that no search returned.",
+    "query_mechanics_ledger": "No ledger entries matched. The search worked. Nothing has been recorded about this, so treat the interaction "
+                              "as unverified: measure it in PoB2 where possible and suggest a short in-game test.",
+}
 
 
 mcp = _ExplainingServer("poe2-theorycraft", instructions=INSTRUCTIONS)
@@ -98,8 +117,15 @@ mcp = _ExplainingServer("poe2-theorycraft", instructions=INSTRUCTIONS)
 _GEM_KEYS = {"name", "gem_id", "variant_id", "level", "quality", "count", "enabled", "stat_set_index", "skill_part", "stage_count"}
 
 
-def _conn() -> sqlite3.Connection:
-    return db.connect_db()
+@contextlib.contextmanager
+def _conn() -> Iterator[sqlite3.Connection]:
+    """The game data, closed afterwards. `with sqlite3.connect()` alone only commits: every call left a connection open."""
+    conn = db.connect_db()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def _import_scripts() -> None:
@@ -123,6 +149,79 @@ def _with_gem_levels(gems: list[Any], char_level: int, attributes: dict[str, Any
             gem = {**spec, "level": min(best, 20)}
         out.append(gem)
     return out
+
+
+_GEM_REQ_INC = re.compile(r"equipment and skill gems have (\d+(?:\.\d+)?)% (reduced|increased) attribute requirements")
+_GEM_REQ_MORE = re.compile(r"skill gems have (\d+(?:\.\d+)?)% (more|less) attribute requirements")
+
+
+_SET_SLOTS = {"1": ("Weapon 1", "Weapon 2"), "2": ("Weapon 1 Swap", "Weapon 2 Swap"), "3": ("Weapon 1 Set 3", "Weapon 2 Set 3")}
+
+
+def _worn_now(slot: str, stats: dict[str, Any]) -> bool:
+    """Whether the item in this slot counts now: every slot but the weapons of the weapon sets the main skill does not use."""
+    weapons = {s for pair in _SET_SLOTS.values() for s in pair}
+    if slot not in weapons:
+        return True
+    main = next((g for g in stats.get("skills") or [] if g.get("is_main")), {})
+    active = str(main.get("effective_weapon_set") or main.get("weapon_set") or 1)
+    return slot in _SET_SLOTS.get(active, _SET_SLOTS["1"])
+
+
+def _gem_attributes(stats: dict[str, Any]) -> dict[str, Any]:
+    """The attributes that count against gem requirements: PoB2's own rules for worn items and allocated passives.
+
+    "Equipment and Skill Gems have X% reduced Attribute Requirements" adds up, "Skill Gems have X% more" multiplies, and
+    Adaptive Capability lets the highest attribute meet every gem requirement. Dividing the attributes by the multiplier
+    is the same test as multiplying each requirement.
+    """
+    have = {k: float(v or 0) for k, v in (stats.get("attributes") or {}).items() if k in ("str", "dex", "int")}
+    if not have:
+        return {}
+    lines = [str(m) for slot, item in (stats.get("equipment") or {}).items() if isinstance(item, dict) and _worn_now(slot, stats)
+             for m in item.get("mods") or []]
+    nodes = [int(n) for n in (stats.get("character") or {}).get("allocated_node_ids") or [] if str(n).lstrip("-").isdigit()]
+    if nodes:
+        with _conn() as conn:
+            for start in range(0, len(nodes), 500):
+                part = nodes[start:start + 500]
+                rows = conn.execute(f"SELECT stats_json FROM passives WHERE id IN ({','.join('?' * len(part))})", part).fetchall()
+                lines += [str(line) for row in rows for line in json.loads(row["stats_json"] or "[]")]
+    inc, more, highest = 0.0, 1.0, False
+    for line in (text.lower().replace("satisified", "satisfied") for text in lines):
+        if "skill gems have no attribute requirements" in line:
+            more = 0.0
+        if m := _GEM_REQ_INC.search(line):
+            inc += float(m[1]) * (-1 if m[2] == "reduced" else 1)
+        if m := _GEM_REQ_MORE.search(line):
+            more *= 1 + float(m[1]) / 100 * (1 if m[2] == "more" else -1)
+        if "attribute requirements of gems can be satisfied by your highest attribute" in line:
+            highest = True
+    if highest:
+        top = max(have.values())
+        have = {k: top for k in have}
+    mult = max(0.0, 1 + inc / 100) * max(0.0, more)
+    if mult <= 0:
+        return {k: float("inf") for k in have}
+    return {k: v / mult for k, v in have.items()}
+
+
+def _is_persistent(gems: list[Any] | None) -> bool:
+    """Whether the first gem named is a persistent buff (a Herald, aura or other always-on buff), by its game data tags.
+
+    The game also tags persistent minions and companions, and meta gems that cast other skills, as persistent. Those are
+    damage sources, not buffs, so they are not counted here."""
+    first = next(iter(gems or []), None)
+    name = str((first.get("name") if isinstance(first, dict) else first) or "").strip()
+    if not name:
+        return False
+    with _conn() as conn:
+        row = conn.execute("SELECT tags_json FROM gems WHERE name = ? COLLATE NOCASE", (name,)).fetchone()
+    try:
+        tags = set(json.loads(row["tags_json"] or "[]")) if row else set()
+        return {"persistent", "buff"} <= tags and not tags & {"minion", "companion", "meta"}
+    except (TypeError, ValueError):
+        return False
 
 
 def _ranking_caution(build_id: str) -> str | None:
@@ -186,7 +285,9 @@ def start_here(task: str = "", class_name: str = "", weapon_type: str = "", play
     asking (with defaults), and matching rank, draft and guide fields. Use weapon_type="shield" for shield attacks,
     "mace and shield" for both hands, max_buttons for controller limits. Pass class_name, ascendancy, main_skill
     and playstyle (clear, boss, balanced). Pass hard requirements in player_limits: level (exact checkpoint),
-    spirit (reservation ceiling), max_buttons, no_swap, no_uniques, no_minions (no_pets), no_totems, self_found, total_exalted (all purchases). Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
+    spirit (reservation ceiling), max_buttons, no_swap, no_uniques, no_minions (no_pets), no_totems, self_found, total_exalted and
+    total_divines (each the total for all purchases in that currency, 0 allowed; never converted into each other). A price per item is
+    not a total: pass it to find_upgrades as budget_exalted instead. Leave undecided fields blank. A big hammer is a Two Hand Mace. Choose standard for speed, creative by default or discovery for deep research."""
     return workflows.start_here(task, class_name, weapon_type, playstyle, main_skill, mode, player_limits, ascendancy, character, concern)
 
 
@@ -221,7 +322,7 @@ def search_gems(
     where available. `usable_from_character_level` is the earliest level at which a player can use the gem at all.
     gem_tier is the PoB tier (0 if unspecified), distinct from natural_max_level.
     gem_type: 'Support', or 'Active' for every non-support gem, or one kind such as 'Attack', 'Spell', 'Buff', 'Minion',
-    'Warcry', 'Totem' or 'Mark'."""
+    'Warcry', 'Totem' or 'Mark'. An empty list means no gem matched."""
     with _conn() as conn:
         rows = db.search_gems(
             conn,
@@ -550,6 +651,9 @@ def set_class_and_level(
     return {**out, "stats": _compact_stats(res["stats"])}
 
 
+_ASC_REFUSED = re.compile(r"This change would use (?P<used>\d+) (?P<kind>(?:secondary )?ascendancy) points, but a character has \d+")
+
+
 @mcp.tool()
 def modify_passives(
     build_id: str,
@@ -574,15 +678,30 @@ def modify_passives(
         dealloc_ids = db.resolve_passive_ids(conn, dealloc_nodes or [])
         choices = {str(db.resolve_passive_ids(conn, [node])[0]): pick for node, pick in (passive_choices or {}).items()}
     before = get_pob_client().call("get_stats", build_id=build_id)["stats"]["character"]
-    res = get_pob_client().call(
-        "modify_passives",
-        build_id=build_id,
-        alloc_ids=alloc_ids,
-        dealloc_ids=dealloc_ids,
-        attr_switches=attr_switches or {},
-        weapon_set=weapon_set,
-        passive_choices=choices,
-    )
+    try:
+        res = get_pob_client().call(
+            "modify_passives",
+            build_id=build_id,
+            alloc_ids=alloc_ids,
+            dealloc_ids=dealloc_ids,
+            attr_switches=attr_switches or {},
+            weapon_set=weapon_set,
+            passive_choices=choices,
+        )
+    except RuntimeError as exc:
+        # PoB2 refuses a change that would spend more ascendancy points than a character has, and keeps the build as it was.
+        if not (m := _ASC_REFUSED.search(str(exc))):
+            raise
+        asc = int(m["used"])
+        return {
+            "ok": False,
+            "error": "ascendancy_over_budget",
+            "build_id": build_id,
+            "ascendancy_over_budget": f"This change would use {asc} {m['kind']} points, but a character gets {optimizer.MAX_ASCENDANCY_POINTS}. "
+                                      f"Nothing was changed. Remove {asc - optimizer.MAX_ASCENDANCY_POINTS} of them in the same call, or pick a closer passive.",
+            "message": str(exc)[m.start():].strip(),
+            "points_spent": {"passive": 0, "ascendancy": 0},
+        }
     after = res["stats"]["character"]
     spent = {
         kind: int(after.get(f"{kind}_points_used") or 0) - int(before.get(f"{kind}_points_used") or 0)
@@ -617,8 +736,10 @@ def set_skill_setup(
 ) -> dict[str, Any]:
     """Add, update, or remove a socket group. Omit `group_index` to add one; the reply's `group_index` is where it ended up.
     When you change an existing group, everything you leave out (gems, label, weapon set, Full DPS) stays as it is.
-    A new skill becomes the main one, unless it deals no damage (an aura or buff) while the main skill does. Changing an existing group keeps the main skill as it is; pass set_as_main=true to switch.
-    `level` is the gem level, not the character level. Leave it out to get the highest one this character's level and attributes allow.
+    A new skill becomes the main one, unless the main skill deals damage and the new one deals none or is a persistent buff (a Herald or aura, even with a little damage of its own; a persistent minion, companion or meta gem that casts other skills is not a buff and becomes the main skill as usual). Changing an existing group keeps the main skill as it is; pass set_as_main=true to switch.
+    `level` is the gem level, not the character level. Leave it out to get the highest one this character's level and attributes allow
+    (reduced gem attribute requirements and Adaptive Capability included). A gem already in the group keeps its level, quality
+    and enabled state when you name it again without them.
     To support a skill granted by an item or passive, pass that skill's current group_index with the skill first (`gems`: list of names or {'name', 'gem_id', 'variant_id', 'level', 'quality', 'count', 'enabled', 'stat_set_index', 'skill_part', 'stage_count'}). `stage_count` sets how many stages a held skill is released at."""
     known = _GEM_KEYS
     unknown = sorted({k for g in gems or [] if isinstance(g, dict) for k in g} - known)
@@ -630,6 +751,7 @@ def set_skill_setup(
         }
     client = get_pob_client()
     keep_main: dict[str, Any] | None = None
+    buff_kept = False
     if remove:
         if group_index is None:
             raise ValueError("group_index is required when remove=True.")
@@ -639,7 +761,23 @@ def set_skill_setup(
         groups = was.get("skills", []) if group_index is not None else []
         if group_index is None and set_as_main is None and float(was["offense"].get("combined_dps") or 0) > 0:
             keep_main = next((g for g in was.get("skills") or [] if g.get("is_main")), None)
+            # A Herald, aura or other persistent buff can show a little damage of its own, but the skill it helps stays the main one.
+            if keep_main and _is_persistent(gems):
+                set_as_main = False
+                buff_kept = True
         current = next((g for g in groups if g["index"] == group_index), None)
+        if gems is not None and current is not None:
+            # A gem named again keeps the level, quality and enabled state it had in this group, unless new ones are given:
+            # a gem the player switched off stays off when named again without an `enabled` flag.
+            had = {str(g.get("name") or "").strip().lower(): g for g in current.get("gems") or []}
+            kept = []
+            for gem in gems:
+                spec = {"name": gem} if isinstance(gem, str) else dict(gem)
+                old = had.get(str(spec.get("name") or "").strip().lower())
+                if old:
+                    spec.update({k: old[k] for k in ("level", "quality", "enabled") if spec.get(k) is None and old.get(k) is not None})
+                kept.append(spec)
+            gems = kept
         if gems is None:
             if current is None:
                 raise ValueError("Pass `gems`, or the `group_index` of an existing group to change its other settings.")
@@ -657,7 +795,7 @@ def set_skill_setup(
         char_level = int(was["character"].get("level") or 0)
         # Before the tree is spent the attributes say nothing yet: a new level 85 build has 37 Dexterity.
         spent = int(was["character"].get("passive_points_used") or 0) >= progression_validation.usual_passive_points(char_level) * 0.75
-        gems = _with_gem_levels(gems, char_level, (was.get("attributes") or {}) if spent else None)
+        gems = _with_gem_levels(gems, char_level, _gem_attributes(was) if spent else None)
         res = client.call(
             "set_skill_group",
             build_id=build_id,
@@ -679,6 +817,9 @@ def set_skill_setup(
     out = {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
     if res["stats"].get("group_index"):
         out["group_index"] = res["stats"]["group_index"]
+    if buff_kept and keep_main:
+        out["main_skill_kept"] = (f"The new skill is a persistent buff, so {keep_main['gems'][0]['name']} stays the main skill. "
+                                  "Pass set_as_main=true to measure the buff itself.")
     if res["stats"].get("used_granted_group"):
         out["note"] = "An item or passive already grants this skill, so its own group was changed instead of adding a second copy."
     level = int((res["stats"].get("character") or {}).get("level") or 0)
@@ -733,15 +874,23 @@ def equip_item(
     for exact names. Do not put a modifier such as +13% to Chaos Resistance in the name field.
 
     `anoint` alone anoints the worn amulet with that passive (replacing its anoint) and returns the oils it takes; it costs
-    no passive points. `find_upgrades` with areas=['anoint'] measures every anoint first.
+    no passive points. It cannot be combined with `raw_text`, `unique_name` or `unequip`: equip the amulet first, then call
+    again with `anoint` only. `find_upgrades` with areas=['anoint'] measures every anoint first.
 
     A `raw_text` item is checked first and returned as `item_validation`. Gear with impossible rolls, too many affixes
     or mods its base cannot have is not equipped; each finding says what the limit is. Pass `simulation_only=True` to
     test it anyway. Guides refuse such gear unless the stage sets `simulation_only`.
     """
-    client = get_pob_client()
     item_validation: dict[str, Any] | None = None
-    if anoint and not (raw_text or unique_name or unequip):
+    # Refuse a mix before anything changes: an anoint with an item would otherwise be dropped in silence.
+    if anoint.strip() and (raw_text.strip() or unique_name.strip() or unequip):
+        given = ", ".join(n for n, v in (("raw_text", raw_text.strip()), ("unique_name", unique_name.strip()), ("unequip", unequip)) if v)
+        raise ValueError(f"`anoint` cannot be combined with {given}. Nothing was changed. Equip the amulet first, then call equip_item "
+                         "again with only build_id and anoint.")
+    if anoint.strip() and slot_name.strip() and slot_name.strip().lower() != "amulet":
+        raise ValueError(f"Only an amulet can be anointed, not {slot_name.strip()}. Nothing was changed. Leave slot_name out or use Amulet.")
+    client = get_pob_client()
+    if anoint.strip():
         with _conn() as conn:
             row = conn.execute(
                 "SELECT name, anoint_recipe_json FROM passives WHERE lower(name) = lower(?) AND anoint_recipe_json NOT IN ('', '[]')",
@@ -956,8 +1105,9 @@ def estimate_impale_combo(
 
     Groups are skill `index` values from get_build_stats. Uses the actual weapon sets and selected skill variants
     unless overridden. Alternatives are separate. Timed extractions may withhold numbers. Returns damage per combo (not DPS) for one use, half the stack
-    and the whole stack: weapon hits, extracted Impales, explosions and the Poison they feed. It is an estimate from the
-    game's rules, not a PoB2 result, so say so in the guide."""
+    and the whole stack: weapon hits, extracted Impales, explosions and the Poison they feed. Extraction is counted per landed
+    hit, never per press or second. A Spell (or another skill PoB2 reads without weapon hands) as a thrower is not measured, so
+    `guide_numbers` is withheld (null) instead of zero. It is an estimate from the game's rules, not a PoB2 result, so say so in the guide."""
     return impale.estimate_impale_combo(
         get_pob_client(),
         build_id=build_id,
@@ -1014,6 +1164,7 @@ def review_build(
                     comparison["comparable"] = False
                     comparison["reasons"].append("The levels differ.")
                 review["point_comparison"] = comparison
+                findings.extend(build_review.removed_supports(stats, before, conn=conn))
                 if not comparison["comparable"]:
                     findings.append(guide_preflight.finding("error", "review_unequal_budget", "build",
                         " ".join(comparison["reasons"]), repair="Remove extra path points and recheck at the original level."))
@@ -1030,6 +1181,12 @@ def find_upgrades(
     period_seconds: float = 4.0,
     self_found: bool = False,
     equipment_checked: bool = False,
+    concern: str | None = None,
+    keep_gear: bool = False,
+    expected_skill: str | None = None,
+    expected_level: int | None = None,
+    keep_weapon: bool = False,
+    keep_companion: bool = False,
 ) -> dict[str, Any]:
     """What would improve this build most? Measures it the way an experienced player checks a character.
 
@@ -1044,7 +1201,27 @@ def find_upgrades(
     the same changes by toughness alone, so there is no need to run it again for a character that dies. `next_passives` are the best
     reachable passives. `goal`: 'damage', 'survival' or 'balanced'. `budget_exalted` is the highest price per item.
     For Essence Drain set active_seconds and period_seconds to the safe casting window and its repeat interval.
-    It takes one or two minutes. `areas` limits it to some of 'gear', 'anoint', 'supports', 'passives' if your app stops long calls."""
+    It takes one or two minutes. `areas` limits it to some of 'gear', 'anoint', 'supports', 'passives' if your app stops long calls.
+    `concern` is what the player is worried about, such as the `concern` start_here returns in preferences.find_upgrades (mana,
+    long boss fights, companion, survival, boss, campaign); never put a character name, code or link in it. `keep_gear=True` keeps the worn items
+    (no gear or anoint changes): use it when the player said to keep their gear. `keep_weapon=True` keeps only the weapon and
+    `keep_companion=True` the companion. `expected_skill` is the main skill the player named and `expected_level` the level they
+    asked about: the analysis holds its rankings when the build measures another skill or level. Pass the values start_here
+    returns in preferences.find_upgrades unchanged."""
+    # Only pass the new options when they are used, so the defaults stay those of the analysis itself.
+    extra: dict[str, Any] = {}
+    if concern is not None and str(concern).strip():
+        extra["concern"] = str(concern).strip()
+    if keep_gear:
+        extra["keep_gear"] = True
+    if expected_skill is not None and str(expected_skill).strip():
+        extra["expected_skill"] = str(expected_skill).strip()
+    if expected_level is not None:
+        extra["expected_level"] = int(expected_level)
+    if keep_weapon:
+        extra["keep_weapon"] = True
+    if keep_companion:
+        extra["keep_companion"] = True
     with _conn() as conn:
         origin = upgrades.BUILD_ORIGIN.get(build_id, {})
         can_trade = not self_found and origin.get("can_trade") is not False
@@ -1052,6 +1229,7 @@ def find_upgrades(
             get_pob_client(), conn, build_id, goal=goal, budget=budget_exalted, areas=areas or upgrades.AREAS,
             league=trade_search.trade_league_for(origin.get("league")) if can_trade and origin.get("league") else None,
             can_trade=can_trade, active_seconds=active_seconds, period_seconds=period_seconds, equipment_checked=equipment_checked,
+            **extra,
         )
     if not can_trade:
         # A solo self-found character cannot buy: the items are what to look for in drops and crafts.
@@ -1257,12 +1435,18 @@ def optimize_supports(
     Set support_sockets to the actual limit (1 to 5). Set shock_source=True for the Shock starter,
     False only if another skill demonstrably supplies Shock. Leave it unset to infer from the links.
     Without `group_index` the build's main skill is used. If its support sockets are full, candidates are measured as
-    swaps for the weakest current support (`replaces`), and `current_supports` shows what each one is worth.
+    swaps for an eligible current support (`replaces`). Check `current_supports` for inactive gems, conditional
+    effects (`limited`) and protected effects (`not_measured_by_pob2`).
     Every compatible support is evaluated unless `max_candidates` is set. Use `progression_profile`
     (e.g. `act1_end`) or `max_support_tier` to keep campaign picks to obtainable Uncut Support tiers,
     and `max_mana_cost` to reject links whose per-use mana cost exceeds your budget.
-    Supports that block the skill between uses (Hit and Run, Combo Finisher) are listed in `usage_limited_supports`,
-    not ranked, because PoB2 ignores the block.
+    Conditional supports are listed in `usage_limited_supports`, not ranked, because PoB2 counts them as always on: ones that
+    block the skill between uses (move, combo, glory: Hit and Run, Combo Finisher), cost flask charges (flask), make the skill
+    spend charges, Rage or minion Life (spends), or help only one use in N (every).
+    Compare unlimited_objective_delta with at_most_objective_delta when the frequency is known.
+    For swaps, gain_beyond_removal isolates the new support's contribution. A socketed one-in-N support may have
+    removal_scaled_to_share_of_uses for comparison. If every removal loses an effect PoB2 cannot measure,
+    swaps_not_recommended lists the comparisons with loses_unmeasured_effect and top_supports is empty.
     `unmeasured_supports` have a damage effect PoB2 ignores, so a low rank says nothing about them. Judge them by their text.
     A filled link leaves out lineage supports, which are rare drops, unless `include_lineage` is true.
     A missing `delta_*` is 0. Check warnings, fill_stop_reason and link_alternatives for shorter links and skill limitations.
@@ -1285,7 +1469,7 @@ def optimize_supports(
             max_mana_cost=max_mana_cost,
             include_lineage=include_lineage, support_sockets=support_sockets, shock_source=shock_source,
         )
-    for key in ("top_supports", "recommended_added_links"):
+    for key in ("top_supports", "recommended_added_links", "swaps_not_recommended"):
         rows = res.get(key) or []
         for row in rows:
             row.pop("gem_id", None)
@@ -1478,7 +1662,8 @@ def query_mechanics_ledger(
     category: str | None = None,
     status: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query persistent PoE2 1.0 verified mechanical rules and in-game test findings."""
+    """Query persistent PoE2 1.0 verified mechanical rules and in-game test findings. An empty list means nothing is recorded:
+    treat the interaction as unverified."""
     return ledger.query_ledger(query=query, category=category, status=status)
 
 
@@ -1598,8 +1783,13 @@ def estimate_rotation_cost(
 
     `get_build_stats` shows the cost of the selected skill only, which leaves out curses, dashes and setup skills.
     `steps` lists every button the damage depends on, e.g. [{"skill": "Frost Bomb", "uses": 3}, {"skill": "Comet"}].
-    A channelled skill pays per second, so give it "seconds" instead of "uses".
-    With `cycle_seconds` it also says whether the mana lasts at your pace. The build is not changed."""
+    Use the sequence the player actually presses, or the one the guide tells them to press. Do not invent counts or a pace
+    to make a number look sustainable: when the real sequence is unknown, give one use of each skill, say so, and ask.
+    Give "seconds" only to a skill that pays per second while held. Many channelled or held skills (released at stages)
+    pay once per use instead and take "uses"; the reply says which a skill needs if you choose wrong.
+    With `cycle_seconds` it also says whether the mana lasts at your pace. A crossbow shot that PoB2 reads at 0 mana while its
+    own data lists a cost is marked `cost_unverified`: its cost is unmeasured, not free, so quote no burst or sustain figure for it.
+    The build is not changed."""
     return rotation_cost.estimate_rotation_cost(get_pob_client(), build_id, steps, cycle_seconds)
 
 
@@ -1662,21 +1852,132 @@ def validate_build_guide(guide_spec: dict[str, Any]) -> dict[str, Any]:
     return web_guide.validate_guide(guide_spec, client=get_pob_client())
 
 
+# Path of Building links and codes: a character, never a guide.
+_POB_LINK = re.compile(r"^(?:https?://)?(?:www\.)?(?:pobb\.in|pob\.codes|poe\.ninja/(?:poe2/)?pob|pastebin\.com)(?:/|$)", re.I)
+_POB_CODE = re.compile(r"^[A-Za-z0-9_\-+/=]{40,}$")
+
+
+def _character_export(raw: str) -> bool:
+    """Whether import_build_guide was given a character's export instead of a guide, decided without starting PoB2 or reading a guide."""
+    if not raw or "POE2GUIDE1:" in raw or "POE2VIEW1:" in raw:
+        return False
+    if raw.startswith("<") or _POB_LINK.match(raw):
+        return True
+    if re.match(r"https?://", raw, re.I):
+        return False  # a guide page
+    if raw.lower().endswith(".xml"):
+        return True
+    if raw.lower().endswith(".json"):
+        return False
+    try:
+        path = Path(raw)
+        if path.is_file():
+            with path.open("rb") as fh:
+                return fh.read(256).lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<")
+    except (OSError, ValueError):
+        pass
+    return bool(_POB_CODE.match(raw))
+
+
 @mcp.tool()
 def import_build_guide(
     share_code_or_path: str,
     load_stages_into_pob: bool = True,
 ) -> dict[str, Any]:
     """Import a shared POE2GUIDE1: token, a guide page link (https://...?g=<guide name>) or a .guide.json path, render the interactive
-    HTML tracker locally, and load all stages into live PoB2 sessions. Questions copied from a guide page with "Ask your AI" carry the link."""
+    HTML tracker locally, and load all stages into live PoB2 sessions. Questions copied from a guide page with "Ask your AI" carry the link.
+    A character's Path of Building export (code, pobb.in or pob.codes link, XML text or .xml file) is not a guide: use import_build."""
+    raw = (share_code_or_path or "").strip()
+    if _character_export(raw):
+        return {"ok": False, "published": False, "error": "not_a_guide",
+                "message": "This is a Path of Building character export, not a guide. Pass it to import_build instead "
+                           "(for an .xml file, pass the file's text)."}
+    hint = "Pass a POE2GUIDE1: code, a guide page link or a saved .guide.json path. For a character, use import_build."
+    if not ("POE2GUIDE1:" in raw or "POE2VIEW1:" in raw or re.match(r"https?://", raw, re.I)):
+        try:
+            found = bool(raw) and Path(raw).is_file()
+        except (OSError, ValueError):
+            found = False
+        if not found:  # checked before PoB2 starts
+            return {"ok": False, "published": False, "error": "import_failed", "message": "No guide code, guide link or guide file was found.", "hint": hint}
     try:
         return web_guide.import_guide(
-            share_code_or_path,
+            raw,
             client=get_pob_client() if load_stages_into_pob else None,
             load_stages_into_pob=load_stages_into_pob,
         )
     except (ValueError, KeyError, OSError, RuntimeError) as exc:
-        return {"ok": False, "published": False, "error": "import_failed", "message": f"{type(exc).__name__}: {exc}"}
+        # The input can be a private path or token and the file can hold anything: the message is built from the kind of
+        # problem only, never from the exception's text, which can repeat a path (also escaped), a code or the file's contents.
+        return {"ok": False, "published": False, "error": "import_failed",
+                "message": f"{type(exc).__name__}: {_guide_import_error(exc, raw)}", "hint": hint}
+
+
+# A field name from the guide format, safe to show: never a value or a key the player wrote.
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
+
+
+def _guide_field_names() -> frozenset[str]:
+    """Every field name of the guide format and its parts. A key the player chose (a trade search's name, an extra key) is not one,
+    even when it looks like a field name, so an error never repeats it: stages.0.trade_searches.MyPrivateKey shows as stages.0.trade_searches.…"""
+    from pydantic import BaseModel
+
+    names: set[str] = set()
+    todo: list[Any] = [BuildGuideSpec]
+    seen: set[Any] = set()
+    while todo:
+        model = todo.pop()
+        if model in seen:
+            continue
+        seen.add(model)
+        for name, field in model.model_fields.items():
+            names.add(name)
+            if field.alias:
+                names.add(field.alias)
+            stack = [field.annotation]
+            while stack:
+                tp = stack.pop()
+                if isinstance(tp, type) and issubclass(tp, BaseModel):
+                    todo.append(tp)
+                stack.extend(getattr(tp, "__args__", ()) or ())
+    return frozenset(names)
+
+
+def _guide_place(part: Any, fields: frozenset[str]) -> str:
+    return str(part) if isinstance(part, int) or (isinstance(part, str) and part in fields) else "…"
+
+
+def _guide_import_error(exc: BaseException, raw: str) -> str:
+    """What went wrong importing a guide, in words that repeat nothing of the input: no path, code, page or file contents."""
+    from pydantic import ValidationError
+
+    fields = _guide_field_names()
+    if isinstance(exc, ValidationError):
+        places = []
+        for issue in exc.errors(include_url=False, include_context=False, include_input=False)[:3]:
+            where = ".".join(_guide_place(p, fields) for p in issue.get("loc") or ())
+            kind = str(issue.get("type") or "invalid")
+            places.append(f"{where or 'the guide'} ({kind if _FIELD_NAME.fullmatch(kind) else 'invalid'})")
+        more = exc.error_count() - len(places)
+        return f"The guide does not match the guide format at {', '.join(places)}" + (f" and {more} more places" if more > 0 else "") + "."
+    if isinstance(exc, json.JSONDecodeError):
+        return f"The guide file is not valid JSON (line {exc.lineno}, column {exc.colno})."
+    if isinstance(exc, UnicodeDecodeError):
+        return "The guide file is not UTF-8 text."
+    if isinstance(exc, KeyError):
+        key = exc.args[0] if exc.args else ""
+        return f"The guide has no '{key}' field." if isinstance(key, str) and key in fields else "The guide is missing a field it needs."
+    if isinstance(exc, FileNotFoundError):
+        return "No guide file was found there."
+    if isinstance(exc, PermissionError):
+        return "The guide file could not be opened: permission denied."
+    if isinstance(exc, OSError):
+        return "The guide page could not be fetched." if re.match(r"https?://", raw, re.I) else "The guide file could not be read."
+    if isinstance(exc, RuntimeError):
+        return "Path of Building could not load one of the guide's stages."
+    if "POE2GUIDE1:" in raw or "POE2VIEW1:" in raw:
+        return "The guide code could not be read; it may be cut off or changed. Copy it again in full."
+    return "The guide could not be read." if not re.match(r"https?://", raw, re.I) else "The guide page did not hold a readable guide."
 
 
 @mcp.tool()
@@ -1900,6 +2201,7 @@ def sync_latest_patch(
     if pull_pob2:
         try:
             steps["pob2_sync"] = {"ok": True, "branch": branch, "head": checkout_pob2(branch)}
+            rotation_cost.crossbow_shot_data.cache_clear()
         except Exception as exc:
             steps["pob2_sync"] = {"ok": False, "error": str(exc)}
 

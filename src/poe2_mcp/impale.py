@@ -10,6 +10,7 @@ from __future__ import annotations
 import itertools
 import math
 import re
+from contextlib import closing
 from typing import Any
 
 from poe2_mcp import damage_coverage
@@ -172,6 +173,38 @@ def combine(
             out["extracted_impales"] += weight * got * landed(hands[0], each)
             out["explosions"] += weight * (damage * SPECTRAL_EXPLOSION * hands[0]["chaos_taken"] if spectral and not lost else 0.0)
     return out
+
+
+def extraction_per_landed_hit(per_hit: list[float]) -> dict[str, Any]:
+    """Impales one extracting hit takes when it lands on the target: its expected count from each hand, and the fewest
+    and most any one landed hit takes. A Surpassing chance rounds down or up. This counts hits, not presses: how many
+    hits one press of a skill makes, and how many of them land on one target, are not known here."""
+    return {
+        "expected_by_hand": [round(m, 2) for m in per_hit],
+        "fewest": min(math.floor(m + 1e-9) for m in per_hit),
+        "most": max(math.ceil(m - 1e-9) for m in per_hit),
+    }
+
+
+def landed_hits_to_extract(count: float, per_hit: dict[str, Any]) -> dict[str, int]:
+    """The fewest and most landed extracting hits that take ``count`` Impales, from extraction_per_landed_hit's bounds."""
+    if count <= 1e-9:
+        return {"fewest": 0, "most": 0}
+    return {"fewest": math.ceil(count / per_hit["most"] - 1e-9), "most": math.ceil(count / max(per_hit["fewest"], 1) - 1e-9)}
+
+
+def _gem_field(name: str, field: str) -> str:
+    """One column ("gem_type" or "description") of the skill gem called `name` in the local database, or ""."""
+    from poe2_mcp import db
+
+    if field not in ("gem_type", "description"):
+        raise ValueError(field)
+    try:
+        with closing(db.connect_db()) as conn:
+            row = conn.execute(f"SELECT {field} FROM gems WHERE name = ? COLLATE NOCASE AND gem_type != 'Support' LIMIT 1", (name,)).fetchone()
+    except Exception:  # noqa: BLE001 - the wording only changes
+        return ""
+    return str(row[0] or "") if row else ""
 
 
 def _combine_use(stored: list[float], most: int, per_hit: list[float], count: float | None, hits: dict[str, Any], spectral: bool) -> dict[str, float]:
@@ -344,8 +377,10 @@ def _estimate(
         raise ValueError(f"{ripper_name} can inflict Impale itself{why}, and a hit that can Impale cannot extract Impales.")
     if not any(_INFLICTS_RE.search(line) for line in throw_gem_lines):
         raise ValueError(f"The selected version of {thrower_name} does not inflict Impale. Choose another stat set.")
+    # PoB2 reads the stored hit per weapon hand. A Spell has no hand, so its stored value is not measured (not zero).
+    handless = not throw["hands"]
     throw["hands"] = [hand for hand in throw["hands"] if hand["physical"] > 0]
-    if not throw["hands"] or not hits["hands"]:
+    if not hits["hands"] or (not throw["hands"] and not handless):
         raise ValueError("PoB2 finds no Physical damage to store, or no weapon hit to extract with, so there is nothing to estimate.")
 
     throw_lines, rip_lines = _active_lines(audit, impale_weapon_set), _active_lines(audit, extract_weapon_set)
@@ -381,6 +416,7 @@ def _estimate(
         else:
             flat += amount
     per_hit = [1 + surpassing + flat + weapon_extra[main_slot if h["hand"] == "MainHand" else off_slot] for h in hits["hands"]]
+    per_landed = extraction_per_landed_hit(per_hit)
     spectral = any(re.search(r"impales inflicted are spectral", line, re.I) for _, line in throw_lines) or any(
         "Spectral" in line for line in throw_gem_lines
     )
@@ -411,8 +447,20 @@ def _estimate(
         if impale_weapon_set != extract_weapon_set else "",
         f"{rip_version} extracts on its own timer ({periodic.splitlines()[0]}), not once per press." if periodic else "",
     ]
+    # PoB2 counts a "use" as one averaged hit per hand, not one press: a multi-strike press can hold several extracting hits.
+    both = bool(hits["hits_with_both"]) or len(per_hit) == 1
+    press_lines = list(dict.fromkeys(" ".join(line.split()) for line in rip_gem_lines if re.search(r"\bHits? separately with\s+both weapons", line)))
+    pob2_use = {
+        "is": f"One PoB2 use of {rip_version} is " + ("one hit" if len(per_hit) == 1 else "one hit from each hand" if both
+                                                    else "one hit from one hand, the two hands taking turns and averaged")
+        + ", as PoB2 averages it. It is not one press of the skill.",
+        "press_not_modelled": f"How many extracting hits one press of {ripper_name} makes, how many of them land on one target, "
+        "and when, is not modelled." + (f" Its gem says: {'; '.join(press_lines)}." if press_lines else ""),
+        **({"gem_description": described} if (described := _gem_field(ripper_name, "description")) else {}),
+    }
     unknowns = [
         f"How many hits of {throw_version} land on one target per use (projectile overlap), so how many uses build the stack.",
+        f"How many extracting hits of one press of {ripper_name} land on one target, and when.",
         f"How long building the stack takes in a fight, and how long Impales stay on the target before {ripper_name} takes them.",
         f"How often {rip_version} extracts and how much damage what it creates deals." if periodic else "",
     ]
@@ -437,6 +485,16 @@ def _estimate(
         "increased_impale_magnitude": increased,
         "stored_per_impale": [round(v) for v in stored],
         "extracted_per_hit": [round(v, 2) for v in per_hit],
+        "pob2_use": pob2_use,
+        "extraction_per_landed_hit": {
+            **per_landed,
+            "basis": f"Impales one {rip_version} hit takes when it lands: 1 plus extra extraction from the lines active in weapon "
+            f"set {extract_weapon_set}. Counted per landed hit, never per press.",
+        },
+        "landed_hits_to_empty_stack": {
+            **landed_hits_to_extract(max_impales, per_landed),
+            "note": f"Landed extracting hits that take all {max_impales} Impales. Not presses, not a time, and it does not assume every hit lands.",
+        },
         "poison_seconds": round(hits["poison_duration"], 1),
         "poisons_at_once": hits["poisons_at_once"],
         "extra_extraction": list(dict.fromkeys(line for _, line in rip_lines + [("", x) for x in rip_gem_lines] if _SURPASSING_RE.fullmatch(line) or _EXTRA_RE.search(line))),
@@ -447,6 +505,33 @@ def _estimate(
         "_thrower": thrower_name,
         "_other_versions": [(i, label) for i, label in impaling_versions.items() if i != throw["stat_set_index"]],
     }  # fmt: skip
+    if handless:
+        kind = _gem_field(thrower_name, "gem_type")
+        what = "a Spell" if kind == "Spell" else "a skill PoB2 reads without weapon hands"
+        factor = STORED_SHARE * (1 + increased / 100) * more
+        return {
+            **base,
+            "status": "no_supported_estimate",
+            "numbers_withheld": f"{throw_version} is {what}. Its Hits can Impale, but PoB2 reads the pre-mitigation Physical hit an "
+            "Impale stores per weapon hand, and it has none, so the stored value of one Impale is not measured. There is no "
+            "supported damage number for this combo, so quote none.",
+            "cases": None,
+            "guide_numbers": None,
+            "total_without_impales": None,
+            "stored_per_impale": None,
+            "storage_rule": {
+                "share_of_impaling_hit": round(factor, 4),
+                "from": f"{STORED_SHARE:.0%} stored x (1 + {increased:g}% increased Impale Magnitude from the lines active in weapon set "
+                f"{impale_weapon_set}) x {more:g} from more and less Impale Magnitude on {thrower_name} and its supports",
+                "conditional_not_counted": list(dict.fromkeys(conditional)),
+                "note": "Only the rule. This tool cannot read the pre-mitigation Physical hit it multiplies for this skill.",
+            },
+            "interface_needed": "skill_hits must report the pre-mitigation Physical hit of a skill without weapon hands (PoB2's main "
+            "output PhysicalStoredHitAvg and PhysicalStoredCombinedAvg) before Impales from it can be valued.",
+            "use_in_guide": "Do not quote a damage number for this combo. Set the rotation profile's dps and total_damage to null and "
+            "list the Impale entry in damage_gaps as not counted. extraction_per_landed_hit and landed_hits_to_empty_stack count "
+            "Impales and landed hits, not damage, presses or time.",
+        }  # fmt: skip
     if periodic:
         return {
             **base,
@@ -467,10 +552,16 @@ def _estimate(
     cases = {"one_use": result(None), "half_the_stack": result(max_impales / 2), "whole_stack": result(max_impales)}
     # From one use alone up to the whole stack taken by follow-up hits. `adds` is what the Impales are worth.
     without = result(0)["total"]
+    top_hits = landed_hits_to_extract(max_impales, per_landed)
     in_guide = {
         "total_damage": [cases["one_use"]["total"], cases["whole_stack"]["total_if_impaling_hits_can_crit"]],
         "adds": [cases["one_use"]["total"] - without, cases["whole_stack"]["total_if_impaling_hits_can_crit"] - without],
         "top_end_needs": f"{max_impales} Impales already on the target",
+        "units": f"The low end is one PoB2 use of {rip_version} ({pob2_use['is']}), not one press. The top end is the whole stack.",
+        "top_end_landed_hits": top_hits,
+        "top_end_note": f"Taking all {max_impales} Impales needs {top_hits['fewest']} to {top_hits['most']} landed extracting hits on "
+        "the target. How many presses that is, how long it takes and whether they all land is not modelled, and the hits' own "
+        "damage after the first PoB2 use is left out.",
     }
     if impales_extracted is not None:
         asked = result(impales_extracted)
@@ -499,8 +590,10 @@ def _estimate(
             "Each case starts with its `needs_impales_on_target` already on the target (whole_stack: the maximum), with an equal share from each hand, and the target is not Poisoned yet. None of them is a cold start: see stack_setup. Spectral Impales explode for 60% of the damage extracted, which is `explosions`. Any Impale ripped out of a target that is already Poisoned also erupts for 20% of its stored damage, which is not counted.",
             "Totals are damage for one combo, not DPS. Poison is the damage over its full duration.",
             "Only the extracting skill's own hits feed the Poison. Impales beyond `one_use` need extra hits and add their own damage only.",
+            "`one_use` is one PoB2 use (see pob2_use), not one press. Impales beyond it need more extracting hits to land on the "
+            "target; landed_hits_to_empty_stack bounds how many. Nothing here says how many presses or how long that takes, or that every hit lands.",
             "The build's current Config applies (boss type, curses).",
             "Increased Impale Magnitude on an item in the other weapon set is left out.",
         ],
-        "use_in_guide": "guide_numbers run from one use alone to the whole stack taken by follow-up hits, and the top end needs a full stack already applied. In the rotation profile set dps null and total_damage from guide_numbers (rounded), and say in method that it is an estimate from the game's rules that starts with Impales on the target. In the Impale entry of damage_gaps set counted_in rotation and adds from guide_numbers. List `requirements` in mechanic_upkeep.",
+        "use_in_guide": "guide_numbers run from one PoB2 use alone (not one press) to the whole stack taken by follow-up hits, and the top end needs a full stack already applied. Do not state how many presses or seconds the top end takes. In the rotation profile set dps null and total_damage from guide_numbers (rounded), and say in method that it is an estimate from the game's rules that starts with Impales on the target. In the Impale entry of damage_gaps set counted_in rotation and adds from guide_numbers. List `requirements` in mechanic_upkeep.",
     }  # fmt: skip

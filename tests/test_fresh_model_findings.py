@@ -196,7 +196,16 @@ def test_too_many_ascendancy_points_are_called_out(builds: list[str]) -> None:
     bid = _new(builds, "Duelist", "Master at Arms", level=90)
     with server._conn() as conn:
         notables = [r["id"] for r in conn.execute("SELECT id FROM passives WHERE ascendancy = 'Master at Arms' AND node_type = 'Notable'")]
-    assert "a character gets 8" in server.modify_passives(bid, alloc_nodes=notables)["ascendancy_over_budget"]
+    before = get_pob_client().call("get_stats", build_id=bid)["stats"]["character"]
+    refused = server.modify_passives(bid, alloc_nodes=notables)
+    assert refused["ok"] is False and refused["error"] == "ascendancy_over_budget"
+    assert "a character gets 8" in refused["ascendancy_over_budget"] and "Nothing was changed" in refused["ascendancy_over_budget"]
+    # The whole change was rolled back: the same points as before, and the build still works.
+    after = get_pob_client().call("get_stats", build_id=bid)["stats"]["character"]
+    for kind in ("passive_points_used", "ascendancy_points_used"):
+        assert after.get(kind) == before.get(kind), kind
+    assert set(after.get("allocated_node_ids") or []) == set(before.get("allocated_node_ids") or [])
+    assert server.modify_passives(bid, alloc_nodes=notables[:1])["points_spent"]["ascendancy"] >= 1
 
 
 def test_skill_charged_in_stages_is_not_read_as_dps(builds: list[str]) -> None:

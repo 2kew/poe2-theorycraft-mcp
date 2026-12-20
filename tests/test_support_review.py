@@ -41,10 +41,13 @@ def builds(pob: PoB2Client) -> Iterator[list[str]]:
         pob.call("delete_session", build_id=bid)
 
 
-def _bow_16(pob: PoB2Client, builds: list[str]) -> tuple[str, dict[str, Any]]:
+def _bow_16(pob: PoB2Client, builds: list[str], *, strength: int = 3) -> tuple[str, dict[str, Any]]:
     bid = pob.call("create_build", class_name="Ranger", level=16)["build_id"]
     builds.append(bid)
     pob.call("equip_item", build_id=bid, raw_text=BOW, slot_name="Weapon 1")
+    # The bow needs 41 Dex. Keeping Elemental Armament I alongside Efficiency I needs 10 Str.
+    ring = f"Rarity: Rare\nTest Band\nIron Ring\n+26 to Dexterity\n+{strength} to Strength"
+    pob.call("equip_item", build_id=bid, raw_text=ring, slot_name="Ring 1")
     gems = [{"name": LEVEL_16_LINK[0], "level": 7}, *({"name": n} for n in LEVEL_16_LINK[1:])]
     stats = pob.call("set_skill_group", build_id=bid, group_index=1, gems=gems, set_as_main=True)["stats"]
     return bid, stats
@@ -127,6 +130,15 @@ def test_existing_falling_thunder_setup_is_flagged(pob: PoB2Client, conn: sqlite
     assert "Elemental Focus stops Shock" in fixes and "Charge Inhibitor stops Falling Thunder" in fixes
 
 
+def test_level_16_bow_cannot_keep_both_strength_supports_when_short(pob: PoB2Client, conn: sqlite3.Connection, builds: list[str]) -> None:
+    bid, stats = _bow_16(pob, builds, strength=2)
+    assert stats["attributes"]["str"] == 9 and not stats["warnings"]
+    found = support_review.review_supports(pob, conn, bid, stats)
+    blocked = next(r for r in found["needs_prerequisite"] if r["remove"] == "Mana Leech" and r["add"] == "Efficiency I")
+    assert blocked["needs"]["Strength"] == {"have": 9, "need": 10}
+    assert (found["best_swap"]["remove"], found["best_swap"]["add"]) != ("Mana Leech", "Efficiency I")
+
+
 def test_level_16_bow_swaps_mana_leech_for_efficiency(pob: PoB2Client, conn: sqlite3.Connection, builds: list[str]) -> None:
     bid, stats = _bow_16(pob, builds)
     found = support_review.review_supports(pob, conn, bid, stats)
@@ -158,3 +170,12 @@ def test_level_16_find_upgrades_gives_the_swap_and_no_invented_socket(pob: PoB2C
     # The optimizer measures a full early link as swaps.
     sup = optimizer.optimize_supports(pob, conn, bid, top_n=3, max_candidates=20, support_sockets=support_review.support_sockets(16, 3))
     assert sup["open_support_sockets"] == 0 and all(r.get("replaces") for r in sup["top_supports"])
+
+
+def test_mana_candidates_leave_out_supports_counted_at_an_unlimited_best_case(conn: sqlite3.Connection) -> None:
+    from poe2_mcp.usage_limits import load_conditional_supports
+
+    conditional = set(load_conditional_supports(conn))
+    names = support_review._candidates(conn, ["Lightning Arrow"], set(), None, None)
+    assert names and not {n.lower() for n in names} & conditional
+    assert "charged shots i" in conditional and "Charged Shots I" not in names

@@ -135,6 +135,9 @@ def compact_stats(stats: dict[str, Any], include_node_ids: bool = False, include
         out["unused_slots"] = stats["unused_slots"]
     if stats.get("inferred_base_flags"):
         out["inferred_base_flags"] = stats["inferred_base_flags"]
+    for field in ("level_held", "measured_weapon_set", "weapon_set_note"):
+        if stats.get(field) is not None:
+            out[field] = stats[field]
     return out
 
 

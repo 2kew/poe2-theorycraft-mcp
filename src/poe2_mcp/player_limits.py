@@ -8,7 +8,10 @@ Pure checks with no PoB2, files or network. Findings use the guide_preflight sha
 * ``excluded_skill`` says why one skill or support breaks ``no_minions`` (alias ``no_pets``) or ``no_totems``, for ranking,
   drafting and discovery. ``excluded_supports`` lists every such support for optimizers' exclude lists.
 * ``check_guide_limits`` checks the whole guide once: a checkpoint at the requested level, and each stage's
-  ``purchases`` against ``self_found`` and ``total_exalted``. Prices are the guide's own claims, never a market quote.
+  ``purchases`` against ``self_found``, ``total_exalted`` and ``total_divines``. Prices are the guide's own claims, never a
+  market quote. The two totals are separate budgets: no exchange rate is assumed, so a price in one currency is never
+  checked against the other's total. A total of 0 means nothing may be bought in that currency, and when ``no_spending``
+  holds (an exalted total of 0 with no divine total above 0) nothing with a price above 0 may be bought in either currency.
 """
 
 from __future__ import annotations
@@ -19,7 +22,8 @@ from typing import Any, Iterable
 
 Finding = dict[str, Any]
 
-LIMIT_KEYS = ("level", "spirit", "max_buttons", "no_swap", "no_uniques", "no_minions", "no_totems", "self_found", "total_exalted")
+LIMIT_KEYS = ("level", "spirit", "max_buttons", "no_swap", "no_uniques", "no_minions", "no_totems", "self_found", "total_exalted",
+              "total_divines")
 # Other words players use for a limit; normalize_limits returns only the canonical key.
 LIMIT_ALIASES = {"no_pets": "no_minions"}
 # Limits that describe the character at one checkpoint. With a requested level in a guide, they apply only there.
@@ -27,9 +31,11 @@ CHARACTER_LIMITS = ("spirit", "max_buttons", "no_swap", "no_uniques")
 # Skills the player will not use at any level: every stage and every discovery idea is held to them.
 EXCLUSION_LIMITS = ("no_minions", "no_totems")
 # Limits about the whole guide; check_guide_limits handles them.
-GUIDE_LIMITS = ("self_found", "total_exalted")
+GUIDE_LIMITS = ("self_found", "total_exalted", "total_divines")
+# Each total budget and the purchase field that prices an item in that currency.
+BUDGETS = (("total_exalted", "cost_exalted", "exalted"), ("total_divines", "cost_divines", "divine"))
 MAX_LEVEL = 100
-PURCHASE_KEYS = ("item", "cost_exalted", "quantity")
+PURCHASE_KEYS = ("item", "cost_exalted", "cost_divines", "quantity")
 
 _BOOL_KEYS = ("no_swap", "no_uniques", "no_minions", "no_totems", "self_found")
 _PRICE_NOTE = "Prices are the guide's own estimates, not a market price guarantee."
@@ -102,7 +108,7 @@ def normalize_limits(limits: dict[str, Any] | None) -> dict[str, Any]:
             out[key] = _whole(key, value, 1, MAX_LEVEL)
         elif key == "max_buttons":
             out[key] = _whole(key, value, 1)
-        else:  # spirit, total_exalted
+        else:  # spirit, total_exalted, total_divines
             if not _is_number(value):
                 raise ValueError(f"player limit `{key}` must be a number, got {value!r}.")
             if value < 0:
@@ -564,14 +570,32 @@ def check_limits(limits: dict[str, Any], stage: Any, stats: dict[str, Any], *, s
 # ---------------------------------------------------------------- whole guide
 
 
-def _purchase_rows(raw: Any, path: str) -> tuple[list[tuple[str, str, float | None, int]], list[Finding]]:
-    """Parsed (path, item, cost, quantity) rows and findings for malformed entries. Cost None means unpriced."""
+def no_spending(limits: dict[str, Any]) -> bool:
+    """True when the player buys nothing: self-found, or an exalted total of 0 with no divine total above 0.
+
+    A divine total of 0 on its own only rules out divine purchases: the player may still spend exalted orbs.
+    """
+    if limits.get("self_found") is True:
+        return True
+    return limits.get("total_exalted") == 0 and not limits.get("total_divines")
+
+
+def budget_text(limits: dict[str, Any]) -> str:
+    """The player's total budgets in words, e.g. '40 exalted and 2 divine in total', or '' without one."""
+    parts = [f"{limits[key]:g} {name}" for key, _, name in BUDGETS if limits.get(key) is not None]
+    return f"{' and '.join(parts)} in total" if parts else ""
+
+
+def _purchase_rows(raw: Any, path: str) -> tuple[list[tuple[str, str, float | None, int, str]], list[Finding]]:
+    """Parsed (path, item, cost, quantity, currency) rows and findings for malformed entries. Cost None means unpriced.
+
+    The currency is the purchase field that holds the price: cost_exalted or cost_divines. One purchase has one price."""
     if raw is None:
         return [], []
     if not isinstance(raw, (list, tuple)):
         return [], [_finding("error", "purchase_invalid", path, "purchases must be a list of items to buy.",
                              'Write it as [{"item": "...", "cost_exalted": 5}].')]
-    rows: list[tuple[str, str, float | None, int]] = []
+    rows: list[tuple[str, str, float | None, int, str]] = []
     out: list[Finding] = []
     for i, entry in enumerate(raw):
         p = f"{path}[{i}]"
@@ -588,10 +612,20 @@ def _purchase_rows(raw: Any, path: str) -> tuple[list[tuple[str, str, float | No
             out.append(_finding("error", "purchase_invalid", f"{p}.item", "A purchase needs the name of the item to buy.",
                                 "Name the item, for example a base type with its key stats."))
             continue
-        cost = entry.get("cost_exalted")
+        priced = [field for _, field, _ in BUDGETS if entry.get(field) is not None]
+        if len(priced) > 1 and all(_is_number(entry[f]) and entry[f] == 0 for f in priced):
+            priced = priced[:1]  # free in both currencies is one price: free
+        if len(priced) > 1:
+            out.append(_finding("error", "purchase_price_invalid", p,
+                                f"'{item.strip()}' has a price in both exalted and divine orbs; give one price.",
+                                "Keep the currency it is actually listed for. Do not convert between them."))
+            continue
+        field = priced[0] if priced else "cost_exalted"
+        cost = entry.get(field)
+        orbs = "divine orbs" if field == "cost_divines" else "exalted orbs"
         if cost is not None and (not _is_number(cost) or cost < 0):
-            out.append(_finding("error", "purchase_price_invalid", f"{p}.cost_exalted",
-                                f"'{item.strip()}' has the price {cost!r}; a price is a number of exalted orbs, 0 or more.",
+            out.append(_finding("error", "purchase_price_invalid", f"{p}.{field}",
+                                f"'{item.strip()}' has the price {cost!r}; a price is a number of {orbs}, 0 or more.",
                                 "Give the price as a plain number, for example 5 or 0.5."))
             continue
         quantity = entry.get("quantity", 1)
@@ -602,15 +636,16 @@ def _purchase_rows(raw: Any, path: str) -> tuple[list[tuple[str, str, float | No
                                 f"'{item.strip()}' has the quantity {quantity!r}; it must be a whole number, 1 or more.",
                                 "Give the quantity as a whole number, or leave it out for 1."))
             continue
-        rows.append((p, item.strip(), None if cost is None else float(cost), int(quantity)))
+        rows.append((p, item.strip(), None if cost is None else float(cost), int(quantity), field))
     return rows, out
 
 
 def check_guide_limits(spec: Any) -> list[Finding]:
     """Check the whole guide once against spec.player_limits: a checkpoint at the requested level, and each
-    stage's purchases against self_found and the whole total_exalted budget.
+    stage's purchases against self_found and the whole total_exalted and total_divines budgets.
 
-    Each stage is one complete setup, so its purchases are summed on their own, not added to other stages.
+    Each stage is one complete setup, so its purchases are summed on their own, not added to other stages. Each currency
+    is summed against its own total; a price in the other currency is reported as unchecked, never converted.
     """
     stages = list(_get(spec, "stages", None) or [])
     out: list[Finding] = []
@@ -635,36 +670,67 @@ def check_guide_limits(spec: Any) -> list[Finding]:
                                 f"The player asked for level {level}, but no stage is at that level (stage levels: {seen}).",
                                 f"Add or redraft one stage at exactly level {level}. Earlier and later stages can stay."))
 
-    budget = wanted.get("total_exalted")
+    budgets = {key: wanted[key] for key, _, _ in BUDGETS if wanted.get(key) is not None}
     self_found = wanted.get("self_found") is True
     for i, (stage, rows) in enumerate(zip(stages, parsed)):
         label = _text(_get(stage, "label")) or _text(_get(stage, "stage_id")) or f"stage {i + 1}"
         if self_found:
-            for p, item, _, _ in rows:
+            for p, item, _, _, _ in rows:
                 out.append(_finding("error", "limit_self_found_purchase", p,
                                     f"{label} needs '{item}' bought; the player is self-found and does not trade.",
                                     "Replace it with something the player can find or craft, and remove the purchase."))
             continue
-        if budget is None:
+        if not budgets:
             continue
-        unpriced = [item for _, item, cost, _ in rows if cost is None]
-        total = sum(cost * qty for _, _, cost, qty in rows if cost is not None)
+        given = budget_text(budgets)
+        unpriced = [item for _, item, cost, _, _ in rows if cost is None]
+        if no_spending(budgets):
+            # Nothing may be bought at all, in either currency: an exalted total of 0 is not passed by pricing an item in divine
+            # orbs, and a purchase with no price breaks it too. A free purchase (price 0, in any currency) needs no check, and as
+            # for self-found an empty list needs no warning.
+            if unpriced:
+                out.append(_finding("error", "limit_budget_exceeded", f"stages[{i}].purchases",
+                                    f"{label} needs {', '.join(unpriced)} bought; the player has {given} to spend, so nothing can be bought.",
+                                    "Replace it with something the player can find or craft, or give it the price 0 if it is free."))
+            names = {field: name for _, field, name in BUDGETS}
+            paid = [f"{item} ({cost * qty:g} {names[currency]})" for _, item, cost, qty, currency in rows if cost]
+            if paid:
+                out.append(_finding("error", "limit_budget_exceeded", f"stages[{i}].purchases",
+                                    f"{label} needs {', '.join(paid)} bought; the player has {given} to spend and buys nothing in any currency. "
+                                    f"{_PRICE_NOTE}",
+                                    "Replace it with something the player can find or craft, and remove the purchase."))
+            continue
         if not rows:
             out.append(_finding("warning", "limit_budget_unverified", f"stages[{i}].purchases",
-                                f"{label} lists no purchases, so its cost against the {budget:g} exalted budget is not verified.",
-                                "List every item the player must buy with cost_exalted, or confirm the setup needs nothing bought."))
-        elif unpriced:
+                                f"{label} lists no purchases, so its cost against the budget of {given} is not verified.",
+                                "List every item the player must buy with its price, or confirm the setup needs nothing bought."))
+            continue
+        if unpriced:
             out.append(_finding("warning", "limit_budget_unverified", f"stages[{i}].purchases",
-                                f"{label}: no price for {', '.join(unpriced)}, so the {budget:g} exalted budget is only checked for the priced items.",
-                                "Give each purchase a cost_exalted."))
-        if total > budget + 1e-9:
-            out.append(_finding("error", "limit_budget_exceeded", f"stages[{i}].purchases",
-                                f"{label} costs {total:g} exalted to buy; the player has {budget:g} in total. {_PRICE_NOTE}",
-                                "Swap the dearest purchases for cheaper ones, or move them to a later stage."))
+                                f"{label}: no price for {', '.join(unpriced)}, so the budget of {given} is only checked for the priced items.",
+                                "Give each purchase a cost_exalted or cost_divines."))
+        for key, field, name in BUDGETS:
+            priced = [(item, cost * qty) for _, item, cost, qty, currency in rows if cost is not None and currency == field]
+            if not priced:
+                continue
+            if key not in budgets:
+                priced = [(item, cost) for item, cost in priced if cost > 0]  # a free item needs no exchange rate
+                if not priced:
+                    continue
+                out.append(_finding("warning", "limit_budget_unverified", f"stages[{i}].purchases",
+                                    f"{label}: {', '.join(item for item, _ in priced)} {'is' if len(priced) == 1 else 'are'} priced in {name} orbs, "
+                                    f"but the player gave only {given}. No exchange rate is assumed, so these prices are not checked.",
+                                    f"Price them in the player's currency, or ask the player for a total in {name} orbs."))
+                continue
+            total = sum(cost for _, cost in priced)
+            if total > budgets[key] + 1e-9:
+                out.append(_finding("error", "limit_budget_exceeded", f"stages[{i}].purchases",
+                                    f"{label} costs {total:g} {name} to buy; the player has {budgets[key]:g} {name} in total. {_PRICE_NOTE}",
+                                    "Swap the dearest purchases for cheaper ones, or move them to a later stage."))
     return out
 
 
 __all__ = [
-    "CHARACTER_LIMITS", "GUIDE_LIMITS", "LIMIT_KEYS", "PURCHASE_KEYS", "check_guide_limits", "check_limits",
-    "normalize_limits", "rotation_buttons", "stage_level", "stats_buttons", "stats_level",
+    "BUDGETS", "CHARACTER_LIMITS", "GUIDE_LIMITS", "LIMIT_KEYS", "PURCHASE_KEYS", "budget_text", "check_guide_limits", "check_limits",
+    "no_spending", "normalize_limits", "rotation_buttons", "stage_level", "stats_buttons", "stats_level",
 ]  # fmt: skip

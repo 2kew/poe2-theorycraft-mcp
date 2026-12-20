@@ -119,6 +119,8 @@ def _codes(report: dict[str, Any], key: str = "errors") -> set[str]:
 @pytest.mark.parametrize("kind", ["leveling", "endgame"])
 def test_template_matches_schema_but_cannot_be_published_unfilled(kind: str, tmp_path: Path) -> None:
     help_ = guide_preflight.schema_help(kind, include_json_schema=True)
+    assert {"total_divines", "total_exalted"} <= set(help_["accepted_values"]["player_limits"])
+    assert {"cost_divines", "cost_exalted"} <= set(help_["accepted_values"]["purchases fields"])
     spec, found = guide_preflight.parse_guide_spec(help_["template"])
     assert spec is not None and found == []
     assert "properties" in help_["json_schema"]
@@ -232,7 +234,8 @@ def test_published_outputs_show_new_fields_and_share_codes_keep_them(validators:
     spec = BuildGuideSpec.model_validate(raw)
     pub = web_guide.publish_guide(spec, client=FakeClient(), guides_dir=tmp_path)
     md = Path(pub["md_path"]).read_text(encoding="utf-8")
-    assert "**Ordinary:** `1,200.0` DPS — Comet, uninfused vs Pinnacle boss" in md
+    # The author's 1,200 differs from the 1,500 measured by FakeClient.
+    assert "**Ordinary (not verified: PoB2's saved numbers for this stage do not include it):** `1,200.0` DPS — Comet, uninfused vs Pinnacle boss" in md
     assert "**Rotation:** not modeled" in md
     assert "**Exposure:** Cast Frost Bomb (every 8 s). Source: Frost Bomb" in md
     assert "Gem levels at step start: Comet 3" in md
@@ -251,6 +254,20 @@ def test_published_outputs_show_new_fields_and_share_codes_keep_them(validators:
         assert st.leveling_steps[0].gem_levels == {"Comet": 3}
         assert st.leveling_steps[0].gear_bases == ["Withered Wand"]
     assert decode_guide_share_code(pub["share_url"]).validation_findings
+
+
+@pytest.mark.parametrize("measured", [0, 1500])
+def test_ordinary_claim_alone_cannot_raise_a_fresh_or_saved_grade(measured: int) -> None:
+    spec = BuildGuideSpec.model_validate(_guide(damage_profiles={"ordinary": _profile(900000), "rotation": _profile(None)}))
+    web_guide._hydrate_guide(spec, FakeClient(offense={"combined_dps": measured}))
+    stage = spec.stages[0]
+    audit = stage.feel_audit
+    assert audit["dps"]["value"] == measured
+    stale = {**audit, "dps": {**audit["dps"], "value": 900000, "graded_value": 900000}}
+    corrected = web_guide.confident_audit(stale, stage)
+    assert corrected["dps"]["graded_value"] == measured
+    assert corrected == web_guide.confident_audit(corrected, stage)
+    assert stale["dps"]["value"] == 900000
 
 
 def test_unmodeled_damage_is_not_printed_as_zero(tmp_path: Path) -> None:

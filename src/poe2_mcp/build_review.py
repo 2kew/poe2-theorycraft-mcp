@@ -247,6 +247,8 @@ def replay(client: Any, code: str, original: dict, *, enemy: str, path: str,
                 if supports.get("superior"):
                     issue("warning", "support_swap", supports["fix"],
                           "Test the proposed links at the same socket count and explain any damage tradeoff.")
+                for message, repair in _charge_swap_problems(supports, skill):
+                    issue("warning", "review_swap_removes_charge_support", message, repair)
             window = measure_window(client, work, stats, active_seconds=active_seconds, period_seconds=period_seconds)
             if window:
                 review["action_window"] = window
@@ -257,6 +259,91 @@ def replay(client: Any, code: str, original: dict, *, enemy: str, path: str,
         return review, stats, findings
     finally:
         client.call("delete_session", build_id=work)
+
+
+def _main_supports(stats: dict) -> tuple[str | None, dict[str, str]]:
+    off = stats.get("offense") or {}
+    group = next((g for g in stats.get("skills") or [] if g.get("is_main")), {})
+    gems = {str(g["name"]).casefold(): str(g["name"]) for g in group.get("gems") or []
+            if g.get("support") and g.get("enabled", True) and g.get("name")}
+    return off.get("main_skill_name"), gems
+
+
+# Power, Frenzy and Endurance Charges, and the skill types of skills that spend or make them.
+_NAMED_CHARGE_RE = re.compile(r"\b(?:power|frenzy|endurance)[ _]charges?\b|\b(?:consumes|generates)charges\b", re.I)
+# Flask and charm charges, Voltaic and static charge are other resources: PoB2's charge count says nothing about them.
+_OTHER_CHARGE_RE = re.compile(r"\b(?:flask|charm|voltaic|static)\b", re.I)
+# Word-bounded, so "recharge" and "discharge" are not charges.
+_CHARGE_WORD_RE = re.compile(r"\bcharges?\b", re.I)
+
+
+def _names_charges(text: str) -> bool:
+    """True when the text is about Power, Frenzy or Endurance Charges, not flask, charm or other charges."""
+    if _NAMED_CHARGE_RE.search(text):
+        return True
+    return not _OTHER_CHARGE_RE.search(text) and bool(_CHARGE_WORD_RE.search(text))
+
+
+def _charge_text(conn, name: str) -> str | None:
+    """The gem's own rule when it changes how charges are gained, spent or kept; None otherwise."""
+    row = None
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT description, stats_text, require_skill_types_json FROM gems WHERE name = ? COLLATE NOCASE",
+                               (name,)).fetchone()
+        except Exception:
+            row = None
+    if row is None:
+        return name if _names_charges(name) else None
+    description, stats_text, requires = (str(v or "") for v in tuple(row)[:3])
+    if _names_charges(f"{description} {stats_text} {requires}"):
+        return description or name
+    return None
+
+
+def _charge_swap_problems(supports: dict, skill: str) -> list[tuple[str, str]]:
+    """A proposed swap that takes out a charge support looks free, because PoB2 holds the charge count fixed."""
+    proposals = [supports.get("best_swap") if supports.get("superior") else None, supports.get("sustainable_swap")]
+    names = list(dict.fromkeys(str(p["remove"]) for p in proposals if isinstance(p, dict) and p.get("remove")))
+    if not names:
+        return []
+    out = []
+    with closing(db.connect_db()) as conn:
+        for name in names:
+            if (rule := _charge_text(conn, name)) is not None:
+                out.append((
+                    f"The suggested swap removes {name} from {skill} ({rule.rstrip('.')}). PoB2 holds the charge count fixed, "
+                    "so the damage comparison gives keeping or gaining charges no value.",
+                    f"Before swapping, test the charge cycle with and without {name}, or swap a different support instead.",
+                ))
+    return out
+
+
+def removed_supports(candidate: dict, baseline: dict, *, path: str = "build", conn=None) -> list[dict]:
+    """Supports that the baseline's main skill had and the candidate silently dropped.
+
+    PoB2 compares the two at fixed charge counts, so a support that keeps or grants charges shows no damage
+    and its removal looks free. Name it, so the swap is tested on the charge cycle before it is accepted.
+    """
+    skill, before = _main_supports(baseline)
+    after_skill, after = _main_supports(candidate)
+    if not skill or skill != after_skill:
+        return []
+    out = []
+    for key, name in before.items():
+        if key in after:
+            continue
+        rule = _charge_text(conn, name)
+        if rule is None:
+            continue
+        out.append(dict(
+            severity="warning", code="review_removed_charge_support", path=path,
+            message=(f"The change removes {name} from {skill} ({rule.rstrip('.')}). PoB2 measures both versions at the same "
+                     "charge count, so equal damage does not show what keeping or gaining charges is worth."),
+            repair=(f"Test the charge cycle with and without {name} on a copy, or keep {name} and replace a different "
+                    "support. Say what the player gives up if it goes."),
+        ))
+    return out
 
 
 def report(reviews: list[dict], findings: list[dict]) -> dict:

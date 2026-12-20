@@ -253,6 +253,24 @@ def _main_group(stats: dict[str, Any]) -> dict[str, Any] | None:
     return next((g for g in stats.get("skills") or [] if g.get("is_main")), None)
 
 
+def _wears_unique(worn: Any, name: str) -> bool:
+    """Whether the item in a slot is this very unique: the same title (PoB2 names it "Title, Base") and Unique rarity.
+    A title that only contains the name ("Guiding Palm of the Heart" for "Guiding Palm") is another unique."""
+    if not worn:
+        return False
+    if isinstance(worn, dict):
+        if str(worn.get("rarity") or "UNIQUE").upper() != "UNIQUE":
+            return False
+        title, base = str(worn.get("name") or ""), str(worn.get("base_name") or "")
+    else:
+        title, base = str(worn), ""
+    if base and title.endswith(f", {base}"):
+        titles = {title[: -len(base) - 2]}
+    else:
+        titles = {title, title.rsplit(", ", 1)[0]}
+    return name.strip().casefold() in {t.strip().casefold() for t in titles}
+
+
 def _apply(guard: _Guard, bid: str, factor: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
     """Apply one factor. Returns what was done and any blocking problems (the measurement is not valid then)."""
     kind = factor["kind"]
@@ -304,6 +322,14 @@ def _apply(guard: _Guard, bid: str, factor: dict[str, Any], conn: sqlite3.Connec
             if not raw:
                 done["blocking"].append(f"No item text for {factor['name']}.")
                 return done
+            worn = (guard.call("get_stats", build_id=bid)["stats"].get("equipment") or {}).get(factor["slot"])
+            if _wears_unique(worn, factor["name"]):
+                # A draft made with discovery_factors already wears it: equipping it again measures nothing.
+                done["blocking"].append(
+                    f"{factor['name']} is already worn in {factor['slot']}, so this factor changes nothing. "
+                    f"Test it on a copy without it (put the item it replaced back), or test another factor."
+                )
+                return done
         elif factor.get("_item_check", {}).get("obtainable") is False:
             done["caveats"].append("simulation_only: this item has rolls the game cannot make. It is not a shopping target.")
         elif factor.get("_item_check", {}).get("checked") is False:
@@ -324,6 +350,15 @@ def _apply(guard: _Guard, bid: str, factor: dict[str, Any], conn: sqlite3.Connec
         except Exception as exc:
             done["blocking"].append(f"Passives not found: {exc}")
             return done
+        had = {int(n) for n in char.get("allocated_node_ids") or []}
+        if ids and set(ids) <= had and not choices:
+            # A draft made with discovery_factors already has them: the baseline and the variant would be the same build.
+            done["blocking"].append("No passive point was spent: every requested passive is already allocated in the baseline, so this factor changes nothing. "
+                                    "Test it on a copy with those passives removed, or test another factor.")
+            return done
+        if already := sorted(set(ids) & had):
+            done["caveats"].append(f"{len(already)} of the requested passives are already allocated in the baseline, so the uplift is only "
+                                   "for the rest, not for the whole factor.")
         res = guard.call("modify_passives", build_id=bid, alloc_ids=ids, dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices=choices)
         after = res["stats"].get("character") or {}
         allocated = {int(n) for n in after.get("allocated_node_ids") or []}

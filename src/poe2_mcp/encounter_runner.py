@@ -424,6 +424,28 @@ def _summary(rows):
     }
 
 
+def _best_case_mana(summary: dict, skills: list[str]) -> dict:
+    """A summary whose main skill PoB2 reads as free when its cost is not measured (crossbow shots, see
+    rotation_cost.crossbow_mana_unknown). The simulation spent no mana on it, so its mana results only bound the truth."""
+    out = dict(summary)
+    out["end_mana"] = None  # mana left at the end is not known: the shots' cost was never spent
+    out["mana_basis"] = {
+        "status": "best_case_mana",
+        "costs_unverified": list(skills),
+        "lower_bounds": [k for k in ("mana_wait_seconds", "mana_wait_probability", "mana_flask_uses") if k in out]
+        + (["elapsed_seconds"] if out.get("outcome") == "kill" else []),
+        "upper_bounds": [k for k in ("damage", "dps", "main_uses") if k in out],
+        "assumes_free_shots": [k for k in ("outcome", "outcome_counts", "death_probability", "end_life",
+                                           "life_flask_uses", "target_life_remaining", "basic_attack",
+                                           "pace_wait_seconds") if k in out],
+        "withheld": ["end_mana"],
+        "note": f"PoB2 reads {', '.join(skills)} as free, which is not a measurement, so this simulation spent no mana on it. "
+        "Real mana waits can only be longer, damage lower and a kill slower; the outcome may differ. Do not quote these "
+        "numbers as the build's mana sustain.",
+    }
+    return out
+
+
 def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | None = None,
              combo: dict | None = None, trials: int = 20, seed: int = 0,
              trace_limit: int = 0, compare: bool = True) -> dict:
@@ -566,13 +588,23 @@ def forecast(client, build_id: str, scenario: dict, *, flask_overrides: dict | N
         ):
             if inputs[key] and present:
                 alternatives[name] = _summary(runs({**inputs, key: False}))
+    prediction = _summary(rows)
+    unmeasured = list(measurement.get("measured", {}).get("costs_unverified") or [])
+    if unmeasured:
+        # Prominent: the forecast and every alternative assume free shots whose real cost PoB2 does not give.
+        prediction = _best_case_mana(prediction, unmeasured)
+        alternatives = {name: _best_case_mana(alt, unmeasured) for name, alt in alternatives.items()}
+        warnings.insert(0, f"Best case for mana only: PoB2 does not measure the cost of {', '.join(unmeasured)}, so the "
+                        "prediction and every alternative spend no mana on it. See prediction.mana_basis.")
     return {
         "ok": True, "source": "pob2_simulation", "gameplay_accuracy": None,
         "enemy": enemy, **({"enemy_target": measurement["enemy_target"]} if target else {}),
         "scenario": inputs, "profile": profile, "overrides": sorted(overrides),
         **({"start_resources": rows[0]["start_resources"]} if "start_resources" in rows[0] else {}),
-        "seed": seed, "trials": trials, "prediction": _summary(rows), "alternatives": alternatives,
+        "seed": seed, "trials": trials, "prediction": prediction, "alternatives": alternatives,
         "measured": measurement.get("measured", {}),
+        # PoB2 reads the shot as free; the forecast's mana results are then best cases, not measurements.
+        **({"costs_unverified": unmeasured} if unmeasured else {}),
         "assumptions": [*measurement.get("assumptions", []), *rows[0]["assumptions"],
                         "Outcome is the most frequent result. Time is its median. Other quantities are trial means.",
                         "Repeated windows model repositioning. Incoming damage is periodic physical hits only.",

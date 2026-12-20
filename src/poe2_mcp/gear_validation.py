@@ -20,6 +20,7 @@ import difflib
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any
@@ -730,7 +731,7 @@ def _numbers(values: Iterable[float]) -> list[float | int]:
 def _load_anointable() -> frozenset[str]:
     from . import db
 
-    with db.connect_db() as conn:
+    with closing(db.connect_db()) as conn:
         rows = conn.execute("SELECT name FROM passives WHERE anoint_recipe_json != '[]'").fetchall()
     return frozenset(str(row[0]).lower() for row in rows)
 
@@ -757,7 +758,7 @@ class _Unique:
 def _load_uniques() -> dict[str, _Unique]:
     from . import db
 
-    with db.connect_db() as conn:
+    with closing(db.connect_db()) as conn:
         rows = conn.execute("SELECT name, base_type, raw_text FROM uniques").fetchall()
     found: dict[str, _Unique] = {}
     for name, base, raw in rows:

@@ -449,6 +449,91 @@ def _useless(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str]) 
     return False
 
 
+def skill_tags(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
+    """Every tag and gem type of the enabled active skills (granted ones included): 'hazard', 'attack', 'minion'..."""
+    tags: set[str] = set()
+    for group in stats.get("skills") or []:
+        if group.get("enabled") is False:
+            continue
+        for gem in group.get("gems") or []:
+            if gem.get("support") or gem.get("enabled") is False or not gem.get("name"):
+                continue
+            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (gem["name"],)).fetchone()
+            if row:
+                tags |= {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
+    return tags
+
+
+# A line that only works through a kind of skill: (pattern, the tags any one of which the build needs, what to call it).
+_NEEDS_KIND = (
+    (re.compile(r"\bhazards?\b", re.I), {"hazard"}, "Hazards"),
+    # "Skills detonated by Detonators": what gets detonated is a Hazard, a Grenade or what a Detonator sets off. A line that
+    # makes skills Detonators ("Area Fire Skills are Detonators") creates one and is judged by the skills it names.
+    (re.compile(r"\bdetonat(?:e|es|ed|ing|ion)\b", re.I), {"hazard", "grenade", "detonator"}, "Hazards, Grenades or Detonators"),
+    (re.compile(r"\b(?:companions?|minions?)\b", re.I), {"minion", "companion"}, "Companions or Minions"),
+    (re.compile(r"\btotems?\b", re.I), {"totem"}, "Totems"),
+    (re.compile(r"\btraps?\b", re.I), {"trap"}, "Traps"),
+    *((re.compile(rf"(?<!non-)\b{e} skills\b", re.I), {e}, f"{e.title()} skills") for e in ("fire", "cold", "lightning", "chaos", "physical")),
+)
+# Header lines that carry no effect of their own ("You discovered Maligaro's Workshop...:", "Target: Cadigan's Forge",
+# "Maligaro's Perfection"): they neither make a passive useful nor useless.
+_HEADER_RE = re.compile(r":\s*$|^Target: |^[A-Z][\w']*(?:\s+[A-Z][\w']*)*$")
+# Attack wording that does not need the player's own Attacks: Attack and Cast Speed, another unit's Attacks (minions,
+# companions, allies, totems), or defence against the Attacks of enemies.
+_ATTACK_NOT_OWN_RE = re.compile(
+    r"\battack and cast\b|\bcast speed\b|\b(?:allies|allied|minions?|companions?|totems?)\b"
+    r"|\b(?:block|evade|avoid|dodge|deflect)\w*\s+(?:\w+\s+){0,2}attack|\battack\w*\s+(?:\w+\s+){0,3}(?:taken|against you)\b"
+    r"|\benem(?:y|ies)\b[^.]*\battacks?\b|\bhit by\b[^.]*\battack|\bfrom (?:enemy )?attacks?\b|\battackers?\b",
+    re.I,
+)
+
+
+def _dead_line(raw: str, tags: set[str], judged: str | None = None) -> str | None:
+    """Why one passive line does nothing for skills with `tags`, "" for a header line with no effect, None when it can help.
+    `judged`: the line as its kind is read, without the names of skills the passive grants."""
+    if re.search(r"passive skill points become weapon set skill points", raw, re.I):
+        return "its points only count for weapon-set passives, which the automatic spender does not allocate"
+    if _HEADER_RE.search(raw) and not re.search(r"\d", raw):
+        return ""
+    raw = raw if judged is None else judged
+    need = next(((what, kinds) for pat, kinds, what in _NEEDS_KIND if pat.search(raw)), None)
+    if need and not need[1] & tags:
+        return f"it works through {need[0]}, which the build does not use"
+    attack = re.search(r"(?<!non-)\battacks?\b", raw, re.I)
+    if attack and not re.search(r"\bspells?\b", raw, re.I) and "attack" not in tags and not _ATTACK_NOT_OWN_RE.search(raw):
+        return "it only helps Attacks, and the build attacks with nothing"
+    return None
+
+
+def dead_passive(conn: sqlite3.Connection, option: dict[str, Any], tags: set[str]) -> str | None:
+    """Why a passive does nothing for a build whose skills have `tags`, or None when any of its lines can help.
+
+    A line is dead when it only works through Hazards, Companions, Totems, Traps, an element the skills lack, Attacks for a
+    build without one, or weapon-set passives, which the automatic spending never allocates. A skill the passive grants
+    that is of a kind the build does not scale (an attack for a spell build) is neutral: one more button, not a reason.
+    So is one the passive only triggers through dead lines (Dart Traps on Hazard detonations, Ancestral Spirits on
+    summoning a Totem): the player cannot use it. A granted skill the player can use on its own, or that another line
+    triggers in a way the build has, still counts."""
+    lines = [str(s).strip() for s in option.get("stats") or []]
+    grants = [g.group(1).strip() for raw in lines if (g := re.match(r"Grants Skill: (.+)", raw, re.I))]
+    # A line is judged without the granted skills' names: "Trigger Dart Traps when..." is not about the player's Traps.
+    named = re.compile("|".join(re.escape(g) for g in sorted(grants, key=len, reverse=True)), re.I) if grants else None
+    verdicts: list[tuple[str, str | None]] = []
+    for raw in lines:
+        if raw and not re.match(r"Grants Skill: ", raw, re.I):
+            verdicts.append((raw, _dead_line(raw, tags, named.sub("", raw) if named else None)))
+    dead = [why for _, why in verdicts if why]
+    useful = any(why is None for _, why in verdicts)
+    for skill in grants:
+        triggers = [why for raw, why in verdicts if re.search(rf"\btrigger\w*\b.*?{re.escape(skill)}", raw, re.I)]
+        if triggers and all(triggers):  # only ever triggered through lines that do nothing here
+            continue
+        kinds = _focus_words(conn, skill) & {"attack", "minion", "totem", "trap"}
+        if not kinds or kinds & tags:
+            useful = True
+    return None if useful or not dead else dead[0]
+
+
 def _fit(conn: sqlite3.Connection, option: dict[str, Any], focus: set[str], has: set[str] | None = None) -> int:
     """How much a passive speaks to the main skill: a skill it grants counts by that skill's own kind, defence lines not at all.
     `has`: the kinds of every skill the build uses, for a granted skill that works off one of them (default `focus`)."""
@@ -550,6 +635,9 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name"))
     # A granted skill can work off any skill the build uses, a banner or curse on the side as much as the main one.
     has = focus | build_kinds(conn, first)
+    tags = skill_tags(conn, first) | focus
+    skipped: dict[int, dict[str, Any]] = {}  # ascendancy passives left alone because they do nothing for this build
+    asc_all_dead = False  # the last look found ascendancy passives in reach, and every one of them did nothing
     level = int(char.get("level") or 1)
     start = {int(n) for n in char.get("allocated_node_ids") or []}
     most, most_asc = progression_validation.usual_passive_points(level), _ascendancy_points(level)
@@ -572,6 +660,20 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
             r for r in reachable
             if r["node_type"] == "Notable" and r["id"] not in refused and 0 < r["distance"] <= (left_asc if r["ascendancy"] else left)
         ]
+        # An ascendancy passive that does nothing for these skills is not worth its point just because points are separate.
+        # It is judged again on every pass: a passive just taken can grant a skill that makes it useful.
+        dead_now: set[int] = set()
+        for r in options:
+            if not r["ascendancy"]:
+                continue
+            if dead_passive(conn, r, tags):
+                skipped[r["id"]] = r
+                dead_now.add(r["id"])
+            else:
+                skipped.pop(r["id"], None)
+        asc_in_reach = [r for r in options if r["ascendancy"]]
+        asc_all_dead = bool(asc_in_reach) and all(r["id"] in dead_now for r in asc_in_reach)
+        options = [r for r in options if r["id"] not in dead_now]
         if not options:
             stopped = "no_notable_within_reach"
             break
@@ -594,6 +696,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         )["stats"]
         char = after["character"]
         has = focus | build_kinds(conn, after)  # a passive just taken can grant a skill of its own
+        tags = skill_tags(conn, after) | focus
         if best["id"] not in (char.get("allocated_node_ids") or []):
             refused.add(best["id"])  # for example a passive that another one has to unlock first
             continue
@@ -630,6 +733,18 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
             f"{out['points_left']} point(s) were left unspent because {why}. Spend them with modify_passives on small passives "
             "or Attribute nodes toward the next notable (find_shortest_passive_path shows the way), or keep them for the next levels."
         )
+    # Only what is still unallocated and still does nothing with the final skills: a passive taken on the way to another
+    # one, or one a skill taken later made useful, was not skipped.
+    final = {int(n) for n in char.get("allocated_node_ids") or []}
+    # `tags` was read again after the last passive was taken, so it is the final build's.
+    report = [(r["name"], why) for i, r in skipped.items() if i not in final and (why := dead_passive(conn, r, tags))]
+    if report:
+        out["ascendancy_passives_skipped"] = [{"passive": k, "why": f"Not taken: {v}."} for k, v in report]
+        if out["ascendancy_points_left"] and asc_all_dead:
+            out["ascendancy_points_not_spent"] = (
+                f"{out['ascendancy_points_left']} ascendancy point(s) were left because the passives still in reach do nothing for these skills. "
+                "Spend them by hand if the build adds what they need, or pick another ascendancy."
+            )
     if not has_ascendancy and most_asc:
         out["ascendancy"] = f"No ascendancy is chosen. Set one with set_class_and_level and run this again: a level {level} player has about {most_asc} of its points."
     if before["dps"] <= 0:

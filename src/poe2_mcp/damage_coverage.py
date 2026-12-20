@@ -27,7 +27,7 @@ _NAMED: tuple[tuple[str, str], ...] = (
     ("Darkness", r"darkness"),
     ("Stolen Sight", r"stolen sight"),
     ("Triggered damage", r"trigger|shockwave|wind blade|wildshard|fissure|flame pillar"),
-    ("Empowering buffs", r"boosted|empower|unholy might|archon|honed edge|intimidat|soul eater|perfection\b|overchannel|arcane surge|frenzy charge|power charge|\brage\b"),
+    ("Empowering buffs", r"boosted|empower|unholy might|archon|honed edge|intimidat|soul eater|(?<!maligaro.s )perfection\b|overchannel|arcane surge|frenzy charge|power charge|\brage\b"),
 )  # fmt: skip
 _GENERAL: tuple[tuple[str, str], ...] = (
     ("Critical Hits", r"critical"),
@@ -83,6 +83,40 @@ def mechanics_of(line: str) -> tuple[str, ...]:
     return named or next(((name,) for name, pattern in _GENERAL_RES if pattern.search(line)), ())
 
 
+# Lines that decide how often the damage happens rather than how big it is: charges, ammunition, Glory and Combo,
+# flask charges and "one in every N". They are not damage lines, so mechanics_of leaves them out.
+_DEPENDENCY: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.IGNORECASE))
+    for name, pattern in (
+        ("Charges", r"\b(?:power|frenzy|endurance) charges?\b|\bnot (?:remove|consume|lose) (?:\w+ )?charges?\b|\bcharges? (?:when consum|but still count)"),
+        ("Ammunition", r"\bload (?:a|an|\d+) (?:bolt|arrow)|\bammunition\b|\bnot consume (?:a |an )?(?:bolt|ammo)"),
+        ("Glory and Combo", r"\b(?:requires?|needs?) \d+ (?:glory|combo)\b|\bgenerates? \d+ glory\b"),
+        ("Flask charges", r"\bflask charges?\b|\bflask(?:, \w+ flask)*,? and (?:\w+ )?charges\b"),
+        ("One use in N", r"\bone in every \d+\b|\bevery \d+(?:st|nd|rd|th)? (?:shots?|uses?|attacks?|casts?)\b"),
+        ("Cooldown uses", r"\bcooldown uses?\b"),
+    )
+)
+# Defence and recovery PoB2 leaves out of its hit limits: another body taking part of the hit, Runic Ward.
+_DEFENCE: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.IGNORECASE))
+    for name, pattern in (
+        ("Hits taken by another", r"damage from hits is taken from|taken from your (?:nearest )?\w+'s life|\bscapegoat\b"),
+        ("Runic Ward", r"\brunic ward\b"),
+        ("Shades", r"\bshades?\b"),
+    )
+)
+
+
+def dependency_of(line: str) -> tuple[str, ...]:
+    """What a line makes the damage depend on (Charges, Ammunition, ...), or empty. Independent of mechanics_of."""
+    return tuple(name for name, pattern in _DEPENDENCY if pattern.search(line))
+
+
+def defence_of(line: str) -> tuple[str, ...]:
+    """The defensive mechanic a line belongs to when PoB2 leaves it out of the hit limits, or empty."""
+    return tuple(name for name, pattern in _DEFENCE if pattern.search(line))
+
+
 def _join_wrapped(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Some unique item lines wrap: "... inflict Corrupted Blood on" / "Hit equal to 25% of Damage dealt"."""
     out: list[dict[str, Any]] = []
@@ -106,11 +140,19 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
     no_effect: list[str] = []
 
     single_weapon = (audit.get("build_context") or {}).get("dual_wielding") is False
+    # Lines that are not damage but decide how often it happens or how much of a hit reaches the character.
+    side: dict[str, dict[str, list[str]]] = {"depends": {}, "defence": {}}
 
     def add(line: Any, source: str, core: bool, key: bool = False) -> None:
         text = " ".join(str(line or "").split())
         if single_weapon and _DUAL_WIELD_RE.search(text):
             return  # a two-handed or one-weapon build never meets this condition
+        if core:
+            for bucket, found in (("depends", dependency_of(text)), ("defence", defence_of(text))):
+                for name in found:
+                    shown = side[bucket].setdefault(name, [])
+                    if (entry := f"{text} ({source})") not in shown:
+                        shown.append(entry)
         for mechanic in mechanics_of(text):
             row = merged.setdefault((mechanic, text, source), {"line": text, "source": source, "times": 0, "core": False, "key": False})
             row["times"] += 1
@@ -200,6 +242,15 @@ def summarize(audit: dict[str, Any], lines_per_mechanic: int = 6) -> dict[str, A
         out["custom_modifiers_active"] = typed
     if no_effect:
         out["counted_but_has_no_effect"] = list(dict.fromkeys(no_effect))
+    if side["depends"]:
+        # PoB2 assumes the supply is always there, so its DPS is the case where none of these ever runs out.
+        out["use_depends_on"] = [
+            {"what": name, "lines": lines[:lines_per_mechanic]} for name, lines in side["depends"].items()
+        ]
+    if side["defence"]:
+        out["defence_not_counted"] = [
+            {"what": name, "lines": lines[:lines_per_mechanic]} for name, lines in side["defence"].items()
+        ]
     if groups:
         out["mechanics"] = groups
     return out
@@ -247,6 +298,9 @@ def for_build(client: Any, build_id: str) -> dict[str, Any]:
 
 NOTE = (
     "These lines are not fully parsed. PoB may already include part of the effect. Check setup_check and explain_keywords, "
-    "estimate it (estimate_impale_combo for Impale), and record each in the stage's damage_gaps. "
-    "audit_unparsed_mods has the full list, including lines this summary leaves out because they do not look like damage."
+    "estimate it (estimate_impale_combo for Impale from an Attack; when it answers no_supported_estimate, as it does "
+    "for a Spell's Impales, quote no number for it), and record each in the stage's damage_gaps. "
+    "audit_unparsed_mods has the full list, including lines this summary leaves out because they do not look like damage. "
+    "`use_depends_on` lists charges, ammunition, Glory, flask charges and similar supplies PoB2 assumes never run out; "
+    "`defence_not_counted` lists defences missing from its hit limits, such as hits taken by a Shade or Runic Ward."
 )

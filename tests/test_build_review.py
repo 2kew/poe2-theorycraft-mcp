@@ -85,6 +85,14 @@ def test_review_real_export_repairs_on_same_session(monkeypatch):
             assert client.call("list_sessions")["build_ids"] == [bid]
             assert client.call("get_stats", build_id=bid)["stats"]["skills"] == before["skills"]
         assert server.review_build(bid, baseline_build_id=bid)["stages"][0]["point_comparison"]["comparable"]
+        baseline = client.call("clone_build", source_build_id=bid)["build_id"]
+        try:
+            client.call("set_skill_group", build_id=baseline, group_index=1, set_as_main=True,
+                        gems=[{"name": "Falling Thunder"}, {"name": "Perpetual Charge"}])
+            comparison = server.review_build(bid, baseline_build_id=baseline)
+            assert any(f["code"] == "review_removed_charge_support" for f in comparison["warnings"])
+        finally:
+            client.call("delete_session", build_id=baseline)
         exported = client.call("export_build", build_id=bid)
         exported["stats"]["character"]["level"] = 46
         _, _, errors = build_review.replay(client, exported["xml"], exported["stats"], enemy="Boss", path="test")

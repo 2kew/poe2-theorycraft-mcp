@@ -21,7 +21,9 @@ import sqlite3
 from typing import Any, Iterable, NamedTuple
 
 from poe2_mcp.db import connect_db
-from poe2_mcp.guide_preflight import damage_range
+from poe2_mcp.guide_preflight import (
+    _matches_live, damage_range, measured_dps, profile_confidence, unmeasured_mana_claims,
+)
 from poe2_mcp.pob_codec import decode_pob_code
 from poe2_mcp.progression_validation import is_basic_attack
 from poe2_mcp.usage_limits import UsageLimit, load_usage_limits
@@ -164,6 +166,16 @@ def _asserts(text: str, pattern: re.Pattern[str]) -> bool:
             if not negated and pattern.search(clause):
                 return True
     return False
+
+
+_IN_GAME_RE = re.compile(r"\bin[- ]game\b", re.I)
+# "Unverified in-game" and "untested in game" deny a test. The negation list only knows whole words like "not".
+_DENIES_TEST_RE = re.compile(r"\b(?:un(?:verified|tested|measured|confirmed|recorded)|nobody|no one|yet to be)\b", re.I)
+
+
+def _claims_in_game(text: str) -> bool:
+    """True when `text` says a figure came from the game, not when it says the opposite."""
+    return _asserts(_DENIES_TEST_RE.sub(" not ", text), _IN_GAME_RE)
 
 
 def _config_inputs(pob_code: str) -> dict[str, Any] | None:
@@ -451,7 +463,7 @@ def _check_profiles(report: _Report, stage: Any, path: str, raw: Any, strict: bo
                 f"{ppath}.method",
                 f"State how the {key} number was obtained: PoB2, simulation, manual estimate or in-game test.",
             )
-        if _asserts(method, re.compile(r"\bin[- ]game\b", re.I)):
+        if _claims_in_game(method):
             report.add(
                 "warning",
                 "profile_in_game_claim",
@@ -905,6 +917,60 @@ def _check_setup(report: _Report, spec: Any, stage: Any, path: str) -> None:
                        "Build 100 Glory with elemental hits and activate Apocalypse. Only the disasters during the buff trigger automatically.")
 
 
+# An explicit press in a step's text: a verb that tells the player to use the named skill now.
+_PRESS_VERB_RE = r"(?:press|cast|use|activate|channel|fire|throw|drop|place|summon|then|immediately|instantly|follow(?:ed)?(?: up)? with)"
+# A sentence that only says when a skill may help ("use Blink if the boss slams") adds no core button. A timing in
+# the player's own rotation ("press Shadow Assault when you reach 20 spikes", "only then cast it") is still a press.
+_CONDITIONAL_RE = re.compile(r"\b(?:if|unless|in case|as needed|if needed|optional(?:ly)?|can|could|may|might)\b", re.I)
+_REACTIVE_WHEN_RE = re.compile(
+    r"\bwhen(?:ever)?\s+(?:[\w']+\s+){0,3}?(?:the boss|bosses|an? enemy|enemies|monsters?|danger|slams?|attacks?|you need|needed|"
+    r"in trouble|low|surrounded|it is safe|you are hit|getting hit)\b",
+    re.I,
+)
+# "Never use Blink here", "Do not cast Despair again": a skill the step tells the player not to press.
+_NEGATED_RE = re.compile(r"\b(?:never|not|don't|dont|avoid|skip|without|no need to|instead of)\b", re.I)
+_SENTENCE_RE = re.compile(r"(?<!\d)[.;!?](?!\d)|\n")
+
+
+def _optional_sentence(sentence: str) -> bool:
+    return bool(_CONDITIONAL_RE.search(sentence) or _REACTIVE_WHEN_RE.search(sentence))
+
+
+def step_presses(names: re.Pattern[str] | None, step: _Step) -> set[str]:
+    """Skills a step presses: its skill field, plus skills its text explicitly tells the player to press.
+
+    "Cast Despair, then press Blink" adds Blink, and so does a timed press ("then press Shadow Assault when you reach
+    20 spikes"). A conditional or reactive use ("Use Blink if the boss slams", "when the boss slams"), a skill the
+    text says not to use ("Never use Blink") and "Blink away after" (no press) add nothing; of "Cast Despair or
+    Shroud", one is pressed. A step written as plain text has no skill field, so every skill it names outside such
+    sentences counts. The guide's scorecard (web_guide._rotation_buttons) and the comfort check both use this.
+    """
+    if names is None:
+        return set()
+    own = {m.group(0).lower() for m in names.finditer(step.skill)} if step.skill else set()
+    detail = step.text[len(step.skill) + 2:] if step.skill and step.text.startswith(f"{step.skill}. ") else step.text
+    extra: set[str] = set()
+    for sentence in _SENTENCE_RE.split(detail):
+        if not sentence.strip() or _optional_sentence(sentence):
+            continue
+        found = []
+        for m in names.finditer(sentence):
+            before = sentence[: m.start()]
+            if _NEGATED_RE.search(before):
+                continue
+            if not step.skill or re.search(_PRESS_VERB_RE + r"\s+(?:(?:your|the|a|an|another|one|it|then)\s+){0,2}$", before, re.I):
+                found.append(m.group(0).lower())
+        if re.search(r"\bor\b", sentence, re.I) and found:
+            found = [] if set(found) & own else found[:1]  # alternatives: one press, none when the step's own skill is one
+        extra.update(found)
+    return own | extra
+
+
+def rotation_presses(spec: Any, stage: Any, phase: str, names: re.Pattern[str] | None) -> set[str]:
+    """Distinct skills the required steps of one phase press for `stage`."""
+    return {name for s in _rotation_steps(spec, phase, stage) if not s.optional for name in step_presses(names, s)}
+
+
 def _check_stage_rotation(report: _Report, spec: Any, stage: Any, path: str) -> None:
     all_steps = [s for phase in ("mapping", "bossing") for s in _rotation_steps(spec, phase, stage)]
     if not all_steps:
@@ -923,8 +989,8 @@ def _check_stage_rotation(report: _Report, spec: Any, stage: Any, path: str) -> 
     names = _names_pattern(_active_gem(s) for s in active)
     most = 0
     for phase in _stage_phases(stage):
-        steps = [s for s in _rotation_steps(spec, phase, stage) if not s.optional]
-        used = {m.group(0).lower() for s in steps for m in (names.finditer(s.text) if names else ())}
+        # A step with a skill presses that skill, and others only when its text explicitly says to press them.
+        used = rotation_presses(spec, stage, phase, names)
         most = max(most, len(used))
         if len(used) >= 5:
             report.add(
@@ -991,6 +1057,466 @@ def _check_guide_rotation(report: _Report, spec: Any, stages: list[Any], substan
                 )
 
 
+# Prose claims that no tool measured. They are fine as hypotheses, but a reader has to be told which they are.
+# A clause ends at a sentence, a line, " / ", or a semicolon that starts a new subject ("...; Stage 2 ...").
+# "...estimate: 896k; standing on a Leyline pushes it to 1.68M" stays one hedged clause.
+_CLAUSE_SPLIT_RE = re.compile(r"\n|(?<!\d)\.(?!\d)|\s/\s|;\s*(?=[A-Z0-9])")
+_PROSE_AMOUNT_RE = re.compile(
+    r"(?<![\w.])~?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|m|million)?(?![\w%])(?!\s*%)", re.I
+)
+_NOT_DAMAGE_AFTER_RE = re.compile(
+    r"^\s*(?:effective\s+)?(?:[a-z]+\s+)?(?:max(?:imum)? hit|life|es\b|energy shield|ward|armou?r|evasion|mana|e?hp|"
+    r"gold|ex(?:alted)?\b|div(?:ine)?s?\b|chaos orbs?|spirit|accuracy|stacks?|seconds?|s\b|levels?|points?)",
+    re.I,
+)
+_DAMAGE_WORD_RE = re.compile(r"\b(?:dps|damage)\b", re.I)
+# Max hit, written three ways: "9.9k Phys Max Hit (~12k with Ward)", "9.9k max physical hit", "max hit of ~9.9k".
+_HIT_NUM = r"~?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k)?(?!\s*%)"
+_HIT_KIND = r"(phys(?:ical)?|fire|cold|lightning|chaos|elemental|ele)"
+_MAX_HIT_RES = (
+    # number, then the kind, then "max hit"; an optional bracketed number after it is the larger claim
+    (re.compile(_HIT_NUM + r"\s+(?:effective\s+)?(?:(?!phys|fire|cold|lightning|chaos|ele)\w+\s+)?(?:" + _HIT_KIND
+                + r"\s+)?max(?:imum)?\s+hit(?:\s*\(\s*" + _HIT_NUM + r")?", re.I), 1, 3, 4),
+    (re.compile(_HIT_NUM + r"\s+(?:effective\s+)?max(?:imum)?\s+" + _HIT_KIND + r"\s+hit", re.I), 1, 3, None),
+    (re.compile(r"(?:" + _HIT_KIND + r"\s+)?max(?:imum)?\s+(?:" + r"(phys(?:ical)?|fire|cold|lightning|chaos|elemental|ele)"
+                + r"\s+)?hit(?:\s+taken)?(?:\s+(?:of|is|at|around|near|about|up to|reaches|reaching))?\s*[:=]?\s*" + _HIT_NUM, re.I), 3, (1, 2), None),
+)
+_HIT_KEYS = {"phys": ("phys_max_hit",), "fire": ("fire_max_hit",), "cold": ("cold_max_hit",),
+             "lightning": ("lightning_max_hit",), "chaos": ("chaos_max_hit",), "ele": ("fire_max_hit", "cold_max_hit", "lightning_max_hit")}
+# Power, Frenzy and Endurance Charges. Flask, charm and other charges, and "recharge", are not what PoB2 holds fixed.
+_NAMED_CHARGE = r"(?:power|frenzy|endurance)\s+charges?"
+# Counts of Impales or named charges removed per hit: PoB2 values neither.
+_EXTRACTION_RE = re.compile(
+    r"\b\d+(?:\s*[-–]\s*\d+)?\+?\s+(?:[\w'-]+\s+){0,2}?(impales?|" + _NAMED_CHARGE + r")\s+(?:per|each|every|in\s+\d)",
+    re.I,
+)
+_RETENTION_RE = re.compile(
+    r"\b(?:keeps?|kept|retain\w*|preserv\w+|refund\w*|never (?:lose|spend|consume)s?|(?:does not|doesn't|without) (?:consum|remov|spend)\w*)\b"
+    r"[^.;]{0,40}\b(" + _NAMED_CHARGE + r")\b|\b(" + _NAMED_CHARGE + r")\b[^.;]{0,30}\b(?:are |is )?(?:kept|retained|preserved|refunded|not (?:consumed|removed|lost))\b",
+    re.I,
+)
+_TRIGGER_RE = re.compile(r"\btrigger(?:s|ed|ing)?\b", re.I)
+# "100% mana sustain", "mana positive", "never runs out of mana": a claim that mana keeps up over the fight.
+_MANA_CLAIM_RE = re.compile(
+    r"\b100\s*%\s*(?:[\w-]+\s+){0,2}?(?:sustain\w*|uptime)\b|\bmana[- ](?:positive|neutral)\b|\bpositive mana\b|\bmana surplus\b|"
+    r"\bfull(?:y)?\s+(?:mana[- ])?sustain\w*|\bnever runs? (?:out|dry) of mana\b|\binfinite mana\b|\bcosts? (?:no|0) mana\b|\bfree to (?:cast|use)\b",
+    re.I,
+)
+_PRICE_RE = re.compile(
+    r"(?<![\w.,])~?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:\s*(?:-|–|to)\s*~?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?))?\s*(k\b)?[\s-]*"
+    r"(ex(?:alted)?(?:\s+orbs?)?|div(?:ine)?s?(?:\s+orbs?)?|chaos\s+orbs?)\b(?!\s*max)",
+    re.I,
+)
+_CURRENCY = {"ex": "exalted", "di": "divine", "ch": "chaos"}
+_COST_FIELD = {"exalted": "cost_exalted", "divine": "cost_divines"}
+_LIMIT_FIELD = {"exalted": "total_exalted", "divine": "total_divines"}
+# A stated budget names the ceiling ("a 20-Divine budget", "built for 40 exalted"); anything else is a cost.
+_BUDGET_BEFORE_RE = re.compile(r"\b(?:budget|limit|cap|within|under|up to|at most|no more than|built (?:for|on|around)|spend(?:ing)?)\b[^.;]{0,25}$", re.I)
+_BUDGET_AFTER_RE = re.compile(r"^\s*(?:orbs?\s+)?(?:total\s+)?(?:budget|limit|cap)\b", re.I)
+# Leveling guides say "cheap" for vendor gear. An endgame stage that calls its rares achievable needs prices.
+_COST_WORD_RE = re.compile(r"\b(?:cheap|affordable|inexpensive|budget[- ]friendly|achievable|realistic)\b", re.I)
+# A per-hit or per-use number is not a damage rate: "282k per railgun hit", "455k Plasma Blast hits".
+# "Damage per second" and "burst DPS" are rates.
+_PER_HIT_AFTER_RE = re.compile(
+    r"^\s*(?:[\w'-]+\s+){0,3}?(?:per\b(?!\s+sec)|hits?\b|average\b|crits?\b|burst\b(?!\s+(?:dps|damage per sec)))", re.I
+)
+_ATTRIBUTED_RE = re.compile(r"\b(?:pob2?|path of building(?: 2)?|measured|models?|modell?ed|simulat\w+|recorded)\b", re.I)
+# "Ignored by PoB2" or "PoB2 does not count" names PoB2 without crediting it with the number.
+_DISOWNED_RE = re.compile(
+    r"\b(?:ignor\w*|not|never|without|beyond|outside|miss\w*|exclud\w*|fails?|unmodell?ed|unmeasured|can't|cannot|doesn't|don't|isn't)\b", re.I
+)
+
+
+# Words that say where a number came from. "Roughly", "about" and "~" only round it, so they hedge nothing.
+_PROSE_HEDGE_RE = re.compile(
+    r"\b(?:estimat\w*|theor\w*|hypothe\w*|arithmetic|game[- ]rules?|hand[- ]calc\w*|by hand|guess\w*|projected|"
+    r"extrapolat\w*|upper bound|unverified|untested|unmeasured|unmodell?ed|unconfirmed|on paper|"
+    r"not (?:verified|tested|measured|modell?ed|confirmed|simulated|recorded))",
+    re.I,
+)
+_CONTRAST_RE = re.compile(r"\b(?:but|yet|though|although|however|whereas|while)\b", re.I)
+# A bracket right after the number that only says what it is: "1.3M DPS (estimate)", "(game-rules estimate, untested)".
+_HEDGE_AFTER_RE = re.compile(
+    r"^\s*(?:[\w%-]+\s+){0,3}?\(\s*(?:(?:an?|my|our|the|rough|roughly|about)\s+)?(?:[\w-]+\s+){0,2}?" + _PROSE_HEDGE_RE.pattern
+    + r"\s*(?:only|[,;][^()]*)?\)",
+    re.I,
+)
+_FULL_WORDS_RE = re.compile(r"\bfull[ _](?:dps|damage)\b", re.I)
+
+
+def _parts(clause: str) -> list[str]:
+    """The clause split at ", " outside brackets: "1.3M DPS (estimate, untested)" stays one part."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(clause):
+        depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(ch, 0)
+        if ch == "," and depth <= 0 and clause[i + 1:i + 2].isspace():
+            parts.append(clause[start:i])
+            start = i + 2
+    parts.append(clause[start:])
+    return parts
+
+
+def _hedged(part: str, start: int, end: int) -> bool:
+    """True when the part calls its own number an estimate: a hedge before it with no "but" between, or a bracket
+    right after it that only says so. A hedge about something else ("my rough early guess", "PoB2 is untested on this
+    patch, but the build deals 3M") or a bracket about something else ("projected league-start gear") does not count."""
+    last = None
+    for last in _PROSE_HEDGE_RE.finditer(part[:start]):
+        pass
+    if last is not None and not _CONTRAST_RE.search(part[last.end():start]) and not _PRICE_RE.search(part[last.end():start]):
+        return True
+    return bool(_HEDGE_AFTER_RE.match(part[end:]))
+
+
+def _hedged_at(clause: str, m: re.Match[str]) -> bool:
+    """_hedged for a claim found in the whole clause: read within its own comma-separated part."""
+    offset = 0
+    for part in _parts(clause):
+        begin = clause.find(part, offset)
+        if begin <= m.start() < begin + len(part):
+            return _hedged(part, m.start() - begin, min(m.end(), begin + len(part)) - begin)
+        offset = begin + len(part)
+    return False
+
+
+def _prose_fields(spec: Any, stages: list[Any]) -> list[tuple[str, str]]:
+    fields = [(key, _text(getattr(spec, key, ""))) for key in ("title", "subtitle", "overview", "core_mechanic")]
+    fields += [(f"{key}[{n}]", _text(v)) for key in ("mechanic_proof", "pros", "cons") for n, v in enumerate(getattr(spec, key, None) or [])]
+    fields += [(f"stages[{i}].summary", _text(getattr(st, "summary", ""))) for i, st in enumerate(stages)]
+    for phase in ("mapping", "bossing"):
+        fields += [(s.path, s.text) for s in _rotation_steps(spec, phase)]
+    tips = _dict(getattr(spec, "how_to_play", None)).get("tips")
+    fields += [(f"how_to_play.tips[{n}]", _text(t)) for n, t in enumerate(tips if isinstance(tips, list) else [])]
+    return [(path, text) for path, text in fields if text]
+
+
+def _clauses(text: str) -> list[str]:
+    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c and c.strip()]
+
+
+def _amount(number: str, suffix: str | None) -> float:
+    value = float(number.replace(",", ""))
+    return value * {"k": 1e3, "m": 1e6, "million": 1e6}.get((suffix or "").lower(), 1.0)
+
+
+def _quote(clause: str, match: re.Match[str] | None = None) -> str:
+    """The clause, or the part of a long one around `match`."""
+    start = max(0, match.start() - 50) if match else 0
+    part = " ".join(clause[start:].split())
+    return ("..." if start else "") + (part if len(part) <= 120 else part[:117].rstrip() + "...")
+
+
+def _is_million(clause: str, m: re.Match[str]) -> bool:
+    """"1.30M DPS" is a million; "(1.5m)" or "a 1.5m radius" is metres."""
+    suffix = m.group(2) or ""
+    if suffix.lower() != "m" or suffix == "M":
+        return True
+    return bool(re.match(r"[^.;()]{0,25}\b(?:dps|damage)\b", clause[m.end():], re.I))
+
+
+def _hit_claims(clause: str) -> list[tuple[float, str, re.Match[str]]]:
+    """(claimed max hit, damage kind or '', match) for every max hit wording in the clause."""
+    out = []
+    for pattern, number, kinds, bracket in _MAX_HIT_RES:
+        for m in pattern.finditer(clause):
+            value = _amount(m.group(number), m.group(number + 1))
+            if bracket and m.group(bracket):
+                value = max(value, _amount(m.group(bracket), m.group(bracket + 1)))
+            word = next((m.group(k) for k in (kinds if isinstance(kinds, tuple) else (kinds,)) if m.group(k)), "") or ""
+            out.append((value, next((k for k in _HIT_KEYS if word.lower().startswith(k)), ""), m))
+    return out
+
+
+def _path_stages(path: str, stages: list[Any]) -> list[Any]:
+    """The stages a prose field speaks for: its own stage for a stage summary, else all of them."""
+    m = re.match(r"stages\[(\d+)\]", path)
+    return [stages[int(m.group(1))]] if m and int(m.group(1)) < len(stages) else stages
+
+
+def _pob2_numbers(stage: Any, full: bool = False) -> list[float]:
+    """Every damage rate PoB2 itself reported for the stage's main skill, and its measured or recorded profiles.
+    Full DPS adds other skills up, so it is credited only to text that calls its number Full DPS (`full`)."""
+    live = getattr(stage, "live_stats", None)
+    offense = _dict(_dict(live).get("offense"))
+    values = _measured_dps({k: v for k, v in offense.items() if full or k != "full_dps"})
+    for p in _dict(getattr(stage, "damage_profiles", None)).values():
+        dps = _number(_dict(p).get("dps"))
+        confidence = profile_confidence(p, live) if dps else None
+        if confidence == "recorded" or (confidence == "measured" and (full or _matches_live(dps, live))):
+            values.append(dps)
+    return values
+
+
+def _profile_text(p: Any) -> str:
+    p = _dict(p)
+    return " ".join(_text(p.get(k)) for k in ("skill", "variant", "method", "assumptions")).lower()
+
+
+# "Power Charges were not counted", "fixed at 3", "excludes Emergency Reload": the profile names the mechanic to say it
+# is left out, which is no evidence for it.
+_NEGATIVE_EVIDENCE_RE = re.compile(
+    r"\b(?:not|no|never|without|exclud\w*|ignor\w*|fixed|held|assum\w*|unmeasured|uncounted|unrecorded)\b", re.I)
+_SIMULATED_RE = re.compile(r"(?<!not )(?<!un)\bsimulat\w*|\bcombat[ _]loop\b", re.I)
+
+
+def _profile_sentences(p: Any) -> list[str]:
+    p = _dict(p)
+    assumptions = p.get("assumptions")
+    texts = [_text(p.get(k)) for k in ("skill", "variant", "method")]
+    texts += [_text(a) for a in (assumptions if isinstance(assumptions, list) else [assumptions])]
+    return [s for t in texts if t for s in _SENTENCE_RE.split(t) if s.strip()]
+
+
+def _supports_mechanic(stages: list[Any], keys: list[str]) -> bool:
+    """A recorded test (or a measured simulation) that names the mechanic, or the skill the claim is about, as
+    something it counted. A whole word or name is needed ("empowered" is not Power Charges), and a sentence that
+    names it as left out, fixed or assumed is not evidence."""
+    patterns = [re.compile(r"\b" + re.escape(k.lower()) + r"(?:e?s)?\b", re.I) for k in keys if k]
+    if not patterns:
+        return False
+    for st in stages:
+        live = getattr(st, "live_stats", None)
+        for p in _dict(getattr(st, "damage_profiles", None)).values():
+            confidence = profile_confidence(p, live)
+            if confidence not in ("recorded", "measured"):
+                continue
+            sentences = _profile_sentences(p)
+
+            def counted(pattern: re.Pattern[str]) -> bool:
+                return any(pattern.search(s) and not _NEGATIVE_EVIDENCE_RE.search(s) for s in sentences)
+
+            simulated = confidence == "measured" and any(_SIMULATED_RE.search(s) and not _NEGATIVE_EVIDENCE_RE.search(s)
+                                                         for s in _SENTENCE_RE.split(_text(_dict(p).get("method"))))
+            if confidence == "recorded" and any(counted(pt) for pt in patterns):
+                return True
+            if simulated and counted(patterns[0]):
+                return True
+    return False
+
+
+# "192.4 mana/s vs 162.6/s" quotes PoB2's own rates for the main skill; a loop or rotation is more than that skill.
+_MANA_RATES_RE = re.compile(r"\d\s*mana\s*(?:/\s*s|per second)", re.I)
+_LOOP_RE = re.compile(r"\b(?:loop|rotation|cycle|swap\w*|combo)\b", re.I)
+
+
+def _mana_doubt(stages: list[Any], clause: str = "") -> str | None:
+    """Why a claim that mana keeps up has nothing to stand on, or None when every stage it speaks for measured it.
+
+    Evidence is a scorecard whose resource check kept the main skill up on mana for the whole fight with a measured
+    cost, and for a loop or rotation a measured or recorded rotation. Without it the claim is unsupported."""
+    from poe2_mcp.feel_audit import unmeasured_mana_skill
+
+    main_skill_only = bool(_MANA_RATES_RE.search(clause)) and not _LOOP_RE.search(clause)
+    for st in stages:
+        live = _dict(getattr(st, "live_stats", None))
+        offense = _dict(live.get("offense"))
+        if skill := unmeasured_mana_skill(offense):
+            return f"PoB2 reads 0 mana per use for {skill}, which is not a measurement of its cost"
+        audit = _dict(getattr(st, "feel_audit", None))
+        sustained = _dict(_dict(audit.get("dps")).get("sustained"))
+        uptime = _number(sustained.get("mana_uptime"))
+        if uptime is not None and uptime < 0.99:
+            return f"the scorecard keeps the main skill up only {uptime:.0%} of a long fight on mana"
+        if any(_dict(g).get("category") == "Mana Sustain" and _dict(g).get("status") in ("WARN", "FAIL") for g in audit.get("gates") or []):
+            return "the scorecard's mana check does not pass"
+        if main_skill_only:
+            continue  # "192.4 mana/s vs 162.6/s" quotes PoB2's own rates for the main skill
+        rotation = _dict(getattr(st, "damage_profiles", None)).get("rotation")
+        confidence = profile_confidence(rotation, live) if rotation else None
+        if confidence == "estimate":
+            return "the rotation is an estimate, so nothing measured the mana it spends"
+        if confidence in ("unverified", "unknown"):
+            return "the rotation is not measured, so nothing measured the mana it spends"
+        if uptime is None or sustained.get("mana_cost_measured") is False:
+            return "no scorecard measured the mana this build spends over a fight"
+    return None
+
+
+def _priced_rows(stages: list[Any]) -> list[list[tuple[float, str]]]:
+    """Per stage, (price x quantity, currency) of each purchase that has a price."""
+    out = []
+    for st in stages:
+        rows = []
+        for p in getattr(st, "purchases", None) or []:
+            p = _dict(p)
+            qty = _number(p.get("quantity")) or 1.0
+            for currency, field in _COST_FIELD.items():
+                if (cost := _number(p.get(field))) is not None and cost >= 0:
+                    rows.append((cost * qty, currency))
+                    break
+        out.append(rows)
+    return out
+
+
+def _limit(spec: Any, stages: list[Any], currency: str) -> float | None:
+    field = _LIMIT_FIELD.get(currency)
+    values = [_number(_dict(getattr(owner, "player_limits", None)).get(field)) for owner in (spec, *stages)] if field else []
+    values = [v for v in values if v is not None]
+    return min(values) if values else None
+
+
+def _price_problem(spec: Any, stages: list[Any], clause: str, m: re.Match[str], here: bool) -> tuple[str, str] | None:
+    """(code, message) when a quoted price has no comparable priced purchase, or disagrees with them."""
+    scale = 1e3 if m.group(3) else 1.0
+    low = float(m.group(1).replace(",", "")) * scale
+    high = float(m.group(2).replace(",", "")) * scale if m.group(2) else low
+    currency = _CURRENCY[m.group(4)[:2].lower()]
+    budget = bool(_BUDGET_BEFORE_RE.search(clause[: m.start()]) or _BUDGET_AFTER_RE.match(clause[m.end():]))
+    rows = _priced_rows(stages)
+    totals = [sum(c for c, cur in r if cur == currency) for r in rows if any(cur == currency for _, cur in r)]
+    singles = [c for r in rows for c, cur in r if cur == currency]
+    others = sorted({cur for r in rows for _, cur in r if cur != currency})
+    limit = _limit(spec, stages, currency)
+    shown = f"{low:g}" if low == high else f"{low:g}-{high:g}"
+    where = " on this stage" if here else ""
+    other = f" The purchases are priced in {' and '.join(others)} orbs; no exchange rate is assumed." if others else ""
+    field = _COST_FIELD.get(currency)
+    # Purchases take exalted or divine prices only. A chaos price cannot be checked, and is not converted.
+    fix = (f" List purchases with {field}, or drop the claim." if field else
+           f" Purchases are priced only in exalted or divine orbs and no exchange rate is assumed, so a {currency} price "
+           "cannot be checked. Say it is unchecked, or drop it.")
+    other = other if field else ""
+    if budget:
+        if limit is not None and high > limit * 1.05:
+            return "price_claim_mismatch", f"'{_quote(clause, m)}' states a budget of {shown} {currency}, but the player's limit is {limit:g} {currency}."
+        if totals and max(totals) > high * 1.05:
+            return "price_claim_mismatch", (f"'{_quote(clause, m)}' states a budget of {shown} {currency}, but the purchases priced in "
+                                            f"{currency} orbs add up to {max(totals):g}{where}.")
+        if limit is not None or totals:
+            return None
+        return "unpriced_budget_claim", (f"'{_quote(clause, m)}' states a budget of {shown} {currency}, but no purchase{where} is priced in "
+                                         f"{currency} orbs and the player gave no {currency} limit.{other}{fix}")
+    if not totals:
+        return "unpriced_budget_claim", (f"'{_quote(clause, m)}' quotes {shown} {currency}, but no purchase{where} is priced in {currency} orbs."
+                                         f"{other}" + (" A budget limit does not show what the gear costs." if field else "") + fix)
+    candidates = totals + singles + [sum(totals[: i + 1]) for i in range(len(totals))]
+    if any(low / 1.25 <= c <= high * 1.25 for c in candidates):
+        return None
+    return "price_claim_mismatch", (f"'{_quote(clause, m)}' quotes {shown} {currency}, but the purchases priced in {currency} orbs add up to "
+                                    f"{', '.join(f'{t:g}' for t in totals)}{where}. Correct the price or the purchases.")
+
+
+def _check_unmeasured_claims(report: _Report, spec: Any, stages: list[Any]) -> None:
+    """Prose may not present an estimate as measured: damage above what PoB2 measured, max hits PoB2 did not
+    find, Impale or charge counts, trigger effects PoB2 does not model, mana sustain nobody measured and prices
+    no purchase backs. Each stage summary is held to its own stage; guide-wide text to all of them."""
+    defense = {id(st): _dict(_dict(getattr(st, "live_stats", None)).get("defense")) for st in stages}
+    unmodeled = {
+        _text(g.get("mechanic")).lower()
+        for st in stages for g in (getattr(st, "damage_gaps", None) if isinstance(getattr(st, "damage_gaps", None), list) else [])
+        if isinstance(g, dict) and g.get("counted_in") == "none" and _text(g.get("mechanic"))
+    }
+    unmodeled_re = _names_pattern(m for m in unmodeled if len(m) > 3 and m not in ("damage", "extra hits", "critical hits"))
+    skills = _names_pattern(_active_gem(s) for st in stages for s in getattr(st, "skills", None) or [])
+    step_skill = {s.path: s.skill for phase in ("mapping", "bossing") for s in _rotation_steps(spec, phase)}
+    endgame_summaries = {f"stages[{i}].summary" for i, st in enumerate(stages)
+                         if str(getattr(st, "stage_type", "") or "") in ("endgame", "pinnacle")}
+    for path, text in _prose_fields(spec, stages):
+        own = _path_stages(path, stages)
+        here = path.startswith("stages[")
+        measured = [v for v in (measured_dps(st) for st in own) if v]
+        ceiling = max(measured) if measured else None
+        credited = max((v for st in own for v in _pob2_numbers(st)), default=0.0)
+        credited_full = max((v for st in own for v in _pob2_numbers(st, full=True)), default=0.0)
+        fulls = [v for st in own if (v := _number(_dict(_dict(getattr(st, "live_stats", None)).get("offense")).get("full_dps")))]
+        damage, hits, mechanics, mana, prices = [], [], [], [], []
+        for clause in _clauses(text):
+            # "Roughly 20 divines" is still a price: hedging a cost does not price it.
+            if not path.startswith("how_to_play") and not re.search(r"\bassum\w*\s+(?:a\s+|the\s+)?budget\b", clause, re.I):
+                for m in _PRICE_RE.finditer(clause):
+                    if problem := _price_problem(spec, own, clause, m, here):
+                        prices.append(problem)
+                if path in endgame_summaries and (found := _COST_WORD_RE.search(clause)) and not any(_priced_rows(own)):
+                    prices.append(("unpriced_budget_claim", f"'{_quote(clause, found)}' describes the cost, but no purchase on this stage has a "
+                                                            "price. List purchases with cost_exalted or cost_divines, or drop the claim."))
+            # Each claim is read with its own provenance: a hedge covers the number it is written with, never the
+            # rest of the clause ("Roughly 1.30M DPS with 100% mana sustain and 9.9k Phys Max Hit" hedges nothing).
+            # Each comma-separated part says where its own number comes from: "PoB2 models 145k mapping".
+            for part in _parts(clause) if _DAMAGE_WORD_RE.search(clause) else []:
+                attributed = bool(_ATTRIBUTED_RE.search(part)) and not _DISOWNED_RE.search(part)
+                full = credited_full if _FULL_WORDS_RE.search(part) else credited
+                for m in _PROSE_AMOUNT_RE.finditer(part):
+                    if not _is_million(part, m):
+                        continue
+                    value, after = _amount(m.group(1), m.group(2)), part[m.end():]
+                    per_hit = _PER_HIT_AFTER_RE.match(after)
+                    if not m.group(2) and value < 10_000 or _NOT_DAMAGE_AFTER_RE.match(after):
+                        continue
+                    if per_hit and not re.search(r"\b(?:dps|damage per second)\b", per_hit.group(), re.I):
+                        continue
+                    if _hedged(part, m.start(), m.end()):
+                        continue  # the number calls itself an estimate
+                    if attributed and full and value <= full * 1.05:
+                        continue  # a number PoB2 reported, named as PoB2's (Full DPS only when called Full DPS)
+                    if _FULL_WORDS_RE.search(after[:40]) and any(abs(value - f) <= f * 0.05 for f in fulls):
+                        continue  # "252,510 Full DPS": PoB2's own Full DPS, named as such
+                    if ceiling is None or value > ceiling * 1.05:
+                        damage.append((value, _quote(part, m)))
+                        break
+            for value, kind, m in _hit_claims(clause):
+                if _hedged_at(clause, m):
+                    continue
+                # "7,546 Phys Max Hit (~9.9k with Ward)": the number in brackets is the claim.
+                keys = _HIT_KEYS.get(kind) or tuple(k for ks in _HIT_KEYS.values() for k in ks)
+                best = max((_number(defense[id(st)].get(k)) or 0.0 for st in own for k in keys), default=0.0)
+                if best and value > best * 1.05:
+                    hits.append((value, best, _quote(clause, m)))
+            trigger = _TRIGGER_RE.search(clause) if unmodeled_re and unmodeled_re.search(clause) else None
+            if (found := _EXTRACTION_RE.search(clause) or _RETENTION_RE.search(clause) or trigger) and not _hedged_at(clause, found):
+                noun = next((g for g in found.groups() if g), "") if found.re is not _TRIGGER_RE else unmodeled_re.search(clause).group(0)
+                noun = re.sub(r"s$", "", " ".join(noun.lower().split()))
+                named = [m.group(0) for m in skills.finditer(clause)] if skills else []
+                if not _supports_mechanic(own, [noun, *named, step_skill.get(path, "")]):
+                    mechanics.append(_quote(clause, found))
+            if found := (_MANA_CLAIM_RE.search(clause) if re.search(r"\bmana\b", clause, re.I) else None):
+                if not _hedged_at(clause, found) and (reason := _mana_doubt(own, clause)):
+                    mana.append((_quote(clause, found), reason))
+        where = "this stage" if here else "any stage"
+        if damage:
+            value, clause = max(damage)
+            message = (f"'{clause}' claims {value:,.0f} damage, above the {ceiling:,.0f} PoB2 measured for {where}. "
+                       if ceiling is not None else f"'{clause}' claims {value:,.0f} damage, but no tool measured damage for {where}. ")
+            report.add("warning", "unmeasured_headline_damage", path,
+                       message + "Call it an estimate from the game's rules next to the number, and lead with the measured figure.")
+        for value, best, clause in hits[:1]:
+            report.add(
+                "warning", "unmeasured_defense_claim", path,
+                f"'{clause}' claims a max hit of {value:,.0f}, but PoB2 measured at most {best:,.0f}. "
+                "Quote the measured max hit, or say the rest is an unmeasured estimate.",
+            )
+        if mechanics:
+            report.add(
+                "warning", "unmeasured_mechanic_claim", path,
+                f"No tool or recorded test supports: '{'; '.join(dict.fromkeys(mechanics[:3]))}'. "
+                "Say these counts, kept charges and triggered effects are estimates from the game's rules, or record them in game.",
+            )
+        for clause, reason in mana[:1]:
+            report.add(
+                "warning", "unmeasured_mana_claim", path,
+                f"'{clause}' says mana keeps up, but {reason}. Say the mana is unmeasured, or measure it over the rotation.",
+            )
+        for code in ("unpriced_budget_claim", "price_claim_mismatch"):
+            if message := next((msg for c, msg in prices if c == code), None):
+                report.add("warning", code, path, message)
+
+
+def _check_profile_mana(report: _Report, stages: list[Any]) -> None:
+    """A damage profile written from PoB2's 0 mana for a skill whose cost PoB2 does not measure ("5x Plasma Blast
+    shots (7.66s, 0 Mana)", "+28.8 Mana net surplus") states mana nobody measured. The text is kept as written; the
+    page marks it unverified (guide_preflight.unmeasured_mana_claims), and the author is told to measure it."""
+    for i, st in enumerate(stages):
+        live = getattr(st, "live_stats", None)
+        for key, profile in _dict(getattr(st, "damage_profiles", None)).items():
+            skill, stale = unmeasured_mana_claims(profile, live)
+            if stale:
+                report.add(
+                    "warning", "unmeasured_mana_claim", f"stages[{i}].damage_profiles.{key}",
+                    f"'{_quote(stale[0])}' states mana for the {key} figure, but PoB2 reads 0 mana per use for {skill}, "
+                    "which is not a measurement of its cost, so these mana figures and the timing worked out with them are "
+                    "unverified. The page marks them so. Measure the cost in game or over the rotation, then update them.",
+                )
+
+
 def validate_rotations(spec: Any) -> list[dict[str, str]]:
     """Return findings as {severity: 'error'|'warning', code, path, message}, errors first.
 
@@ -1001,6 +1527,8 @@ def validate_rotations(spec: Any) -> list[dict[str, str]]:
     substantive = [s for s in stages if is_substantive_stage(spec, s)]
     _check_guide_rotation(report, spec, stages, substantive)
     _check_scopes(report, spec, stages)
+    _check_unmeasured_claims(report, spec, stages)
+    _check_profile_mana(report, stages)
     for i, stage in enumerate(stages):
         path = f"stages[{i}]"
         strict = any(stage is s for s in substantive)

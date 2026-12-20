@@ -125,6 +125,18 @@ Bloodied Blade's gem describes two Strikes per use and an extra main hand hit wh
 
 This option assumes the uncharged Strikes stat set. It omits Parry, explosions, stances and Bleeding. PoB2 must report no applied supports, repeats, leech, gain on hit, relevant charges or damage over time. Both hands must have equal damage and speed when dual wielding. Curses, Sigil and Viper's Bite cannot be included. Check `measured.bloodied_blade` for the selected contact count and the hand readings. Actual contact counts and timings require gameplay evidence.
 
+### Crossbow shots
+
+A crossbow shot here is a skill PoB2's local data types as a crossbow skill that is neither a grenade nor a Load (Ammunition) skill, the weapon's own Crossbow Shot included. PoB2 adds the shot's share of the reload to its speed, and the simulator and `estimate_rotation_cost` both use that speed. The rotation tool reports the reload share as `reload_s_per_use`. PoB2's cast rate leaves the reload out, so five shots take longer than five divided by the cast rate. For a shot with a cooldown PoB2 caps the rate at the cooldown before adding the reload, and the rotation tool does not split the two: it leaves the reload out, marks the step's `seconds_basis` as `lower_bound` and says so in the step's `note`.
+
+PoB2 copies a shot's cost from the Load skill of the same gem, and the Load skills in PoB2's data list no cost. For a shot whose own level data lists a Mana cost, PoB2's 0 per shot is therefore not a measurement. A shot whose own data lists no cost, such as Crossbow Shot, Requiem or Graven Stakes, is genuinely free and is not flagged. `rotation_cost.crossbow_mana_unknown(skill, mana_cost)` makes this check from PoB2's installed data for both tools.
+
+A forecast whose main skill has an unmeasured cost still runs, with the shot's name in `costs_unverified`, a first warning and `mana_basis` on the prediction and on every alternative. The simulation spends no mana on the shot, so its mana waits and mana flask uses are lower bounds, its damage, DPS and main uses upper bounds, a kill time a lower bound, and `end_mana` is `null`. Do not use it to say a build is mana positive or sustains.
+
+In the rotation tool the step carries `cost_unverified` and the round lists `costs_unverified`. `mana_per_round` and the mana regeneration limit are then lower bounds, listed in `lower_bounds`. `burst_from_full_mana.one_round_paid` is `null` with no lowest mana, `at_your_pace.mana_left_over` is `null` (a shortfall is given only as `mana_short_per_round_at_least`), and a run-out count is `full_rounds_before_empty_at_most`. When a limit is a lower bound or not verified, `limited_by` is `null` and `limits_s` gives each limit with its basis.
+
+Plasma Blast is channelled to charge each shot before it is released, and how long a charge and release take is not verified. The rotation tool marks its step `release_time: "unknown"` and `seconds_basis: "unverified"`, so the round time is not a measured one. The simulator refuses it as a main skill for that reason and for its unmeasured cost.
+
 ### Energy Shield recharge
 
 The simulator reads the recharge delay, recovery limit and effective points per second from PoB2. It starts with the recoverable pool. An unblocked damaging hit restarts the delay, even when the shield is empty. Dodges, blocks, life costs and the model's net life loss leave the timer alone. Recharge can continue during movement, travel and phase pauses. When enabled, `prediction.energy_shield_recharged` and `prediction.end_energy_shield` give trial means. The example trace records shield values and the number of delay resets appears in `example.es_recharge`.

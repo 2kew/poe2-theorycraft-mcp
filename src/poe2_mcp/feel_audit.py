@@ -116,18 +116,44 @@ def _uptime(spend: float, regen: float, leech: float = 0.0) -> float:
     return min(1.0, max(0.0, regen / (spend - leech)))
 
 
+def unmeasured_mana_skill(offense: dict[str, Any], skill: str | None = None) -> str | None:
+    """The main skill's name when PoB2's 0 mana per use for it is not a measurement (a crossbow shot that copies the
+    missing cost of its Load skill, see rotation_cost.crossbow_mana_unknown), else None. ``skill`` names the main skill
+    when ``offense`` has no ``main_skill_name`` (older saved stats)."""
+    from poe2_mcp.rotation_cost import crossbow_mana_unknown
+
+    name = str(offense.get("main_skill_name") or skill or "").strip()
+    if not name:
+        return None
+    spent = float(offense.get("mana_cost") or 0) + float(
+        offense.get("mana_cost_while_channelling", offense.get("mana_cost_per_s", 0)) or 0
+    )
+    return name if crossbow_mana_unknown(name, spent) else None
+
+
+def _mana_unmeasured_text(skill: str) -> str:
+    return (f"PoB2 reads 0 mana per use for {skill} because it copies the cost from the shot's Load skill, which lists none, "
+            "while the shot's own data lists a Mana cost. The real cost is not measured")
+
+
 def sustained_dps_estimate(
-    offense: dict[str, Any], defense: dict[str, Any], dps: float, metric: str, level: float
+    offense: dict[str, Any], defense: dict[str, Any], dps: float, metric: str, level: float, skill: str | None = None
 ) -> dict[str, Any]:
     """Estimate the main skill's damage over a long fight from the mana and life it spends and gets back.
 
-    ``sustained_dps`` is None when the resources do not decide the damage (minions) or when the cost per use does not
-    say how often the skill must be used (damage over time on its own). Never higher than ``dps``.
+    ``sustained_dps`` is None when the resources do not decide the damage (minions), when the cost per use does not
+    say how often the skill must be used (damage over time on its own) or when PoB2's mana cost is not a measurement
+    (``unmeasured_mana_skill``; ``skill`` names the main skill for stats without ``main_skill_name``). Never higher than ``dps``.
     """
     out: dict[str, Any] = {"sustained_dps": None, "uptime": None, "mana_uptime": None, "life_uptime": None, "assumptions": []}
     notes: list[str] = out["assumptions"]
     if dps <= 0:
         out["summary"] = "No sustained figure: PoB2 reports no damage for the main skill."
+        return out
+    if (unpaid := unmeasured_mana_skill(offense, skill)) and not offense.get("minion") and metric != "total_dot_dps":
+        out["mana_cost_measured"] = False
+        out["summary"] = (f"No sustained figure: {_mana_unmeasured_text(unpaid)}, so how long mana keeps the skill up "
+                          "is unknown. Do not call it free or sustained; measure the cost in game or with the rotation.")
         return out
     if offense.get("minion"):
         out["summary"] = ("No sustained figure: the damage is the minions'. They do not pay mana per hit, so what the "
@@ -370,6 +396,16 @@ def audit_build_feel(
     warnings = list(stats.get("warnings", []))
 
     inferred_tags = clear_tags if clear_tags is not None else _infer_clear_tags(stats, conn=conn)
+    # Older saved stats name the main skill only in its skill group: the group's chosen active skill
+    # (main_active_skill, counted among its active gems), else its first active gem.
+    main_group = next((g for g in stats.get("skills") or [] if g.get("is_main")), None) or next(
+        (g for g in stats.get("skills") or [] if int(g.get("index") or 0) == int(off.get("main_socket_group") or 0)), {}
+    )
+    group_actives = [str(g.get("name")) for g in main_group.get("gems") or [] if not g.get("support") and g.get("name")]
+    chosen = int(main_group.get("main_active_skill") or 1)
+    main_name = off.get("main_skill_name") or (
+        group_actives[chosen - 1] if 1 <= chosen <= len(group_actives) else next(iter(group_actives), None)
+    )
     gates: list[dict[str, str]] = []
     place = STAGE_NAMES.get(st_key, st_key)
 
@@ -433,7 +469,8 @@ def audit_build_feel(
     if limited:
         resource_dps = pob_dps if resource_base_dps is None else resource_base_dps
         dps_label = dps_report["label"] = "Sustained ordinary DPS"
-    sustained = sustained_dps_estimate({**off, **graded_off}, dfn, resource_dps, dps_metric, char_level_now)
+    sustained = sustained_dps_estimate({**off, **graded_off}, dfn, resource_dps, dps_metric, char_level_now, skill=main_name)
+    unpaid = unmeasured_mana_skill({**off, **graded_off}, main_name)
     if guide_dps:
         # Compare absolute rates instead of applying an uptime penalty to the author's figure twice.
         sustained["assumptions"].insert(0, "The grade uses the lower of the rotation estimate and the resource limit from PoB2.")
@@ -572,8 +609,7 @@ def audit_build_feel(
             fixes.append("chaos resistance, life or Energy Shield for chaos hits")
         gates.append({"status": "FAIL", "category": "Fragile", "message": f"Dies to {_join(fragile)} in {place}, where ordinary rares hit that hard.{full_shield}",
                       "fix": f"Before more damage, raise {_join(fixes)}."})
-    elif full_shield and worst_mh < tgt["max_hit_good"]:
-        one_shot["message"] += full_shield
+    # The 1-Shot Safety message already carries the full-shield caveat (added once above), so it is not repeated there.
 
     # 4. Button Comfort
     btns = max(1, int(active_buttons))
@@ -656,7 +692,16 @@ def audit_build_feel(
 
     if combat_sim_result:
         diag = str(combat_sim_result.get("bottleneck_diagnosis", ""))
-        if diag == "Sustainable loop":
+        if diag == "Sustainable loop" and unpaid and not conditional:
+            # The simulation spends whatever cost it was given; PoB2 has no measured cost for this skill to give it.
+            spent = float((combat_sim_result.get("resources") or {}).get("mana_spent_per_sec") or 0)
+            gates.append({"status": "WARN", "category": "Combat Loop", "message": (
+                "Combat simulation found the loop sustainable, but it spent "
+                + (f"{spent:,.0f} mana per second, a cost PoB2 did not measure for {unpaid}" if spent > 0 else
+                   f"no mana on {unpaid}, whose cost PoB2 does not measure")
+                + ". It confirms the mana only if that cost is the real one."),
+                "fix": f"Run the simulation again with the mana cost of {unpaid} measured in game."})
+        elif diag == "Sustainable loop":
             sustain_score = max(sustain_score, 9.2)
             gates.append({"status": "PASS", "category": "Combat Loop", "message": "Combat simulation confirmed sustainable trigger & resource loop."})
         elif diag in ("Mana starved", "Charge limited"):
@@ -665,6 +710,12 @@ def audit_build_feel(
         elif diag:
             sustain_score = min(sustain_score, 6.8)
             gates.append({"status": "WARN", "category": "Combat Loop", "message": f"Combat simulation flagged '{diag}'."})
+    if unpaid and not conditional:
+        # The 0 mana is not a measurement, so neither "free" nor a mana verdict can stand, and the score gets no credit for it.
+        sustain_score = min(sustain_score, 6.8)
+        gates.append({"status": "WARN", "category": "Mana Sustain",
+                      "message": f"{_mana_unmeasured_text(unpaid)}, so whether mana keeps up is unknown.",
+                      "fix": f"Measure what one {unpaid} costs in game or over the rotation before calling its mana sustainable."})
     sustain_score = _clamp(sustain_score)
 
     # 6. Swap & Gear Smoothness
@@ -745,7 +796,10 @@ def audit_build_feel(
             "bossing": {"score": boss_score, "note": (shown if conditional else f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "") + (f"; graded on about {graded_dps:,.0f} sustained over a long fight" if graded_dps != eff_dps else ""))},
             "survivability": {"score": surv_score, "note": f"{hits}. Lowest elemental resistance {min_ele_res:.0f}%, chaos {_hit(math.inf) if dfn.get('chaos_inoculation') else f'{chaos_res:.0f}%'}"},
             "button_comfort": {"score": comfort_score, "note": f"{btns} button{'s' * (btns != 1)} to press, {spd:.2f} uses per second"},
-            "sustain": {"score": sustain_score, "note": f"{spirit_unres:.0f} Spirit left. Cycle sustain unverified." if conditional else f"{spirit_unres:.0f} Spirit left. Mana: {mana_rec:.0f} back per second, {mana_spend_ps:.0f} spent while holding the skill down"},
+            "sustain": {"score": sustain_score, "note": f"{spirit_unres:.0f} Spirit left. Cycle sustain unverified." if conditional else
+                        f"{spirit_unres:.0f} Spirit left. Mana: {mana_rec:.0f} back per second; the cost of {unpaid} is not measured by PoB2, so its mana use is unknown" if unpaid else
+                        f"{spirit_unres:.0f} Spirit left. Mana: {mana_rec:.0f} back per second, {mana_spend_ps:.0f} spent while holding the skill down",
+                        **({"mana_cost_measured": False} if unpaid and not conditional else {})},
             "swap_smoothness": {"score": swap_score, "note": ("Attribute requirements met" if not attr_warns else f"{len(attr_warns)} attribute requirement{'s' * (len(attr_warns) != 1)} not met") + ("" if mandatory_uniques is None else f", {uniques} required unique{'s' * (uniques != 1)}")},
         },
         "gates": gates,

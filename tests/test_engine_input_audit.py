@@ -752,6 +752,14 @@ def test_feel_audit_counts_life_costs() -> None:
     assert gate(900)["status"] == "FAIL"
 
 
+def test_compact_replies_preserve_measurement_context_when_present() -> None:
+    from poe2_mcp.saved_builds import compact_stats
+
+    context = {"level_held": {"level": 75, "auto_level": 84}, "measured_weapon_set": 2, "weapon_set_note": "Set 2"}
+    assert context.items() <= compact_stats(context).items()
+    assert not context.keys() & compact_stats({}).keys()
+
+
 def test_editing_replies_stay_small_and_usable(pob: PoB2Client) -> None:
     from poe2_mcp.saved_builds import compact_stats
 

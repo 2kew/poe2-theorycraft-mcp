@@ -33,6 +33,7 @@ UPKEEP_FIELDS = ("mechanic", "source", "action", "when")
 GAP_FIELDS = ("mechanic", "effect", "handled", "counted_in")
 GAP_FIGURES = ("ordinary", "buffed", "rotation", "none")
 # Required when counted_in names a figure: how much of it comes from the mechanic, a number or [low, high].
+# The low end may be 0 when the mechanic can add nothing (see gap_range).
 GAP_AMOUNT = "adds"
 PLACEHOLDER = "<replace:"
 
@@ -245,17 +246,19 @@ _EXAMPLE_GUIDE: dict[str, Any] = {
 
 def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> dict[str, Any]:
     """Template plus the accepted values an author cannot guess."""
+    from poe2_mcp.player_limits import LIMIT_KEYS, PURCHASE_KEYS
+
     out: dict[str, Any] = {
         "kind": kind,
         "template": guide_template(kind),
         "accepted_values": {
             "stage_type": list(STAGE_TYPES),
-            "player_limits": ["level", "spirit", "max_buttons", "no_swap", "no_uniques", "self_found", "total_exalted", "no_minions", "no_totems"],
+            "player_limits": list(LIMIT_KEYS),
             "covers_only": "Free text, e.g. Level 76 only or Acts 1-2. Leave empty for a complete guide.",
             "scorecard_enemy": "Stage boss target. Defaults to Boss except Pinnacle for pinnacle stages. Override with Boss, Pinnacle or Uber.",
             "damage_basis": "Set ordinary.damage_basis to raw for combined_dps or sustained for kept_up_dps. Never apply mana uptime twice.",
             "action window": "Optional stage active_seconds and period_seconds for damage while dodging. Defaults to a 1 s opening every 4 s.",
-            "purchases fields": ["item", "cost_exalted", "quantity"],
+            "purchases fields": list(PURCHASE_KEYS),
             "mapping_uptime": "0 to 1 of main skill uses, with mapping_skills active",
             "weapon_set": ["Set 1", "Set 2", "Both"],
             "damage_profiles keys": list(DAMAGE_PROFILE_KEYS),
@@ -264,7 +267,7 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
             "damage_profiles optional fields": list(DAMAGE_PROFILE_OPTIONAL),
             "damage_gaps fields": list(GAP_FIELDS),
             "damage_gaps counted_in": list(GAP_FIGURES),
-            "damage_gaps adds": "number or [low, high], only when counted_in names a figure",
+            "damage_gaps adds": "number or [low, high] (low may be 0 when the mechanic can add nothing), only when counted_in names a figure",
         },
         "stages_needed": (
             "The template shows one stage. A leveling guide needs several, from level 1 to the first maps: for example Lv 1-15 and 16-32 (campaign_early), 33-64 (campaign_late) and 65-75 (early_maps)."
@@ -273,7 +276,8 @@ def schema_help(kind: str = "leveling", include_json_schema: bool = False) -> di
         )
         + " Each stage is its own build with supports, passives and gear for its level. Publishing refuses a stage where they are missing.",
         "notes": [
-            "Carry player_limits through unchanged. level is exact, spirit caps reservations, max_buttons counts active skills. Other keys are no_swap, no_uniques, no_minions (no_pets), no_totems, self_found and total_exalted. List each stage's purchases as item, cost_exalted and optional quantity. Use covers_only for one requested checkpoint.",
+            "Carry player_limits through unchanged. level is exact, spirit caps reservations, max_buttons counts active skills. Other keys are no_swap, no_uniques, no_minions (no_pets), no_totems and self_found. Use covers_only for one requested checkpoint.",
+            "Keep total_exalted and total_divines separate. Never convert between currencies. List each purchase with item, either cost_exalted or cost_divines, and optional quantity.",
             "For mapping, set mapping_skills (e.g. Frost Bomb) and mapping_uptime (0 to 1 share of main-skill uses with the effects active). Describe how you maintain it in mapping steps. Keep ordinary damage free of manual setup.",
             f"Replace every '{PLACEHOLDER} ...>' marker. Publishing with one left in is refused.",
             "Blade Vortex and Duplicity need a measured rotation. Leave ordinary and buffed DPS null. For a recorded rotation include measurement_source=in_game, recorded_seconds, total_damage, dps, method and either starting_impales=0 or incoming_hits for Duplicity.",
@@ -415,6 +419,172 @@ def damage_range(val: Any) -> tuple[float, float] | None:
     """A positive number or [low, high] as (low, high); None when it is neither."""
     pair = val if isinstance(val, (list, tuple)) else [val, val]
     return (pair[0], pair[1]) if len(pair) == 2 and all(map(is_valid_dps, pair)) and pair[0] <= pair[1] else None
+
+
+def gap_range(val: Any) -> tuple[float, float] | None:
+    """What a mechanic adds to a figure: like damage_range, but [0, high] is allowed.
+
+    "Nothing if the explosion misses, up to 387k if it lands" is an honest estimate, not a malformed one.
+    """
+    pair = val if isinstance(val, (list, tuple)) else [val, val]
+    if len(pair) != 2 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in pair):
+        return None
+    low, high = float(pair[0]), float(pair[1])
+    return (low, high) if 0 <= low <= high and high > 0 else None
+
+
+# A figure is only measured when a tool or a recorded test produced it. An estimate word anywhere in the
+# method wins, because "not modeled by PoB2" names PoB2 without being a PoB2 measurement.
+_ESTIMATE_METHOD_RE = re.compile(
+    r"\b(?:estimat\w*|approx\w*|rough\w*|theor\w*|hypothe\w*|arithmetic|game[- ]rules?|hand[- ]calc\w*|by hand|"
+    r"guess\w*|projected|extrapolat\w*|upper bound|unverified|untested|unmeasured|unmodell?ed|unconfirmed|unsimulated|"
+    r"not (?:verified|tested|measured|modell?ed|confirmed|simulated|recorded)|(?:does not|doesn't|cannot|can't) model)",
+    re.I,
+)
+# Words that say the number itself was worked out, not read off a tool. Qualifiers such as "Impale is not modeled"
+# only say what the measured number leaves out. "Simulated in my head" and "PoB2 has no number" deny the tool.
+_COMPUTED_METHOD_RE = re.compile(
+    r"\b(?:estimat\w*|approx\w*|rough\w*|theor\w*|hypothe\w*|arithmetic|game[- ]rules?|hand[- ]calc\w*|by hand|"
+    r"guess\w*|projected|extrapolat\w*|upper bound|in (?:my|your|one's|our) head|mental(?:ly)?|eyeball\w*|"
+    r"no (?:pob2? |tool |measured )?(?:number|figure|measurement)|(?:has|gives|shows|reports) no)",
+    re.I,
+)
+# Tool names are not hedges: estimate_rotation_cost measures mana, it does not estimate the damage.
+_TOOL_NAME_RE = re.compile(r"\bestimate_rotation_cost\b", re.I)
+# Arithmetic written out: "56,453.9 x 5 / 12s", "multiplied by", "pro-rated". The result is worked out from a
+# measurement, so it is an estimate even when it lands below what PoB2 measured.
+_OPERATOR_METHOD_RE = re.compile(
+    r"(?<![a-z])[x\u00d7*]\s*\d|\d\s*[x\u00d7*](?![a-z])|/\s*\d+(?:\.\d+)?\s*s\b|\b(?:multipl\w+|divid\w+|pro[- ]?rat\w+|averaged|weighted|"
+    r"summed|sum of|times|scaled|scaling)\b|\b\d+(?:\.\d+)?\s*%\s+of\b",
+    re.I,
+)
+# PoB2's damage of one hit multiplied by stacks, uses or a cast rate: arithmetic on a measurement, not one.
+_ARITHMETIC_METHOD_RE = re.compile(
+    r"\b(?:per[- _]hit|average[ _]hit|avg[ _]hit|hit damage|average damage|per (?:cast|use|stack|impale|charge|cycle)|"
+    r"cast rate|(?:casts?|uses?|hits?) per|stacks?|times)\b|(?<![a-z])[x\u00d7*]\s*\d|\d\s*[x\u00d7*]\s*\d|/\s*\d+(?:\.\d+)?\s*s\b",
+    re.I,
+)
+_MEASURED_METHOD_RE = re.compile(r"\b(?:pob2?|path of building(?: 2)?|simulat\w+|combat[ _]loop|measured|recorded)\b", re.I)
+_FULL_DPS_RE = re.compile(r"\bfull[ _]dps\b", re.I)
+CONFIDENCE_LABELS = {
+    "recorded": "recorded in game",
+    "measured": "measured",
+    "estimate": "estimate, not measured",
+    "unverified": "not verified: PoB2's saved numbers for this stage do not include it",
+    "unknown": "basis not stated",
+}
+
+
+def main_dps(live_stats: Any) -> float | None:
+    """The main skill's own damage rate as PoB2 measured it (feel_audit.select_dps_metric: Combined, else hit,
+    else damage over time). Full DPS adds up other skills, so it never counts."""
+    from poe2_mcp.feel_audit import select_dps_metric
+
+    offense = live_stats.get("offense") if isinstance(live_stats, dict) else None
+    if not isinstance(offense, dict):
+        return None
+    value = select_dps_metric(offense)[1]
+    return float(value) if is_valid_dps(value) else None
+
+
+def live_values(live_stats: Any, full: bool = False) -> list[float]:
+    """Every damage rate PoB2 reported for the main skill of a stage: its own metrics and the same skill without the
+    stage's curses or setup. Full DPS adds other skills, so it is only included when `full` (a figure that says it
+    is Full DPS)."""
+    live = live_stats if isinstance(live_stats, dict) else {}
+    offense = live.get("offense") if isinstance(live.get("offense"), dict) else {}
+    values: list[Any] = [main_dps(live)] + [offense.get(k) for k in ("combined_dps", "total_dps", "total_dot_dps")]
+    values += [(live.get("setup_check") or {}).get("without_setup") if isinstance(live.get("setup_check"), dict) else None,
+               (live.get("curse_check") or {}).get("without_curses") if isinstance(live.get("curse_check"), dict) else None]
+    if full:
+        values.append(offense.get("full_dps"))
+    return [float(v) for v in values if is_valid_dps(v)]
+
+
+def _matches_live(dps: float, live_stats: Any, full: bool = False) -> bool:
+    return any(abs(dps - v) <= v * 0.01 for v in live_values(live_stats, full))
+
+
+def is_recorded(profile: Any) -> bool:
+    """A recording: in-game source, the seconds recorded and the total damage dealt."""
+    return (isinstance(profile, dict) and str(profile.get("measurement_source") or "").strip().lower() == "in_game"
+            and is_valid_dps(profile.get("recorded_seconds")) and damage_range(profile.get("total_damage")) is not None)
+
+
+def profile_confidence(profile: Any, live_stats: Any = None) -> str:
+    """How far a damage profile's number can be trusted: recorded, measured, estimate or unknown.
+
+    A method word alone ("PoB2", "measured", "recorded", "simulated") proves nothing. A number is measured only when
+    it is one PoB2 reported for the stage (``live_values``; Full DPS only when the method says Full DPS), and
+    recorded only with a structured in-game recording (``is_recorded``). Arithmetic on PoB2's numbers ("average hit
+    x 5 / 12s", "x 0.82") is an estimate even below the measurement. A number credited to a tool that the stage's
+    stats do not hold (a copy with another config, or a claim) is unverified. A method that names no tool and no
+    reasoning is unknown. Only measured and recorded figures may be graded or raise a ceiling."""
+    if not isinstance(profile, dict) or not (is_valid_dps(profile.get("dps")) or damage_range(profile.get("total_damage"))):
+        return "unknown"
+    method = _TOOL_NAME_RE.sub("rotation cost check", str(profile.get("method") or ""))
+    dps = float(profile["dps"]) if is_valid_dps(profile.get("dps")) else None
+    attributed = bool(_MEASURED_METHOD_RE.search(method))
+    if _COMPUTED_METHOD_RE.search(method):
+        return "estimate"
+    if is_recorded(profile):
+        return "recorded"
+    if dps is not None and attributed and _matches_live(dps, live_stats, full=bool(_FULL_DPS_RE.search(method))):
+        return "measured"  # PoB2's own number, whatever the method adds about how it relates to others
+    if (_OPERATOR_METHOD_RE.search(method) or _ESTIMATE_METHOD_RE.search(method)
+            or (dps is not None and _ARITHMETIC_METHOD_RE.search(method))):
+        return "estimate"
+    # "PoB2 with Despair enabled on a copy" may be true, but nothing saved with the stage shows it.
+    return "unverified" if attributed else "unknown"
+
+
+# A mana cost, surplus or sustain stated in a damage profile: "5x Plasma Blast shots (7.66s, 0 Mana)", "+28.8 Mana
+# net surplus per cycle", "validated by estimate_rotation_cost", "100% mana sustain".
+_PROFILE_MANA_RE = re.compile(
+    r"(?<![\d.,])0(?:\.0+)?\s*mana\b|\bcosts?\s+(?:no|0)\s+mana\b|\bfree to (?:cast|use)\b|\bmana[- ](?:positive|neutral)\b|"
+    r"\bpositive mana\b|\bsurplus\b|\+\s*[\d,]+(?:\.\d+)?\s*mana\b|\b100\s*%\s*(?:mana\s+)?(?:sustain\w*|uptime)\b|"
+    r"\bmana\b[^.;]{0,40}\b(?:sustain\w*|keeps? up|never runs? (?:out|dry))\b|\bestimate_rotation_cost\b|\brotation cost (?:check|tool)\b",
+    re.I,
+)
+
+
+def unmeasured_mana_claims(profile: Any, live_stats: Any) -> tuple[str | None, list[str]]:
+    """(main skill, the profile's assumption and method texts that state its mana) when PoB2's 0 mana per use for
+    the main skill is not a measurement (feel_audit.unmeasured_mana_skill). Such a text was written from PoB2's 0,
+    so its mana figures, and the timing worked out with them, are unverified; else (None, [])."""
+    from poe2_mcp.feel_audit import unmeasured_mana_skill
+
+    offense = live_stats.get("offense") if isinstance(live_stats, dict) else None
+    if not isinstance(profile, dict) or not isinstance(offense, dict) or offense.get("minion"):
+        return None, []
+    skill = unmeasured_mana_skill(offense)
+    if not skill:
+        return None, []
+    assumptions = profile.get("assumptions")
+    texts = [str(a) for a in (assumptions if isinstance(assumptions, list) else [assumptions]) if a]
+    texts += [str(profile["method"])] if profile.get("method") else []
+    return skill, [t for t in texts if _PROFILE_MANA_RE.search(t)]
+
+
+def unverified_mana_mark(skill: str) -> str:
+    return f"unverified: PoB2 reads 0 mana per use for {skill}, so these mana figures and the timing worked out with them are not measured"
+
+
+def measured_dps(st: Any) -> float | None:
+    """The highest damage rate a tool measured for a stage: PoB2's main-skill number, and recorded profiles.
+
+    A measured profile is one of PoB2's own numbers already (profile_confidence), so it adds nothing beyond them;
+    one that is PoB2's Full DPS is other skills added up and never raises the main skill's figure."""
+    live = getattr(st, "live_stats", None)
+    values = [v for v in (main_dps(live),) if v]
+    profiles = getattr(st, "damage_profiles", None)
+    for p in (profiles if isinstance(profiles, dict) else {}).values():
+        if not isinstance(p, dict) or not is_valid_dps(p.get("dps")):
+            continue
+        confidence = profile_confidence(p, live)
+        if confidence == "recorded" or (confidence == "measured" and _matches_live(float(p["dps"]), live)):
+            values.append(float(p["dps"]))
+    return max(values) if values else None
 
 
 def figure_range(profile: Any) -> tuple[float, float] | None:
@@ -828,7 +998,7 @@ def _figure_problem(gap: dict[str, Any], st: Any, offense: dict[str, Any]) -> st
     """A figure only contains a mechanic when it holds a number that is bigger because of it."""
     name, figure, profiles = str(gap["mechanic"]), str(gap["counted_in"]), st.damage_profiles or {}
     profile = profiles.get(figure) or {}
-    amount = damage_range(gap.get(GAP_AMOUNT))
+    amount = gap_range(gap.get(GAP_AMOUNT))
     if amount is None:
         return f"counted_in says the {figure} figure contains {name}, so `adds` must say how much of it that is (a number or [low, high]). Use none if you have no estimate."
     shown = figure_range(profile)
@@ -885,7 +1055,7 @@ def _overfull_figures(st: Any, base: str) -> list[Finding]:
     out: list[Finding] = []
     for figure, profile in (st.damage_profiles or {}).items():
         whole = figure_range(profile)
-        parts = [damage_range(g.get(GAP_AMOUNT)) for g in st.damage_gaps if g and g.get("counted_in") == figure]
+        parts = [gap_range(g.get(GAP_AMOUNT)) for g in st.damage_gaps if g and g.get("counted_in") == figure]
         if whole and any(sum(p[end] for p in parts if p) > whole[end] for end in (0, 1)):
             message = f"damage_gaps say more damage was added to the {figure} figure than the whole figure holds."
             out.append(finding("error", "damage_gap_too_big", f"{base}.damage_profiles.{figure}", message, repair="Set `adds` to the figure minus what it would be without the mechanic."))

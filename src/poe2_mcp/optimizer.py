@@ -14,7 +14,7 @@ from poe2_mcp.config import POB2_SRC_DIR
 from poe2_mcp.db import get_reachable_notables_and_keystones, search_uniques
 from poe2_mcp.interactions import find_synergies
 from poe2_mcp.pob_client import PoB2Client
-from poe2_mcp.usage_limits import load_usage_limits
+from poe2_mcp.usage_limits import load_conditional_supports, load_usage_limits
 
 
 MAX_SUPPORTS_PER_SKILL = 5
@@ -176,9 +176,14 @@ def _inflicts(traits: dict[str, Any], ailment: str) -> bool:
     return not (flag and re.search(rf"\b{flag}\b", traits["stats"]))
 
 
-def _intrinsic_conflict(traits: dict[str, Any], support: str, stats_text: str, shock_source: bool | None = None) -> str | None:
+def _intrinsic_conflict(
+    traits: dict[str, Any], support: str, stats_text: str, shock_source: bool | None = None, consumers: list[str] | None = None
+) -> str | None:
     """A conflict that follows from the skill and support alone, with no live build: the support stops the skill spending
-    the Charges or Infusions its payoff needs, or stops the Shock of a default Shock starter."""
+    the Charges or Infusions its payoff needs, or stops the Shock of a default Shock starter.
+
+    ``consumers`` are the build's skills that consume the Shock, when known. Only they are named: a build without
+    Siphoning Strike is never told that Siphoning Strike needs the Shock."""
     skill = traits["skill"]
     for flag, (spenders, what) in _SPEND_BLOCKERS.items():
         if re.search(rf"\b{flag}\b", stats_text) and spenders & traits["types"]:
@@ -193,8 +198,9 @@ def _intrinsic_conflict(traits: dict[str, Any], support: str, stats_text: str, s
         and _inflicts(traits, "Shock")
         and (shock_source or traits["names"] & DEFAULT_SHOCK_STARTERS)
     ):
+        why = f" ({', '.join(consumers)} consumes the Shock)" if consumers else ""
         return (
-            f"{support} stops Shock, and {skill} is the build's Shock starter (Siphoning Strike consumes the Shock for a Power Charge). "
+            f"{support} stops Shock, and {skill} is treated as the build's Shock starter{why}. "
             "PoB2 still counts its damage. If another skill applies the Shock, this does not matter."
         )
     return None
@@ -245,6 +251,10 @@ def _rank_compatible_supports(
 
     tiers = _support_tier_map(conn) if max_support_tier is not None else {}
     traits = _skill_traits(conn, active_gem_names)
+    # In unique-support mode another tier of a support used elsewhere is the same support (PoB2's gemFamily).
+    used_families = (
+        {f for n in all_used_support_names - existing_support_names for f in _families(conn, n)} if enforce_unique_supports else set()
+    )
     scored: list[tuple[int, str]] = []
     for r in rows:
         name = r["name"]
@@ -260,7 +270,7 @@ def _rank_compatible_supports(
         if enforce_unique_supports and nl in all_used_support_names:
             continue
         fams = {f.lower() for f in json.loads(r["gem_families_json"])}
-        if fams.intersection(existing_families):
+        if fams.intersection(existing_families) or fams.intersection(used_families):
             continue
 
         req = set(json.loads(r["require_skill_types_json"]))
@@ -400,19 +410,102 @@ def optimize_supports(
     open_sockets = max(0, sockets - len(socketed))
     current_supports: list[dict[str, Any]] = []
     replaced: dict[str, Any] | None = None
+    ignored = _unmapped_lines(client, build_id, problems=warnings)
+    limited = load_conditional_supports(conn)
+    traits = _skill_traits(conn, active_names)
+    used_mechanics = _used_mechanics(client, build_id)
+    # A socketed support that is switched off, or that PoB2 does not apply to this skill, does nothing here.
+    inactive = {
+        str(g.get("name") or "").lower() for g in socketed if g.get("enabled") is False or g.get("not_applied")
+    }
+    protected: dict[str, list[str]] = {}
+    # True when every socketed support does something PoB2 cannot value, so no swap can be recommended.
+    sacrifices_unmeasured = False
+
+    def _fair_removal(r: dict[str, Any]) -> float:
+        """The removal delta counting a one-in-N support only on the uses that get its bonus (PoB2 counts all uses)."""
+        delta = _objective_delta(r)
+        row_limit = limited.get(str(r.get("name") or "").lower())
+        share = row_limit.share_of_uses() if row_limit else None
+        return delta * share if share is not None and objective != "efficiency" and delta < 0 else delta
+
     if socketed:
         measured = client.call(
             "eval_supports", build_id=build_id, group_index=group_index, candidates=[], measure_removals=True
         )
-        current_supports = sorted(measured.get("removals", []), key=_objective_delta, reverse=True)
+        # Least harmful removal first; among equal ones a support that does nothing here goes first.
+        current_supports = sorted(
+            measured.get("removals", []),
+            key=lambda r: (_fair_removal(r), str(r.get("name") or "").lower() in inactive),
+            reverse=True,
+        )
+        # A support whose effect for this skill PoB2 ignores (Perpetual Charge keeping the Power Charges Falling Thunder
+        # spends) is not the weakest support, whatever its measured removal: that figure can move by a few percent for
+        # reasons that have nothing to do with the support (one support fewer in the link). Swapping it out for raw
+        # damage throws away an effect nobody measured. Only an active support whose ignored line matters counts.
+        for r in current_supports:
+            key = str(r.get("name") or "").lower()
+            if key in inactive or key in limited:
+                continue
+            if relevant := _relevant_ignored(ignored.get(key, []), traits, used_mechanics):
+                protected[r["name"]] = relevant
         if current_supports and not open_sockets:
-            replaced = current_supports[0]
+            replaced = next((r for r in current_supports if r["name"] not in protected), None)
+            if replaced is None:
+                # Every support does something PoB2 cannot value. The swaps are still measured so the player can see
+                # what they would gain, but none is recommended: what each one loses is not in the figure.
+                replaced, sacrifices_unmeasured = current_supports[0], True
+                warnings.append(
+                    "Every socketed support does something for this skill that PoB2 does not count, so no swap is "
+                    "recommended: `top_supports` is empty and `swaps_not_recommended` shows what PoB2 measures for each "
+                    "swap, leaving out what the replaced support does."
+                )
             existing_supports.discard(replaced["name"].lower())
             all_used.discard(replaced["name"].lower())
             warnings.append(
                 f"All {sockets} support sockets are full, so each candidate was measured in place of "
-                f"'{replaced['name']}', the support whose removal costs the least {objective}."
+                f"'{replaced['name']}', the support whose removal costs the least {objective}"
+                + (" among the ones PoB2 can measure" if not sacrifices_unmeasured and protected else "")
+                + "."
             )
+            if (fair := _fair_removal(replaced)) != _objective_delta(replaced):
+                warnings.append(
+                    f"'{replaced['name']}' is chosen by its share of uses ({fair:,.0f} instead of PoB2's "
+                    f"{_objective_delta(replaced):,.0f}): {limited[replaced['name'].lower()].condition}. Every swap figure "
+                    "counts its full loss; `gain_beyond_removal` is what each candidate adds by itself."
+                )
+            # A support whose bonus depends on a supply PoB2 assumes never runs out may cost less than measured, so
+            # whether it or the chosen one is the fairer swap is not known. Say so rather than pick silently.
+            for r in current_supports:
+                row_limit = limited.get(str(r.get("name") or "").lower())
+                if (
+                    r is not replaced and row_limit and row_limit.share_of_uses() is None
+                    and str(r["name"]).lower() not in inactive and _objective_delta(r) < _fair_removal(replaced)
+                ):
+                    warnings.append(
+                        f"'{r['name']}' may cost less to remove than PoB2's {_objective_delta(r):,.0f}: "
+                        f"{row_limit.condition}. Whether it or '{replaced['name']}' is the fairer swap is unknown."
+                    )
+        for name, lines in protected.items():
+            delta = _objective_delta(next(r for r in current_supports if r["name"] == name))
+            measured_text = (
+                f"shows no {objective} change because PoB2 ignores '{lines[0]}'"
+                if abs(delta) <= 1e-6 else
+                f"measures {delta:,.0f} {objective} on removal, but PoB2 ignores '{lines[0]}', so that figure leaves out what it does"
+            )
+            warnings.append(
+                f"'{name}' {measured_text}. "
+                + ("It was kept out of the swap. " if replaced and replaced["name"] != name else
+                   "Every support here does something PoB2 cannot value, so no swap is recommended. " if replaced else "")
+                + "Judge it by that effect, not by its measured value."
+            )
+        for r in current_supports:
+            row_limit = limited.get(r["name"].lower())
+            if row_limit and row_limit.kind not in ("move", "combo", "glory") and r["name"].lower() not in inactive:
+                warnings.append(
+                    f"The group already has '{row_limit.support}': {row_limit.condition}. Its share of the damage here is "
+                    "the case where that never runs out."
+                )
         for r in current_supports:
             gain = _objective_delta(r)
             if gain <= 1e-6:
@@ -465,31 +558,58 @@ def optimize_supports(
     rows = eval_res.get("results", [])
     baseline = eval_res.get("baseline", {})
     exact_sizes = _exact_link_sizes(conn)
-    # PoB2 counts these at full value although the skill is blocked between uses, so their gain is not comparable.
-    blocked = load_usage_limits(conn)
-    unmeasured = _unmeasured_supports(client, build_id, candidates)
-    usage_limited = [
-        {
+    # PoB2 counts these at full value although the skill is blocked between uses, spends flask charges or charges on
+    # each use, or gets the bonus on only some uses, so their gain is not comparable.
+    blocked = limited
+    # Only a support PoB2 applies to this skill can do anything unmeasured for it (Ngamahu's Fire on Rain of Arrows does
+    # not apply at all), and a conditional support is never offered as an unmeasured fallback: its own limit is the
+    # reason it is held back.
+    applied = {str(r["name"]).lower() for r in rows if r.get("applied")}
+    unmeasured = _unmeasured_supports(
+        client, build_id, [n for n in candidates if n.lower() in applied and n.lower() not in blocked],
+        lines=ignored, used=used_mechanics, traits=traits,
+    )
+    # In a swap each figure includes what removing the replaced support alone changes. That part is not the
+    # candidate's, so only the rest is bounded: +500 from the removal and +1,100 for the swap is at most +700 with a
+    # one-in-3 bonus, never +367. One use in N scales a damage gain, not a damage-per-mana ratio: efficiency gets no bound.
+    per_use_bound = objective != "efficiency"
+    removal_part = _objective_delta(replaced) if replaced else 0.0
+    usage_limited = []
+    for r in rows:
+        row_limit = blocked.get(r["name"].lower())
+        own = _objective_delta(r) - removal_part
+        # Only a support PoB2 applies to this skill: Charged Shots on a crossbow shot does nothing at all.
+        if not row_limit or not r.get("applied") or own <= 1e-6:
+            continue
+        entry: dict[str, Any] = {
             "name": r["name"],
-            "condition": blocked[r["name"].lower()].condition,
+            "kind": row_limit.kind,
+            "condition": row_limit.condition,
             "unlimited_objective_delta": round(_objective_delta(r), 2),
         }
-        for r in rows
-        if r["name"].lower() in blocked and _objective_delta(r) > 0
-    ]
+        if replaced:
+            entry["replaces"] = replaced["name"]
+            entry["gain_beyond_removal"] = round(own, 2)
+        if per_use_bound and (share := row_limit.share_of_uses()) is not None:
+            # A tier upgrade can replace another one-in-N bonus. Both sides must use their own frequency.
+            entry["at_most_objective_delta"] = round((_fair_removal(replaced) if replaced else 0.0) + own * share, 2)
+        usage_limited.append(entry)
     evaluated = len(rows)
-    rows = [r for r in rows if r["name"].lower() not in blocked]
+    # An unapplied gem can still show a gain from removing the old gem or changing the socket count.
+    rows = [r for r in rows if r.get("applied") and r["name"].lower() not in blocked]
     for r in rows:
         if r["name"].lower() in exact_sizes:
             r["works_only_at_support_count"] = exact_sizes[r["name"].lower()]
         if replaced:
             r["replaces"] = replaced["name"]
-            if (freed := _objective_delta(replaced)) > 1e-6:
+            if (freed := _objective_delta(replaced)) > 1e-6 or _fair_removal(replaced) != freed:
                 r["gain_beyond_removal"] = round(_objective_delta(r) - freed, 2)
+            if sacrifices_unmeasured:
+                r["loses_unmeasured_effect"] = protected[replaced["name"]]
         if (life := float(r.get("delta_life_cost") or 0)) >= 1:
             r["warning"] = f"Makes each use cost {life:,.0f} Life. Check that the build can pay it."
 
-    for name in sorted(existing_supports & blocked.keys()):
+    for name in sorted(n for n in existing_supports & blocked.keys() if blocked[n].kind in ("move", "combo", "glory")):
         warnings.append(
             f"The group already has '{blocked[name].support}': {blocked[name].condition}. PoB2 ignores this, so every "
             "damage figure here assumes the skill is always ready."
@@ -511,13 +631,6 @@ def optimize_supports(
             "Equip a weapon the skill can use and check that the skill deals damage itself."
         )
 
-    def _is_useful(r: dict[str, Any]) -> bool:
-        # "Useful" follows the chosen objective (a poison-DPS support with no hit-DPS change still counts).
-        return bool(r.get("applied")) or abs(_objective_delta(r)) > 1e-6
-
-    def _score_row(r: dict[str, Any]) -> tuple[int, float]:
-        return (1 if _is_useful(r) else 0, _objective_delta(r))
-
     def _mana_ok(r: dict[str, Any]) -> bool:
         if max_mana_cost is None:
             return True
@@ -529,9 +642,8 @@ def optimize_supports(
         r["within_mana_budget"] = _mana_ok(r)
     mana_rejected = [r["name"] for r in rows if not r["within_mana_budget"]]
 
-    ranked = sorted((r for r in rows if r["within_mana_budget"]), key=_score_row, reverse=True)
-    useful = [r for r in ranked if _is_useful(r)]
-    top_results = (useful if useful else ranked)[:top_n]
+    ranked = sorted((r for r in rows if r["within_mana_budget"]), key=_objective_delta, reverse=True)
+    top_results = ranked[:top_n]
 
     recommended_link: list[dict[str, Any]] | None = None
     link_alternatives: list[dict[str, Any]] = []
@@ -607,8 +719,10 @@ def optimize_supports(
                     candidates=step_cands,
                 )
                 # A recommended link has to be something the player can get, so the rare lineage supports stay out of it.
-                step_eval["results"] = [r for r in step_eval.get("results", []) if r["name"].lower() not in blocked and r["name"].lower() not in lineage]
-                step_ranked = sorted(step_eval.get("results", []), key=_score_row, reverse=True)
+                step_ranked = sorted(
+                    (r for r in step_eval.get("results", []) if r.get("applied") and r["name"].lower() not in blocked and r["name"].lower() not in lineage),
+                    key=_objective_delta, reverse=True,
+                )
                 usable = [r for r in step_ranked if _objective_delta(r) > 0 and _mana_ok(r)]
                 exact = next((r for r in usable if r["name"].lower() in exact_sizes), None)
                 if exact:
@@ -663,7 +777,7 @@ def optimize_supports(
             except Exception:
                 pass
 
-    if not useful:
+    if not any(abs(_objective_delta(r)) > 1e-6 for r in ranked):
         # Without this, a list of zeros looks like a ranking.
         warnings.append(f"No support changed {objective}, so `top_supports` is not a ranking.")
     rare = _lineage_supports(conn)
@@ -672,6 +786,9 @@ def optimize_supports(
     for r in top_results:
         if r["name"].lower() in rare:
             r["cost"] = "lineage support: a rare drop, often very expensive. Not for a budget build."
+    # With every support doing something PoB2 cannot value, a measured swap is not a recommendation: the rows move out
+    # of top_supports so nothing downstream offers them as upgrades.
+    not_recommended, top_results = (top_results, []) if sacrifices_unmeasured else ([], top_results)
     return {
         "build_id": build_id,
         "group_index": group_index,
@@ -690,9 +807,21 @@ def optimize_supports(
         "open_support_sockets": open_sockets,
         "support_sockets": sockets,
         "current_supports": [
-            {"name": r["name"], "removal_changes_objective_by": round(_objective_delta(r), 2)} for r in current_supports
+            {
+                "name": r["name"],
+                "removal_changes_objective_by": round(_objective_delta(r), 2),
+                **({"not_measured_by_pob2": protected[r["name"]]} if r["name"] in protected else {}),
+                **(
+                    {"removal_scaled_to_share_of_uses": round(_fair_removal(r), 2)}
+                    if _fair_removal(r) != _objective_delta(r) else {}
+                ),
+                **({"limited": limited[r["name"].lower()].condition} if r["name"].lower() in limited else {}),
+                **({"inactive": True} if r["name"].lower() in inactive else {}),
+            }
+            for r in current_supports
         ],
         "top_supports": top_results,
+        **({"swaps_not_recommended": not_recommended} if sacrifices_unmeasured else {}),
         "usage_limited_supports": usage_limited,
         "unmeasured_supports": unmeasured,
         "recommended_added_links": recommended_link,
@@ -755,7 +884,7 @@ def _support_conflicts(
     consumers: list[str] = []
     if shock_source is False:
         relied.discard("Shock")
-    elif "Shock" not in relied and _inflicts(traits, "Shock") and "lightning" in traits["tags"]:
+    elif _inflicts(traits, "Shock") and ("lightning" in traits["tags"] or shock_source or traits["names"] & DEFAULT_SHOCK_STARTERS):
         consumers = _shock_consumers(client, conn, build_id, traits["names"])
     ranged = bool({"projectile", "bow", "crossbow"} & traits["tags"]) and "melee" not in traits["tags"]
     skill = active_names[0]
@@ -767,7 +896,7 @@ def _support_conflicts(
         stopped = sorted(denied & relied)
         if stopped:
             out[name] = f"{name} stops {' and '.join(stopped)}, which {skill} or this build relies on. PoB2 still counts its damage."
-        elif why := _intrinsic_conflict(traits, name, stats, shock_source):
+        elif why := _intrinsic_conflict(traits, name, stats, shock_source, consumers):
             out[name] = why
         elif consumers and "Shock" in denied:
             out[name] = (
@@ -783,23 +912,114 @@ def _lineage_supports(conn: sqlite3.Connection) -> set[str]:
     return {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
 
 
-def _unmeasured_supports(
-    client: PoB2Client, build_id: str, candidates: list[str], limit: int = 15
-) -> list[dict[str, Any]]:
-    """Compatible supports with a damage line PoB2 ignores. Their measured gain is too low, often 0.
+def _support_stats(conn: sqlite3.Connection, name: str) -> str:
+    row = conn.execute("SELECT stats_text FROM gems WHERE LOWER(name) = ? AND gem_type = 'Support' LIMIT 1", (str(name or "").lower(),)).fetchone()
+    return str(row[0] or "") if row else ""
 
-    Supports for a mechanic this build already uses come first, then the usual relevance order."""
-    used = {group["mechanic"] for group in damage_coverage.for_build(client, build_id).get("mechanics") or []}
+
+def _unmapped_lines(client: PoB2Client, build_id: str, problems: list[str] | None = None) -> dict[str, list[str]]:
+    """Lower-case support name -> its lines PoB2 does not calculate, from PoB2's own stat maps.
+
+    When PoB2 cannot list them, a warning goes to ``problems``: no support is then known to be unmeasured."""
+    out: dict[str, list[str]] = {}
+    try:
+        rows = client.call("unmapped_support_stats", build_id=build_id)["lines"]
+    # A timeout restarts the worker, which restores the build from its checkpoint, so the rest of the run can go on.
+    except (KeyError, TypeError, RuntimeError, TimeoutError) as exc:
+        if problems is not None:
+            problems.append(
+                f"PoB2 could not list the support lines it ignores ({exc}), so no support here is marked as unmeasured "
+                "or kept out of a swap for it. A support measured at 0 may still do something PoB2 does not count."
+            )
+        return out
+    for row in rows:
+        line = " ".join(str(row.get("line") or "").split())
+        shown = out.setdefault(str(row.get("name") or "").lower(), [])
+        if line and line not in shown:
+            shown.append(line)
+    return out
+
+
+# Mechanics every build "uses": a support that only names one of these is not tied to this build.
+_GENERIC_MECHANICS = frozenset({"Damage", "Speed", "Extra hits", "Triggered damage", "Critical Hits", "Empowering buffs"})
+_AMMO_TYPES = frozenset({"CrossbowAmmoSkill", "CrossbowSkill"})
+_PENALTY = re.compile(r"^(?:lose|limit)\b|\b(?:cannot|less (?:skill speed|projectile speed|damage))\b", re.I)
+_CHARGE_TYPE = re.compile(r"\b(power|frenzy|endurance) charges?\b", re.I)
+
+
+def _used_mechanics(client: PoB2Client, build_id: str) -> set[str]:
+    """The named damage mechanics this build's own lines use (Impale, Shock, ...), from damage_coverage."""
+    return {group["mechanic"] for group in damage_coverage.for_build(client, build_id).get("mechanics") or [] if group.get("needs_answer")}
+
+
+def _relevant_ignored(lines: list[str], traits: dict[str, Any], used: set[str]) -> list[str]:
+    """The ignored lines that matter to this skill: a supply it really spends (Charges for a skill that consumes them,
+    bolts for a crossbow shot) or a named mechanic the build already uses. A trigger, speed or generic damage line
+    proves nothing, and neither does text about a supply the skill never touches."""
+    spends_charges = bool(_CHARGE_SPENDERS & traits["types"])
+    ammo = bool(_AMMO_TYPES & traits["types"]) or "ammunition" in traits["tags"] or "crossbow" in traits["tags"]
+    cooldown = "Cooldown" in traits["types"]
+    out: list[str] = []
+    for line in lines:
+        if _PENALTY.search(line):
+            continue
+        depends = set(damage_coverage.dependency_of(line))
+        if "Charges" in depends:
+            # Generic retention applies to any spender. A named supply has to match the charge it uses.
+            kinds = _CHARGE_TYPE.findall(line)
+            if not spends_charges or (kinds and not any(f"SkillConsumes{k.title()}ChargesOnUse" in traits["types"] for k in kinds)):
+                continue
+            if "parried" in line.lower() and "parried" not in traits["text"].lower():
+                continue
+        if (
+            ("Charges" in depends and spends_charges)
+            or ("Ammunition" in depends and ammo)
+            or ("Cooldown uses" in depends and cooldown)
+            or set(damage_coverage.mechanics_of(line)) & (used - _GENERIC_MECHANICS)
+        ):
+            out.append(line)
+    return out
+
+
+def _unmeasured_supports(
+    client: PoB2Client,
+    build_id: str,
+    candidates: list[str],
+    limit: int = 15,
+    lines: dict[str, list[str]] | None = None,
+    used: set[str] | None = None,
+    traits: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Compatible supports with a damage line PoB2 ignores, or a line that decides how often the damage happens
+    (charges kept, ammunition, cooldown uses). Their measured gain is too low, often 0.
+
+    ``candidates`` should be the supports PoB2 applies to the skill. With the skill's ``traits`` a supply line counts
+    only when it matters to the skill (`_relevant_ignored`): charges kept are nothing to a skill that never spends them.
+    Supports for a mechanic this build already uses, or a supply the skill spends, come first, then the usual order."""
+    used = _used_mechanics(client, build_id) if used is None else used
     order = {name.lower(): n for n, name in enumerate(candidates)}
     found: dict[str, dict[str, Any]] = {}
-    for row in client.call("unmapped_support_stats")["lines"]:
-        line = " ".join(row["line"].split())
-        mechanics = set(damage_coverage.mechanics_of(line))
-        if row["name"].lower() in order and mechanics:
-            entry = found.setdefault(row["name"], {"name": row["name"], "ignored": [], "rank": 1})
+    by_name = _unmapped_lines(client, build_id) if lines is None else lines
+    names = {name.lower(): name for name in candidates}
+    for key, ignored in by_name.items():
+        if key not in order:
+            continue
+        for line in ignored:
+            if _PENALTY.search(line):
+                continue
+            mechanics = set(damage_coverage.mechanics_of(line))
+            if traits is None:
+                relevant = bool(damage_coverage.dependency_of(line) or mechanics & (used - _GENERIC_MECHANICS))
+            else:
+                relevant = bool(_relevant_ignored([line], traits, used))
+                if not relevant and (damage_coverage.dependency_of(line) or "Empowering buffs" in mechanics):
+                    continue
+            if not (mechanics or relevant):
+                continue  # neither damage nor a supply this skill uses
+            entry = found.setdefault(key, {"name": names[key], "ignored": [], "rank": 1})
             if line not in entry["ignored"]:
                 entry["ignored"].append(line)
-            if mechanics & (used - {"Damage", "Speed", "Extra hits", "Triggered damage", "Critical Hits"}):
+            if relevant:
                 entry["rank"] = 0
     ranked = sorted(found.values(), key=lambda e: (e["rank"], order[e["name"].lower()]))
     return [{"name": e["name"], "ignored": e["ignored"]} for e in ranked[:limit]]

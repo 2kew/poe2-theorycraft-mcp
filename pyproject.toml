@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "poe2-theorycraft-mcp"
 version = "0.1.0"
-description = "Agent-native Path of Exile 2 (Patch 1.0.0) theorycrafting, interaction discovery, headless PoB2 simulation, optimization, and build guide MCP server."
+description = "Path of Exile 2 character advice, upgrade comparisons, encounter simulations and build guides using Path of Building and MCP."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "lupa>=2.4",
     "mcp>=2.3,<3",

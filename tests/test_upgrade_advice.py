@@ -53,15 +53,20 @@ def test_nothing_to_say_is_said_once_not_padded_with_tips() -> None:
 def test_setup_problems_come_first_and_hold_back_purchases() -> None:
     stats = _stats(spirit_unreserved=-30, fire_res=20)
     stats["warnings"] = ["PoB2: Unmet Dexterity: 80 / 111 (needed by Lightning Arrow)"]
+    stats["character"]["passive_points_used"] = 10
+    out = upgrades.advice(stats, "damage", ranked=[ITEM])
+    assert _kinds(out) == ["unmet_requirement", "spirit_overspent", "low_resistance"]
+    assert out["next_steps"][0]["attributes"] == {"Dexterity": {"have": 80, "need": 111}} and "31 more Dexterity" in out["next_steps"][0]["do"] and "unspent" in out["next_steps"][0]["do"]
+    assert out["next_steps"][1]["spirit_unreserved"] == -30
+    assert "purchases_held_back" in out and "measured_change" not in _kinds(out)
+    # Passives that did not load: attributes, Spirit and resistances are not the character's, so only the check remains.
     upgrades.BUILD_ORIGIN["adv-1"] = {"passives_not_loaded": 3}
     try:
         out = upgrades.advice(stats, "damage", build_id="adv-1", ranked=[ITEM])
     finally:
         upgrades.BUILD_ORIGIN.pop("adv-1", None)
-    assert _kinds(out) == ["import_incomplete", "unmet_requirement", "spirit_overspent"]
-    assert out["next_steps"][1]["attributes"] == {"Dexterity": {"have": 80, "need": 111}} and "31 more Dexterity" in out["next_steps"][1]["do"] and "unspent" not in out["next_steps"][1]["do"]
-    assert out["next_steps"][2]["spirit_unreserved"] == -30
-    assert "purchases_held_back" in out and "measured_change" not in _kinds(out)
+    assert _kinds(out) == ["import_incomplete"] and out["next_steps"][0]["passives_not_loaded"] == 3
+    assert "purchases_held_back" in out and "rankings_held" in out and "Dexterity" not in json.dumps(out)
 
 
 def test_weakest_resistance_is_named_with_its_measured_value() -> None:
@@ -202,8 +207,9 @@ def test_equipment_check_is_for_one_call_and_keeps_other_warnings(live, monkeypa
     monkeypatch.setattr(server, "get_pob_client", lambda: client)
     monkeypatch.setitem(upgrades.BUILD_ORIGIN, bid, {"missing_items": 1, "can_trade": False})
     first = server.find_upgrades(bid, areas=["anoint"])
-    assert _kinds(first["advice"])[:2] == ["import_incomplete", "unmet_requirement"]
-    assert "Boots: empty" not in str(first["fix_first"])
+    # Until the gear is checked, nothing read from the attributes or resistances is advice.
+    assert _kinds(first["advice"]) == ["import_incomplete"] and "rankings_held" in first["advice"]
+    assert "Boots: empty" not in str(first["fix_first"]) and "Unmet" not in str(first["fix_first"])
     checked = server.find_upgrades(bid, areas=["anoint"], equipment_checked=True)
     assert _kinds(checked["advice"])[0] == "unmet_requirement"
     assert "purchases_held_back" in checked["advice"] and "trade_note" in checked

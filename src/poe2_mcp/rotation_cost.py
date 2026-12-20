@@ -7,6 +7,9 @@ the setup skill, and promises damage the character runs out of mana for.
 from __future__ import annotations
 
 import math
+import re
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 _GEM_KEYS = ("name", "gem_id", "variant_id", "level", "quality", "count", "enabled", "stat_set_index", "skill_part", "stage_count")
@@ -103,6 +106,116 @@ def _finishers(skills: list[str]) -> dict[str, str]:
     return found
 
 
+CROSSBOW_COST_UNVERIFIED = (
+    "PoB2 copies a crossbow shot's cost from its Load skill. This shot's own level data in PoB2 lists a Mana cost and its Load "
+    "skill lists none, so PoB2's 0 per shot is not a measurement: do not count this skill as free."
+)
+
+_SKILL_HEAD = re.compile(r'^skills\["([^"]+)"\] = \{', re.M)
+_GEM_HEAD = re.compile(r'^\t\["[^"]+"\] = \{', re.M)
+_EFFECT_IDS = re.compile(r'\b(?:grantedEffectId|additionalGrantedEffectId\d+) = "([^"]+)"')
+_LEVELS = re.compile(r"^\tlevels = \{\n(.*?)^\t\},", re.M | re.S)
+_MANA = re.compile(r"cost = \{[^}]*\bMana = (\d+(?:\.\d+)?)")
+
+
+def _skill_blocks(src: Path) -> dict[str, str]:
+    """PoB2's skill definitions by id, only the crossbow ones (shots and Load skills)."""
+    blocks: dict[str, str] = {}
+    for path in sorted((src / "Data" / "Skills").glob("*.lua")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        heads = list(_SKILL_HEAD.finditer(text))
+        for head, nxt in zip(heads, heads[1:] + [None]):
+            body = text[head.end():nxt.start() if nxt else len(text)]
+            types = re.search(r"^\tskillTypes = \{([^\n]*)\}", body, re.M)
+            if types and ("SkillType.CrossbowSkill]" in types.group(1) or "SkillType.CrossbowAmmoSkill]" in types.group(1)):
+                blocks.setdefault(head.group(1), body)
+    return blocks
+
+
+def _lists_mana(body: str) -> bool:
+    levels = _LEVELS.search(body)
+    return any(float(m) > 0 for m in _MANA.findall(levels.group(1) if levels else ""))
+
+
+@lru_cache(maxsize=4)
+def crossbow_shot_data(src_dir: str | None = None) -> dict[str, dict[str, Any]]:
+    """Crossbow shots in PoB2's local data (``src_dir``, PoB2's src folder; default the installed one), by lower-case name.
+
+    A shot is a CrossbowSkill that is neither a grenade nor a Load (CrossbowAmmoSkill). CalcOffence adds the reload to its
+    speed and copies its cost from the Load skill of the same gem; without one it keeps its own. Each entry says whether
+    the shot's own level data lists a Mana cost, whether a Load skill is paired with it and lists one, and whether the shot
+    is channelled. Empty when PoB2's data is not installed.
+    """
+    from poe2_mcp import config
+
+    src = Path(src_dir) if src_dir else config.POB2_SRC_DIR
+    try:
+        blocks = _skill_blocks(src)
+        gems = (src / "Data" / "Gems.lua").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    effects_of: dict[str, list[str]] = {}
+    names_of: dict[str, list[str]] = {}
+    heads = list(_GEM_HEAD.finditer(gems))
+    for head, nxt in zip(heads, heads[1:] + [None]):
+        body = gems[head.end():nxt.start() if nxt else len(gems)]
+        ids = _EFFECT_IDS.findall(body)
+        name = re.search(r'^\t\tname = "([^"]*)"', body, re.M)
+        for effect in ids:
+            effects_of.setdefault(effect, []).extend(ids)
+            if name:
+                names_of.setdefault(effect, []).append(name.group(1))
+    found: dict[str, dict[str, Any]] = {}
+    for sid, body in blocks.items():
+        types = re.search(r"^\tskillTypes = \{([^\n]*)\}", body, re.M).group(1)  # type: ignore[union-attr]
+        if "SkillType.CrossbowSkill]" not in types or "SkillType.Grenade]" in types or "SkillType.CrossbowAmmoSkill]" in types:
+            continue
+        loads = [e for e in dict.fromkeys(effects_of.get(sid, [])) if e in blocks and "SkillType.CrossbowAmmoSkill]" in blocks[e]]
+        name = re.search(r'^\tname = "([^"]*)"', body, re.M)
+        entry = {
+            "skill_id": sid,
+            "name": name.group(1) if name else sid,
+            "own_mana_cost": _lists_mana(body),
+            "load_skills": loads,
+            "load_lists_cost": any(_lists_mana(blocks[e]) for e in loads),
+            "channelled": "SkillType.Channel]" in types,
+        }
+        entry["missing_load_cost"] = bool(loads and entry["own_mana_cost"] and not entry["load_lists_cost"])
+        for label in dict.fromkeys([entry["name"], *names_of.get(sid, [])]):
+            key = label.strip().lower()
+            if key in found:  # the same name twice: unknown if either reading is
+                found[key] = {**found[key], "own_mana_cost": found[key]["own_mana_cost"] or entry["own_mana_cost"],
+                              "load_skills": list(dict.fromkeys(found[key]["load_skills"] + loads)),
+                              "missing_load_cost": found[key]["missing_load_cost"] or entry["missing_load_cost"],
+                              "load_lists_cost": found[key]["load_lists_cost"] and entry["load_lists_cost"],
+                              "channelled": found[key]["channelled"] or entry["channelled"]}
+            else:
+                found[key] = entry
+    return found
+
+
+def _shot(skill: str) -> dict[str, Any] | None:
+    return crossbow_shot_data().get(str(skill or "").strip().lower())
+
+
+def crossbow_mana_unknown(skill: str, mana_cost: float) -> bool:
+    """True when PoB2's mana cost for ``skill`` is the 0 it copies from a Load skill that lists no cost.
+
+    That is a crossbow shot whose own level data in PoB2 lists a Mana cost, paired with a Load skill that lists none, read at
+    0 mana. A shot whose own data lists no cost (the weapon's Crossbow Shot, Requiem, Graven Stakes) is genuinely free, and a
+    positive reading is PoB2's measurement. Skills that are not crossbow shots, or no installed PoB2 data, give False.
+    """
+    if mana_cost is not None and mana_cost > 0:
+        return False
+    shot = _shot(skill)
+    return bool(shot and shot["missing_load_cost"])
+
+
+def crossbow_skills(skills: list[str]) -> set[str]:
+    """Names among `skills` that are crossbow shots in PoB2's local data. PoB2 adds their reload to the time of a use."""
+    return {name for name in dict.fromkeys(skills) if _shot(name)}
+
+
 def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any]], cycle_seconds: float | None = None) -> dict[str, Any]:
     """Cost and time of `steps` ([{"skill": name, "uses": n}], or "seconds" for a channelled skill), each skill measured as the selected skill of a copy of the build."""
     if not steps:
@@ -135,6 +248,7 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
 
         rows: list[dict[str, Any]] = []
         leech_by_skill: dict[str, float] = {}
+        crossbow = {s.lower() for s in crossbow_skills(list(proper.values()))}
         for step in steps:
             key = str(step["skill"]).strip().lower()
             step = {**step, "skill": proper.get(key, str(step["skill"]).strip())}
@@ -156,6 +270,15 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
                 raise ValueError(f"{step['skill']} pays per use. Pass 'uses' instead of 'seconds'.")
             # `speed` is capped by the cooldown, which is counted separately below.
             uses, speed = step.get("uses", 1), float(off.get("cast_rate") or off.get("speed") or 0)
+            reload_s: float | None = None
+            cooled = float(off.get("cooldown") or 0) > 0
+            shot = _shot(step["skill"]) if key in crossbow else None
+            notes: list[str] = []
+            if shot and not cooled and float(off.get("speed") or 0) > 0:
+                # PoB2's cast rate of a crossbow shot leaves out the reload; its speed adds each shot's share of it.
+                with_reload = float(off["speed"])
+                reload_s = max(0.0, 1 / with_reload - (1 / speed if speed > 0 else 0.0))
+                speed = with_reload
             row = {
                 "skill": step["skill"],
                 "uses": uses,
@@ -163,6 +286,20 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
                 "life_per_use": round(float(off.get("life_cost") or 0), 1),
                 "seconds": round(uses / speed, 2) if speed > 0 else 0.0,
             }
+            if reload_s is not None:
+                row["reload_s_per_use"] = round(reload_s, 2)
+            elif shot and cooled:
+                row["seconds_basis"] = "lower_bound"
+                notes.append("A crossbow shot with a cooldown: PoB2 does not separate its reload from the cooldown, so the reload is "
+                             "not counted and seconds is a lower bound.")
+            if shot and shot["channelled"]:
+                # Plasma Blast: held to charge, then released. PoB2's time per shot is not verified as one charge and release.
+                row["seconds_basis"] = "unverified"
+                row["release_time"] = "unknown"
+                notes.append(f"{step['skill']} is channelled to charge each shot before it is released. How long a charge and "
+                             "release take is not verified, so seconds is PoB2's figure, not a measured time per shot.")
+            if crossbow_mana_unknown(step["skill"], float(off.get("mana_cost") or 0)):
+                row["cost_unverified"] = CROSSBOW_COST_UNVERIFIED
             if float(off.get("trap_cooldown") or 0) and off.get("trap_throw_skill"):
                 # The selected skill of a trap is its explosion, which costs nothing: its throw pays, and the trap's cooldown limits the round.
                 throw = _select(client, work, group, int(off["trap_throw_skill"]))["offense"]
@@ -173,7 +310,10 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
             if cooldown := float(off.get("trap_cooldown") or off.get("cooldown") or 0):
                 row["cooldown_s"] = round(cooldown, 2)
             if off.get("charged_in_stages"):
-                row["note"] = "Charged in stages: the time here is one quick use, so add the charge time yourself."
+                row.setdefault("seconds_basis", "lower_bound")
+                notes.append("Charged in stages: the time here is one quick use, so add the charge time yourself.")
+            if notes:
+                row["note"] = " ".join(notes)
             rows.append(row)
     finally:
         client.call("delete_session", build_id=work)
@@ -181,6 +321,7 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
     defense = stats["defense"]
     mana, life = sum(r["mana"] for r in rows), sum(r["life"] for r in rows)
     regen = float(defense.get("mana_regen") or 0)
+    unverified = list(dict.fromkeys(r["skill"] for r in rows if r.get("cost_unverified")))
     # The same skill can be in several steps, and its cooldown counts for all of them.
     per_skill: dict[str, float] = {}
     for r in rows:
@@ -190,7 +331,15 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
         "cooldowns": max(per_skill.values()),
         "mana regeneration": mana / regen if regen > 0 else 0.0,
     }
+    # How far each limit can be trusted: PoB2's figure, a lower bound (the real time is at least this), or not verified at all.
+    bases = [r.get("seconds_basis", "measured") for r in rows]
+    basis = {
+        "using the skills": "unverified" if "unverified" in bases else "lower_bound" if "lower_bound" in bases else "measured",
+        "cooldowns": "measured",
+        "mana regeneration": "lower_bound" if unverified else "measured",
+    }
     limit = max(limits, key=lambda k: limits[k])
+    round_basis = "unverified" if "unverified" in basis.values() else "lower_bound" if "lower_bound" in basis.values() else "measured"
     out: dict[str, Any] = {
         "steps": rows,
         "mana_per_round": round(mana, 1),
@@ -199,14 +348,27 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
         "life_regen_per_s": round(float(defense.get("net_life_regen") or 0), 1),
         "mana_pool": round(float(defense.get("mana_unreserved") or 0)),
         "shortest_round_s": round(limits[limit], 2),
-        "limited_by": limit,
-        "note": "Regeneration only: leech, flasks, mana on hit or kill and effects PoB2 does not count can shorten the round. Each use waits for its cooldown, "
-        "so a round repeats only as fast as the cooldowns give uses back; stored_uses can be spent at once again only after all of them have recharged. "
-        "Walking and dodging make it longer. Average the damage of a round over this time.",
+        "limited_by": limit if round_basis == "measured" else None,
     }
-    if leechers := {k: round(v, 1) for k, v in leech_by_skill.items() if v > 0}:
+    if round_basis != "measured":
+        out["lower_bounds"] = [*(["mana_per_round"] if unverified else []),
+                               *(["shortest_round_s"] if round_basis == "lower_bound" else []),
+                               *[f"limit: {k}" for k in limits if basis[k] == "lower_bound"]]
+        out["unverified"] = [*(["shortest_round_s"] if round_basis == "unverified" else []),
+                             *[f"limit: {k}" for k in limits if basis[k] == "unverified"]]
+        out["limits_s"] = {k: {"seconds": round(v, 2), "basis": basis[k]} for k, v in limits.items()}
+        out["limited_by_unknown_because"] = (
+            "At least one limit is a lower bound or unverified. See limits_s for the basis of each limit.")
+    leechers = {k: round(v, 1) for k, v in leech_by_skill.items() if v > 0}
+    notes = [
+        "Regeneration only. Leech (mana_leech_per_s_while_using, while that skill hits) can make the round shorter, and so can flasks, "
+        "mana on hit or kill and effects PoB2 does not count." if leechers else
+        "Regeneration only: leech, flasks, mana on hit or kill and effects PoB2 does not count can shorten the round.",
+        "Each use waits for its cooldown, so a round repeats only as fast as the cooldowns give uses back; stored_uses can be spent at once "
+        "again only after all of them have recharged. Walking and dodging make it longer.",
+    ]
+    if leechers:
         out["mana_leech_per_s_while_using"] = leechers
-        out["note"] = out["note"].replace("Regeneration only: leech,", "Regeneration only. Leech (mana_leech_per_s_while_using, while that skill hits) can make the round shorter, and so can")
     finishers = _finishers([r["skill"] for r in rows])
     if finishers:
         builders = [r["skill"] for r in rows if r["skill"] not in finishers]
@@ -216,23 +378,58 @@ def estimate_rotation_cost(client: Any, build_id: str, steps: list[dict[str, Any
                if builders else "No step here builds it, so the player cannot repeat this round. Add the skill that builds it, with enough uses to fill it.")
             for name, what in finishers.items()
         ]
-        out["note"] = out["note"].replace(" Average the damage of a round over this time.", " Do not average damage over this round until needs_a_resource is answered.")
+        notes.append("Do not average damage over this round until needs_a_resource is answered.")
+    if unverified:
+        notes.append("The mana is not measured: see costs_unverified.")
+    if round_basis == "lower_bound":
+        notes.append("The round takes at least shortest_round_s: see lower_bounds.")
+    elif round_basis == "unverified":
+        notes.append("The time of a step is not verified, so shortest_round_s is not a measured round time: see unverified.")
+    if not finishers and round_basis == "measured":
+        notes.append("Average the damage of a round over this time.")
+    out["note"] = " ".join(notes)
+
+    warnings: list[str] = []
     fastest = max(limits["using the skills"], limits["cooldowns"])
     paid, stopped_by, lowest = _pay_for_rounds(rows, out["mana_pool"], regen, fastest, 1)
-    out["burst_from_full_mana"] = {"one_round_paid": bool(paid), **({"lowest_mana": round(lowest)} if paid else {"runs_out_at": stopped_by})}
-    if not paid:
-        out["warning"] = f"Pressed without a pause, one round costs {mana:,.0f} mana. The {out['mana_pool']:,} available plus regeneration runs out at {stopped_by}."
+    if unverified:
+        # Mana totals stay PoB2's numbers, but nothing may be claimed paid for while a step's cost is not measured.
+        out["costs_unverified"] = unverified
+        out["burst_from_full_mana"] = {"one_round_paid": None, "unknown_because": f"The cost of {', '.join(unverified)} is not measured: {CROSSBOW_COST_UNVERIFIED}"}
+        warnings.append(f"mana_per_round counts {', '.join(unverified)} at PoB2's 0 per use, which is not a measurement, so it is a lower bound. "
+                        "Do not write that the round is paid for, sustainable or mana positive, or which limit it hits, until the cost per shot is known.")
+    elif basis["using the skills"] == "unverified" or (not paid and basis["using the skills"] == "lower_bound"):
+        # Regeneration during the uses depends on how long they take, which is not measured here.
+        out["burst_from_full_mana"] = {"one_round_paid": None, "unknown_because": "How long a step takes is not verified, and "
+                                       "the mana regenerated during the round depends on it."}
+    else:
+        out["burst_from_full_mana"] = {"one_round_paid": bool(paid), **({"lowest_mana": round(lowest)} if paid else {"runs_out_at": stopped_by})}
+        if not paid:
+            warnings.append(f"Pressed without a pause, one round costs {mana:,.0f} mana. The {out['mana_pool']:,} available plus regeneration runs out at {stopped_by}.")
     if cycle_seconds is not None:
         gap = mana - regen * cycle_seconds
-        out["at_your_pace"] = {
-            "cycle_seconds": cycle_seconds,
-            "mana_left_over" if gap <= 0 else "mana_short_per_round": round(abs(gap), 1),
-            "life_spent_per_s": round(life / cycle_seconds, 1),
-        }
+        pace: dict[str, Any] = {"cycle_seconds": cycle_seconds}
+        if not unverified:
+            pace["mana_left_over" if gap <= 0 else "mana_short_per_round"] = round(abs(gap), 1)
+        elif gap > 0:
+            pace["mana_short_per_round_at_least"] = round(gap, 1)
+        else:
+            pace["mana_left_over"] = None
+        pace["life_spent_per_s"] = round(life / cycle_seconds, 1)
         rounds, stopped_by, _ = _pay_for_rounds(rows, out["mana_pool"], regen, cycle_seconds, 500)
         if stopped_by:
-            out["at_your_pace"]["full_rounds_before_empty"] = rounds
-            out["at_your_pace"]["runs_out_at"] = stopped_by
-        if cycle_seconds < max(limits["using the skills"], limits["cooldowns"]):
-            out["at_your_pace"]["too_fast"] = "The skills cannot be used that quickly. See seconds and cooldown_s."
+            pace["full_rounds_before_empty_at_most" if unverified else "full_rounds_before_empty"] = rounds
+            if not unverified:
+                pace["runs_out_at"] = stopped_by
+        if cycle_seconds < limits["cooldowns"] or (cycle_seconds < fastest and basis["using the skills"] != "unverified"):
+            pace["too_fast"] = "The skills cannot be used that quickly. See seconds and cooldown_s."
+        elif basis["using the skills"] != "measured":
+            pace["pace_unverified"] = ("How long the steps take is a lower bound or not verified, so this pace is not confirmed "
+                                       "possible. See seconds_basis on the steps.")
+        if unverified:
+            pace["mana_unverified"] = (f"Leaves out the unmeasured cost of {', '.join(unverified)}: spending is a lower bound, so "
+                                       "mana left over and whether the pace is sustainable are not known.")
+        out["at_your_pace"] = pace
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out

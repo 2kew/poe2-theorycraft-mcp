@@ -24,7 +24,14 @@ from typing import Any
 from poe2_mcp import build_review, damage_coverage, privacy
 from poe2_mcp.condition_checks import CYCLE_SKILLS, measure_curses, measure_setup, recorded_cycle_rate
 from poe2_mcp.config import DATA_DIR, DATAMINE_DIR, DB_PATH, GUIDES_DIR, USER_POB2_BUILDS_DIR, ensure_directories
-from poe2_mcp.feel_audit import audit_build_feel, resolve_stage_type
+from poe2_mcp.feel_audit import (
+    _grade_from_score,
+    _mana_unmeasured_text,
+    audit_build_feel,
+    resolve_stage_type,
+    sustained_dps_estimate,
+    unmeasured_mana_skill,
+)
 from poe2_mcp.guide_preflight import (
     BLOCKING_CODES,
     WORTH_FIXING,
@@ -36,13 +43,22 @@ from poe2_mcp.guide_preflight import (
     check_authored_fields,
     finding,
     compare_with_rules,
+    CONFIDENCE_LABELS,
     damage_range,
     figure_range,
+    gap_range,
     is_valid_dps,
     kept_on_purpose,
+    main_dps,
+    measured_dps,
     parse_guide_spec,
+    profile_confidence,
     run_preflight,
+    unmeasured_mana_claims,
+    unverified_mana_mark,
 )
+# Bound at import, so the scorecard counts buttons with the same rule as the comfort check.
+from poe2_mcp.rotation_validation import _names_pattern, rotation_presses
 from poe2_mcp.guide_schema import (
     BuildGuideSpec,
     decode_guide_share_code,
@@ -806,7 +822,350 @@ def _compact_stage_for_ui(st: Any) -> dict[str, Any]:
             "defense": ls.get("defense") or {},
             **({"setup_check": ls["setup_check"]} if ls.get("setup_check") else {}),
         }
+    live = getattr(st, "live_stats", None)
+    for key, profile in (d.get("damage_profiles") or {}).items():
+        if isinstance(profile, dict):
+            profile["confidence"] = profile_confidence(profile, live)
+            skill, stale = unmeasured_mana_claims(profile, live)
+            if stale:  # shown beside the author's words, which are kept as written
+                profile["unverified_mana"], profile["mana_note"] = stale, unverified_mana_mark(skill)
+    if d.get("feel_audit"):
+        d["feel_audit"] = confident_audit(d["feel_audit"], st)
     return d
+
+
+_AGAINST = {"None": " against normal monsters", "Boss": " against a map boss", "Pinnacle": " against a pinnacle boss", "Uber": " against an uber boss"}
+_GRADES = ("D", "C", "B", "A", "S", "S+")
+# Weights of the overall score in feel_audit.audit_build_feel (read here, never changed here).
+_SCORE_WEIGHTS = {"clear_speed": 0.22, "bossing": 0.20, "survivability": 0.24, "button_comfort": 0.12, "sustain": 0.12,
+                  "swap_smoothness": 0.10}
+_UNMEASURED_SUSTAIN_CAP = 6.8
+_ROTATION_WHAT = {
+    "estimate": "an estimate, not measured",
+    "unverified": "not verified: it is credited to a tool, but no PoB2 number saved with this stage matches it",
+    "unknown": "not explained: its method does not say how it was obtained",
+}
+_ROTATION_LABELS = {"estimate": "Estimated rotation DPS (not measured)", "unverified": "Rotation DPS (not verified against PoB2)",
+                    "unknown": "Rotation DPS (basis not stated)"}
+
+
+def _number_or(value: Any, default: float | None) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def _regrade(audit: dict[str, Any], scores: dict[str, Any], gates: list[dict[str, Any]], overall: float) -> str:
+    """The letter for a lowered score, with feel_audit's caps; never better than the saved letter."""
+    graded = min(overall, 7.3) if any((_number_or((v or {}).get("score"), 10.0) or 0.0) < 5.0 for v in scores.values()) else overall
+    if any(g.get("status") == "FAIL" and g.get("category") in ("Mana Sustain", "Life Sustain", "Fragile") for g in gates):
+        graded = min(graded, 6.1)
+    letter = _grade_from_score(graded, sum(1 for g in gates if g.get("status") == "FAIL"))
+    old = str(audit.get("grade") or "")
+    return min((letter, old), key=_GRADES.index) if old in _GRADES else letter
+
+
+def _rescored(audit: dict[str, Any], scores: dict[str, Any], gates: list[dict[str, Any]]) -> dict[str, Any]:
+    """overall_score and grade after a correction lowered component scores.
+
+    When the saved overall is feel_audit's weighted sum of the six saved scores, the overall is summed again from the
+    corrected scores before rounding (5.2, 6.8, 4.5, 6.5, 6.8, 9.4 give 6.12, so 6.1 and C, not the saved 6.4 minus a
+    rounded change). Otherwise the weighted change is taken off the saved overall. Never higher than saved."""
+    old_overall = _number_or(audit.get("overall_score"), None)
+    if old_overall is None:
+        return {}
+    old_scores = audit.get("scores") or {}
+
+    def score(d: dict[str, Any], k: str) -> float | None:
+        return _number_or((d.get(k) or {}).get("score") if isinstance(d.get(k), dict) else None, None)
+
+    olds = {k: score(old_scores, k) for k in _SCORE_WEIGHTS}
+    news = {k: score(scores, k) for k in _SCORE_WEIGHTS}
+    if all(v is not None for v in (*olds.values(), *news.values())) and abs(
+            sum(w * olds[k] for k, w in _SCORE_WEIGHTS.items()) - old_overall) <= 0.051:
+        overall = round(sum(w * news[k] for k, w in _SCORE_WEIGHTS.items()), 1)
+    else:
+        changed = [k for k in _SCORE_WEIGHTS if olds[k] is not None and news[k] is not None]
+        overall = round(old_overall - sum(_SCORE_WEIGHTS[k] * (olds[k] - news[k]) for k in changed), 1)
+    overall = min(overall, old_overall)
+    return {"overall_score": overall, "grade": _regrade(audit, scores, gates, overall)}
+
+
+def _verdict_after(audit: dict[str, Any], gates: list[dict[str, Any]]) -> str | None:
+    """The saved verdict, unless a correction turned a check into a FAIL that the verdict does not name."""
+    from poe2_mcp.feel_audit import _GATE_NAMES, STAGE_NAMES
+
+    before = {g.get("category") for g in audit.get("gates") or [] if g.get("status") == "FAIL"}
+    after = [g.get("category") for g in gates if g.get("status") == "FAIL"]
+    if set(after) <= before:
+        return audit.get("verdict")
+    place = STAGE_NAMES.get(str(audit.get("stage_type")), str(audit.get("stage_type") or "this content"))
+    broken = list(dict.fromkeys(_GATE_NAMES.get(c, c) for c in after))
+    return f"Risky for {place}. Below the safe minimum: {', '.join(broken)}."
+
+
+def unmeasured_mana_audit(audit: dict[str, Any] | None, st: Any) -> dict[str, Any]:
+    """A saved scorecard from before PoB2's 0 mana for a crossbow shot was known to be unmeasured.
+
+    It said mana keeps the skill up and gave sustain full credit. Its Resource check, sustain score and note,
+    and any passing mana or combat-loop check are replaced with what feel_audit now says for the same stats
+    (feel_audit.unmeasured_mana_skill), so the page never shows the old success. A fresh scorecard is unchanged.
+    """
+    if not audit or not isinstance(audit.get("dps"), dict):
+        return audit or {}
+    live = getattr(st, "live_stats", None) or {}
+    offense, defense = live.get("offense") or {}, live.get("defense") or {}
+    dps = audit["dps"]
+    unpaid = unmeasured_mana_skill(offense, dps.get("skill"))
+    if not unpaid or offense.get("minion") or offense.get("main_skill_name") in CYCLE_SKILLS:
+        return audit
+    scores = dict(audit.get("scores") or {})
+    sustain = dict(scores.get("sustain") or {})
+    if (dps.get("sustained") or {}).get("mana_cost_measured") is False and sustain.get("mana_cost_measured") is False:
+        return audit
+    metric = str(dps.get("metric") or "combined_dps")
+    if metric != "total_dot_dps":
+        level = float((live.get("character") or {}).get("level") or 90)
+        rate = dps.get("raw_dps") if is_valid_dps(dps.get("raw_dps")) else dps.get("value")
+        fresh = sustained_dps_estimate(offense, defense, float(rate) if is_valid_dps(rate) else 0.0, metric, level, skill=unpaid)
+        dps = {**dps, "sustained_dps": None, "sustained_summary": fresh.get("summary"), "sustained_assumptions": [],
+               "sustained": {"mana_cost_measured": False}}
+    note = str(sustain.get("note") or "")
+    spirit = re.search(r"(-?\d+) Spirit left", note)
+    spirit_left = spirit.group(1) if spirit else f"{float(defense.get('spirit_unreserved') or 0):.0f}"
+    back = re.search(r"Mana: (\d+) back per second", note)
+    mana_back = back.group(1) if back else f"{float(defense.get('mana_regen') or 0) + float(defense.get('mana_leech_rate') or 0):.0f}"
+    old_score = float(sustain.get("score") or 0)
+    new_score = min(old_score, _UNMEASURED_SUSTAIN_CAP)
+    scores["sustain"] = {**sustain, "score": new_score, "mana_cost_measured": False,
+                         "note": f"{spirit_left} Spirit left. Mana: {mana_back} back per second; the cost of {unpaid} is not measured by PoB2, so its mana use is unknown"}
+    gates = [g for g in audit.get("gates") or []
+             if not (g.get("status") == "PASS" and g.get("category") in ("Mana Sustain", "Combat Loop", "Cycle Sustain"))]
+    message = f"{_mana_unmeasured_text(unpaid)}, so whether mana keeps up is unknown."
+    fix = f"Measure what one {unpaid} costs in game or over the rotation before calling its mana sustainable."
+    if not any(g.get("message") == message for g in gates):
+        gates.append({"status": "WARN", "category": "Mana Sustain", "message": message, "fix": fix})
+    remediation = list(audit.get("remediation") or [])
+    if fix not in remediation:
+        remediation.append(fix)
+    out = {**audit, "dps": dps, "scores": scores, "gates": gates, "remediation": remediation}
+    if new_score < old_score:
+        out.update(_rescored(audit, scores, gates))
+    return out
+
+
+def _capped_bossing(audit: dict[str, Any], st: Any, value: float) -> dict[str, Any]:
+    """A saved scorecard graded on more damage than PoB2 measured, graded again on what PoB2 measured (`value`,
+    0 when nothing was measured): its bossing score, its DPS check, then the overall score and grade."""
+    from poe2_mcp.feel_audit import STAGE_NAMES, STAGE_TARGETS, _clamp, _log_curve
+
+    dps = {**audit["dps"], "graded_value": round(value, 1), "graded_on": "measured" if value > 0 else "unmeasured"}
+    kind = audit.get("stage_type")
+    if kind not in STAGE_TARGETS:
+        try:
+            kind = resolve_stage_type(getattr(st, "stage_type", None) or "endgame",
+                                      ((getattr(st, "live_stats", None) or {}).get("character") or {}).get("level"))
+        except ValueError:
+            kind = None
+    scores = dict(audit.get("scores") or {})
+    boss = dict(scores.get("bossing") or {})
+    old = _number_or(boss.get("score"), None)
+    if kind not in STAGE_TARGETS or old is None:
+        return {**audit, "dps": dps}
+    tgt = STAGE_TARGETS[kind]
+    ramp = re.search(r"reached after ([\d.]+)\s*s", str(boss.get("note") or ""))
+    penalty = max(0.0, (float(ramp.group(1)) - 1.5) * 0.8) if ramp else 0.0
+    boss["score"] = min(old, _clamp(_log_curve(value, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"]) - penalty))
+    scores["bossing"] = boss
+    place = STAGE_NAMES.get(kind, kind)
+    shown = f"{value:,.0f} DPS measured by PoB2" if value > 0 else "No measured damage"
+    if value < tgt["dps_floor"]:
+        gate = {"status": "FAIL", "category": "DPS", "message": f"{shown} is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."}
+    elif value < tgt["dps_good"]:
+        gate = {"status": "WARN", "category": "DPS", "message": f"{shown} is enough for {place}, but fights are slow below {tgt['dps_good']:,.0f}."}
+    else:
+        gate = {"status": "PASS", "category": "DPS", "message": f"{shown} is comfortable for {place} ({tgt['dps_good']:,.0f} or more)."}
+    old_gates = list(audit.get("gates") or [])
+    at = next((i for i, g in enumerate(old_gates) if g.get("category") == "DPS"), 0)
+    gates = [g for g in old_gates if g.get("category") != "DPS"]
+    gates.insert(min(at, len(gates)), gate)
+    remediation = [r for r in audit.get("remediation") or []
+                   if r not in {g.get("fix") or g.get("message") for g in old_gates if g.get("category") == "DPS"}]
+    if gate["status"] != "PASS":
+        remediation.append(gate["message"])
+    out = {**audit, "dps": dps, "scores": scores, "gates": gates, "remediation": remediation}
+    out.update(_rescored(audit, scores, gates))
+    out["verdict"] = _verdict_after(audit, gates)
+    return out
+
+
+def confident_audit(audit: dict[str, Any] | None, st: Any) -> dict[str, Any]:
+    """The scorecard with its damage labeled by how it was obtained, and never graded on more than was measured.
+
+    A rotation figure that is not measured or recorded (profile_confidence) is shown as what it is, and the note
+    names the measured figure the grade uses, so a capped grade is never read as proof of the larger number. A
+    saved scorecard that graded such a figure above PoB2's measurement is graded again on the measurement
+    (_capped_bossing), and one that took an unmeasured 0 mana cost as free is corrected first
+    (unmeasured_mana_audit). The result is the same however often it is applied, and the input is not edited.
+    """
+    if not audit or not isinstance(audit.get("dps"), dict):
+        return audit or {}
+    audit = unmeasured_mana_audit(audit, st)
+    dps = audit["dps"]
+    live = getattr(st, "live_stats", None)
+    rotation = (getattr(st, "damage_profiles", None) or {}).get("rotation") or {}
+    rotation = rotation if isinstance(rotation, dict) else {}
+    confidence = profile_confidence(rotation, live)
+    # The card may have been measured against a different boss than the saved stage.
+    raw = _number_or(dps.get("raw_dps"), None)
+    raw = raw if is_valid_dps(raw) else main_dps(live)
+    if dps.get("input_basis") != "rotation":
+        # Earlier exports could grade an authored ordinary figure even when no rotation was supplied.
+        ordinary = (getattr(st, "damage_profiles", None) or {}).get("ordinary") or {}
+        if str(dps.get("label", "")).lower().endswith("ordinary dps") and profile_confidence(ordinary, live) != "recorded":
+            measured = raw or 0.0
+            if _number_or(dps.get("graded_value", dps.get("value")), 0.0) > measured * 1.01:
+                capped = _capped_bossing(audit, st, measured)
+                note = f"Graded on {measured:,.0f} DPS measured by PoB2." if measured else "No measured damage to grade."
+                scores = capped.get("scores") or {}
+                if scores.get("bossing"):
+                    capped["scores"] = {**scores, "bossing": {**scores["bossing"], "note": note}}
+                capped["dps"] = {**capped["dps"], "value": measured, "sustained_dps": None,
+                                 "sustained_summary": "The original ordinary damage figure could not be verified."}
+                return capped
+        return audit
+    graded = _number_or(dps.get("graded_value", dps.get("value")), None)
+    graded = graded if is_valid_dps(graded) else 0.0
+    if confidence in ("measured", "recorded"):
+        # A measured rotation is PoB2's main-skill number; Full DPS (other skills added up) is never graded.
+        if confidence == "measured" and graded > (raw or 0.0) * 1.001:
+            audit = _capped_bossing(audit, st, raw or 0.0)
+        return audit if audit["dps"].get("confidence") == confidence else {**audit, "dps": {**audit["dps"], "confidence": confidence}}
+    estimate = float(rotation["dps"]) if is_valid_dps(rotation.get("dps")) else _number_or(dps.get("value"), None)
+    if not is_valid_dps(estimate):
+        return audit
+    if graded > (raw or 0.0) * 1.001:
+        audit = _capped_bossing(audit, st, raw or 0.0)
+        graded = raw or 0.0
+    dps = audit["dps"]
+    scores = dict(audit.get("scores") or {})
+    old_note = str((scores.get("bossing") or {}).get("note") or "")
+    against = _AGAINST.get(str(dps.get("enemy")), "")
+    what = _ROTATION_WHAT[confidence]
+    if not raw:
+        note = (f"No tool measured this build's damage{against}, so it is graded as none. The {estimate:,.0f} DPS rotation "
+                f"figure is {what}, so it gives no credit.")
+        basis = "none"
+    elif graded >= estimate * 0.999:
+        kind = "estimate" if confidence == "estimate" else "figure"
+        tail = {"estimate": "It is not measured", "unverified": "It is not verified against PoB2",
+                "unknown": "Its method does not say how it was obtained"}[confidence]
+        note = f"Graded on the {estimate:,.0f} DPS rotation {kind}{against}, which is below PoB2's measurement. {tail}; PoB2 measured {raw:,.0f}."
+        basis = confidence
+    elif graded >= raw * 0.999:
+        note = f"Graded on {graded:,.0f} DPS measured by PoB2{against}. The {estimate:,.0f} DPS rotation figure is {what}, so it does not raise the grade."
+        basis = "measured"
+    else:
+        measured = f"PoB2's measured {raw:,.0f}"
+        if dps.get("graded_on") == "sustained":
+            limit = re.search(r"limited by (mana|life)", str(dps.get("sustained_summary") or ""))
+            why = f"{measured}, limited by {limit.group(1) if limit else 'resources'} over a long fight"
+        else:
+            why = f"below {measured}; the scorecard does not record why"
+        note = f"Graded on about {graded:,.0f} DPS{against}: {why}. The {estimate:,.0f} DPS rotation figure is {what}."
+        basis = "measured"
+    if ramp := re.search(r"reached after ([\d.]+)\s*s", old_note):
+        note += f" Full damage is reached after {ramp.group(1)}s."
+    if "bossing" in scores:
+        scores["bossing"] = {**scores["bossing"], "note": note}
+    labeled = {
+        **dps, "label": _ROTATION_LABELS[confidence], "confidence": confidence, "estimate_dps": estimate,
+        "measured_dps": raw, "graded_basis": basis,
+        "note": (f"The rotation figure is {what}. "
+                 + {"measured": "The grade uses the measured figure.", "none": "Nothing was measured, so the grade gives no damage credit."}
+                 .get(basis, "The grade uses it, because it is below the measured figure.")),
+    }
+    return {**audit, "dps": labeled, "scores": scores}
+
+
+def graded_rotation(rotation: dict[str, Any], live_stats: dict[str, Any] | None) -> tuple[float, str]:
+    """The rotation rate and label the scorecard may grade.
+
+    Only a recorded rotation, or a measured one (one of PoB2's own numbers for the main skill), is graded as it is.
+    Anything else (an estimate, a figure credited to a tool that the stats do not hold, or one of unstated basis) is
+    never graded above the main skill's damage PoB2 measured (feel_audit.select_dps_metric, so hit or damage over time
+    when there is no Combined DPS, never Full DPS), and is graded as 0 when PoB2 measured nothing, so a theoretical
+    figure cannot buy a better grade. A measured Full DPS is held to the main skill's number too."""
+    rate, label = float(rotation["dps"]), "DPS over the whole rotation"
+    confidence = profile_confidence(rotation, live_stats)
+    if confidence == "recorded":
+        return rate, label
+    measured = main_dps(live_stats) or 0.0
+    if confidence != "measured":
+        return min(rate, measured), _ROTATION_LABELS[confidence][0].lower() + _ROTATION_LABELS[confidence][1:]
+    return (min(rate, measured) if rate > measured * 1.01 else rate), label
+
+
+def _audit_stage(spec: Any, audit: dict[str, Any]) -> Any:
+    """The stage a guide-wide scorecard was copied from.
+
+    The same audit first; then the stage whose own audit graded the same numbers at the same stage type; then the
+    stage whose rotation figure the audit graded; then the last stage of that stage type; else the last stage."""
+    stages = list(getattr(spec, "stages", None) or [])
+    if not stages or not isinstance(audit, dict):
+        return stages[-1] if stages else None
+    for st in reversed(stages):
+        if st.feel_audit and (st.feel_audit is audit or st.feel_audit == audit):
+            return st
+    dps, kind = audit.get("dps") or {}, audit.get("stage_type")
+
+    def same(st: Any) -> bool:
+        theirs = (st.feel_audit or {}).get("dps") or {}
+        return bool(theirs) and (st.feel_audit or {}).get("stage_type") == kind and all(
+            theirs.get(k) == dps.get(k) for k in ("value", "raw_dps", "skill"))
+
+    def graded_rotation_of(st: Any) -> bool:
+        rot = (st.damage_profiles or {}).get("rotation") or {}
+        value = dps.get("estimate_dps", dps.get("value"))
+        return is_valid_dps(rot.get("dps")) and is_valid_dps(value) and abs(float(rot["dps"]) - float(value)) <= float(value) * 0.001
+
+    for test in (same, graded_rotation_of, lambda st: bool(kind) and st.stage_type == kind):
+        if found := next((st for st in reversed(stages) if test(st)), None):
+            return found
+    return stages[-1]
+
+
+def guide_scorecard(spec: Any) -> dict[str, Any]:
+    """The guide-wide scorecard every output shows: the saved one (else the last stage's), corrected for the stage
+    it came from (confident_audit). Pages, Markdown, the guide list and imports all read it from here."""
+    stages = list(getattr(spec, "stages", None) or [])
+    sc = getattr(spec, "scorecard", None) or (stages[-1].feel_audit if stages else {})
+    return confident_audit(sc, _audit_stage(spec, sc)) if sc else (sc or {})
+
+
+def damage_confidence_note(spec: Any) -> str:
+    """One plain sentence per stage whose damage figure is not measured and larger than what PoB2 measured."""
+    parts = []
+    for st in getattr(spec, "stages", None) or []:
+        measured = measured_dps(st)
+        for key in DAMAGE_PROFILE_KEYS:
+            p = (st.damage_profiles or {}).get(key) or {}
+            p = p if isinstance(p, dict) else {}
+            confidence = profile_confidence(p, st.live_stats)
+            if confidence in ("measured", "recorded") or not is_valid_dps(p.get("dps")):
+                continue
+            if measured and p["dps"] <= measured * 1.05:
+                continue
+            base = f"PoB2 measured {measured:,.0f} DPS" if measured else "No tool measured its damage"
+            what = {"estimate": "an estimate; PoB2 does not measure it and nobody has recorded it in game",
+                    "unverified": "credited to a tool, but no PoB2 number saved with this stage matches it"}.get(
+                        confidence, "not explained: its method does not say how it was measured")
+            graded = ((confident_audit(st.feel_audit, st) or {}).get("dps") or {}).get("graded_basis") if key == "rotation" else None
+            parts.append(f"{st.label}: {base}. The {p['dps']:,.0f} DPS {key} figure is {what}."
+                         + {"measured": " Its scorecard grades the measured figure.", "none": " Its scorecard gives it no damage credit.",
+                            "estimate": " Its scorecard grade uses this estimate.", "unverified": " Its scorecard grade uses this figure.",
+                            "unknown": " Its scorecard grade uses this figure."}.get(graded, ""))
+    if parts:
+        parts.append("Any larger damage number in the text is also unmeasured.")
+    return " ".join(parts)
 
 
 _THEME_CSS = """:root {
@@ -4483,13 +4842,23 @@ __EXTRA_CSS__
     const r = Array.isArray(v) ? v : [v, v];
     return r.length === 2 && r.every(hasDps) && r[0] <= r[1] ? r : null;
   }
+  // What a mechanic adds may start at 0: "nothing if the explosion misses".
+  function gapRange(v) {
+    const r = Array.isArray(v) ? v : [v, v];
+    return r.length === 2 && r.every(n => typeof n === "number" && isFinite(n) && n >= 0) && r[0] <= r[1] && r[1] > 0 ? r : null;
+  }
   function fmtRange(v) {
-    const r = dmgRange(v);
+    const r = gapRange(v);
     const show = n => n < 10 ? String(Number(n.toPrecision(2))) : fmtNum(n);
     return !r ? "" : show(r[0]) === show(r[1]) ? show(r[0]) : show(r[0]) + " to " + show(r[1]);
   }
   const DMG_KEYS = [["ordinary", "Ordinary"], ["buffed", "Buffed"], ["rotation", "Rotation"]];
+  const CONFIDENCE_TAGS = { estimate: " (estimate, not measured)", recorded: " (recorded in game)", unverified: " (not verified against PoB2)" };
 
+  // A mana figure the author wrote from PoB2's unmeasured 0 mana: kept as written, marked as unverified.
+  function manaMark(p, text) {
+    return asList(p.unverified_mana).includes(text) ? ' <strong>[' + esc(p.mana_note || "unverified") + ']</strong>' : "";
+  }
   function getDamageProfiles(st) {
     const all = st.damage_profiles || {};
     return DMG_KEYS.filter(([k]) => all[k] && typeof all[k] === "object").map(([k, label]) => ({ label, p: all[k] }));
@@ -4505,10 +4874,11 @@ __EXTRA_CSS__
     if (!rows.length && !sustain && !mapping) return "";
     return '<div class="subpanel"><h4>Damage Estimates</h4>' + mapping + sustain + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
-      return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
+      const tag = CONFIDENCE_TAGS[p.confidence] || (p.confidence === "unknown" && (hasDps(p.dps) || dmgRange(p.total_damage)) ? " (basis not stated)" : "");
+      return '<div class="dmg-row"><strong>' + label + tag + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
-        (asList(p.assumptions).length ? '<div class="dmg-meta">Assumes: ' + esc(asList(p.assumptions).join("; ")) + '</div>' : '') +
-        (p.method ? '<div class="dmg-meta">Method: ' + esc(p.method) + '</div>' : '') + '</div>';
+        (asList(p.assumptions).length ? '<div class="dmg-meta">Assumes: ' + asList(p.assumptions).map(a => esc(a) + manaMark(p, a)).join("; ") + '</div>' : '') +
+        (p.method ? '<div class="dmg-meta">Method: ' + esc(p.method) + manaMark(p, p.method) + '</div>' : '') + '</div>';
     }).join("") + '</div>';
   }
 
@@ -4526,7 +4896,7 @@ __EXTRA_CSS__
     if (!rows.length) return "";
     // The counted/not counted line comes from the checked fields, so the text next to it cannot contradict it unnoticed.
     const figures = st.damage_profiles || {};
-    const figureOf = g => dmgRange(g.adds) && DMG_KEYS.find(([k]) => k === g.counted_in && figures[k] && (hasDps(figures[k].dps) || dmgRange(figures[k].total_damage)));
+    const figureOf = g => gapRange(g.adds) && DMG_KEYS.find(([k]) => k === g.counted_in && figures[k] && (hasDps(figures[k].dps) || dmgRange(figures[k].total_damage)));
     const list = (title, some) => !some.length ? "" : '<div class="dmg-row"><strong>' + title + '</strong></div>' + some.map(g => {
       const figure = figureOf(g);
       return '<div class="dmg-row"><strong>' + esc(g.mechanic) + '</strong>: ' + esc(g.effect) + '<div class="dmg-meta">' +
@@ -5499,7 +5869,8 @@ __EXTRA_CSS__
 def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = False) -> str:
     """Render a self-contained Maxroll-style interactive guide + passive tree HTML page."""
     agent_snippet = format_agent_share_snippet(spec, share_code)
-    scorecard = spec.scorecard or (spec.stages[-1].feel_audit if spec.stages else {})
+    scorecard = guide_scorecard(spec)
+    confidence_note = damage_confidence_note(spec)
 
     cls_slug = re.sub(r"[^a-z]+", "", (spec.base_class or "").lower())
     asset_base = (
@@ -5619,7 +5990,9 @@ def render_guide_html(spec: BuildGuideSpec, share_code: str, embed_mode: bool = 
         "__BUDGET_HTML__": f'<span class="badge">Cost: {html.escape(budget_label(spec.budget))}</span>' if spec.budget else "",
         "__PIVOT_BADGE__": pivot_badge,
         "__TAGS_HTML__": tags_html,
-        "__OVERVIEW_ESC__": html.escape(spec.overview),
+        "__OVERVIEW_ESC__": html.escape(spec.overview) + (
+            '</p><p class="damage-confidence" style="margin:0 0 10px 0;font-size:12.5px;color:var(--warning, #e6a23c);">'
+            f"<strong>Damage confidence:</strong> {html.escape(confidence_note)}" if confidence_note else ""),
         "__MECH_LI__": mech_li,
         "__PROS_LI__": pros_li,
         "__CONS_LI__": cons_li,
@@ -5645,21 +6018,21 @@ def _md_dps(val: Any) -> str:
 
 
 def _md_range(val: Any) -> str:
-    low, high = damage_range(val) or (0, 0)
+    low, high = gap_range(val) or (0, 0)
     shown = [f"{n:.2g}" if n < 10 else f"{n:,.0f}" for n in (low, high)]
     return " to ".join(dict.fromkeys(shown))
 
 
 def _md_gap_status(gap: dict[str, Any], profiles: dict[str, Any]) -> str:
     figure = gap.get("counted_in")
-    if figure in DAMAGE_PROFILE_KEYS and figure_range(profiles.get(figure)) and damage_range(gap.get("adds")):
+    if figure in DAMAGE_PROFILE_KEYS and figure_range(profiles.get(figure)) and gap_range(gap.get("adds")):
         return f"About {_md_range(gap['adds'])} of the {figure} figure."
     return "Not in any figure."
 
 
 def _damage_markdown(st: Any) -> list[str]:
     """Labeled damage profiles, or the nonzero PoB2 metrics by name when none were authored."""
-    audit = (getattr(st, "feel_audit", None) or {}).get("dps") or {}
+    audit = (confident_audit(getattr(st, "feel_audit", None), st) or {}).get("dps") or {}
     resource = []
     if audit.get("sustained_summary"):
         resource.append("- **Resource check** " + _md_text(audit["sustained_summary"]))
@@ -5674,10 +6047,15 @@ def _damage_markdown(st: Any) -> list[str]:
             enemy = f" vs {_md_text(p['enemy'])}" if p.get("enemy") else ""
             burst = not is_valid_dps(p.get("dps")) and damage_range(p.get("total_damage"))
             amount = f"about `{_md_range(burst)}` damage per combo" if burst else _md_dps(p.get("dps"))
-            lines.append(f"  - **{key.title()}:** {amount}{f' — {what}' if what else ''}{enemy}")
-            if assumes := _md_text(p.get("assumptions")):
+            confidence = profile_confidence(p, st.live_stats)
+            tag = f" ({CONFIDENCE_LABELS[confidence]})" if confidence in ("estimate", "recorded", "unverified") or (confidence == "unknown" and amount != "not modeled") else ""
+            lines.append(f"  - **{key.title()}{tag}:** {amount}{f' — {what}' if what else ''}{enemy}")
+            skill, stale = unmeasured_mana_claims(p, st.live_stats)
+            mark = (lambda text: f" **[{unverified_mana_mark(skill)}]**" if str(text) in stale else "") if stale else (lambda text: "")
+            listed = p.get("assumptions") if isinstance(p.get("assumptions"), list) else [p.get("assumptions")]
+            if assumes := "; ".join(_md_text(a) + mark(a) for a in listed if _md_text(a)):
                 lines.append(f"    - Assumes: {assumes}")
-            lines.append(f"    - Method: {_md_text(p.get('method')) or 'not stated'}")
+            lines.append(f"    - Method: {(_md_text(p.get('method')) + mark(p.get('method'))) if _md_text(p.get('method')) else 'not stated'}")
         return lines + resource
     off = (st.live_stats or {}).get("offense", {})
     if off.get("main_skill_name") in CYCLE_SKILLS:
@@ -5730,6 +6108,23 @@ def player_note(finding: dict[str, Any]) -> str:
         return "Path of Building counts every hit of this skill on one enemy. Against a single boss part of it misses, so the damage shown is a best case."
     if finding.get("severity") == "error" or code in ("feel_audit_failed", "passive_point_budget", "partial_guide"):
         return message
+    if code == "unmeasured_headline_damage" and (m := re.search(r"claims ([\d,]+) damage, above the ([\d,]+)", message)):
+        return f"A damage number in this guide's text ({m[1]}) was not measured. Path of Building measured at most {m[2]}."
+    if code == "unmeasured_headline_damage" and (m := re.search(r"claims ([\d,]+) damage, but no tool measured", message)):
+        return f"A damage number in this guide's text ({m[1]}) was not measured. No tool measured this build's damage."
+    if code == "unmeasured_defense_claim" and (m := re.search(r"claims a max hit of ([\d,]+), but PoB2 measured at most ([\d,]+)", message)):
+        return f"The text claims a max hit of {m[1]}, but Path of Building measured {m[2]}. Plan around {m[2]}."
+    if code == "unmeasured_mechanic_claim":
+        return "Counts of Impales or charges and triggered effects in this guide's text are estimates from the game's rules. Nobody has recorded them in the game."
+    if code == "unpriced_budget_claim":
+        return "The cost described in this guide was not checked against trade prices."
+    if code == "price_claim_mismatch":
+        return "A price in this guide's text does not match its priced purchases. Treat the cost as unchecked."
+    if code == "unmeasured_mana_claim" and ".damage_profiles." in str(finding.get("path") or "") and (m := re.search(r"0 mana per use for ([^,]+),", message)):
+        return (f"A damage figure in this guide counts mana for {m[1]} that Path of Building did not measure (it reads 0). "
+                "Its mana and timing are unverified. Watch your mana in the first fights.")
+    if code == "unmeasured_mana_claim":
+        return "The text says mana keeps up, but that is an estimate: nothing measured the mana this rotation spends. Watch your mana in the first fights."
     if code == "profile_unverified" and (m := re.match(r"The (\w+) figure", message)):
         return f"The {m[1]} damage on this stage is an estimate or unknown. Nobody has measured it in the game."
     if code == "damage_gap_unanswered" and (m := re.search(r"damage \(([^)]+)\)", message)):
@@ -5803,7 +6198,8 @@ def _scorecard_text(text: Any) -> str:
 
 def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     """Render a clean Markdown build guide matching the Maxroll schema."""
-    sc = spec.scorecard or (spec.stages[-1].feel_audit if spec.stages else {})
+    sc = guide_scorecard(spec)
+    confidence_note = damage_confidence_note(spec)
     lines = [
         f"# {spec.title}",
         "",
@@ -5811,6 +6207,7 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
         "",
         spec.overview,
         "",
+        *([f"> **Damage confidence:** {confidence_note}", ""] if confidence_note else []),
         "## Feel & Playability Scorecard",
         f"- Verdict: {sc.get('verdict', '')}",
     ]
@@ -6089,22 +6486,12 @@ def audit_how_to_play(spec: BuildGuideSpec, db_path: Path | None = None) -> list
 def _rotation_buttons(spec: BuildGuideSpec, st: Any) -> int | None:
     """Distinct skills this stage presses in its busier rotation; None when no rotation names one of its skills.
 
-    Steps marked `"optional": true` (movement, situational utility) do not count as core buttons.
+    Steps marked `"optional": true` (movement, situational utility) do not count as core buttons. A step presses
+    its skill and any skill its text explicitly tells the player to press, counted as the comfort check counts
+    them (rotation_validation.step_presses), so the scorecard and the check agree.
     """
-    own = {str(g).strip().lower() for sk in st.skills for g in sk.gems[:1]}
-    htp = spec.how_to_play or {}
-    counts = []
-    for key in ("mapping", "bossing"):
-        steps = htp.get(key)
-        pressed = {
-            str(step.get("skill") or "").strip().lower()
-            for step in (steps if isinstance(steps, list) else [])
-            if isinstance(step, dict)
-            and not (step.get("optional") is True or re.search(r"\boptional", str(step.get("detail") or ""), re.I))
-            and (not (scope := _step_scope(step)) or {s.lower() for s in scope} & {st.stage_id.lower(), st.label.lower()})
-        }
-        counts.append(len(pressed & own))
-    return max(counts) or None
+    names = _names_pattern(str(g).strip() for sk in st.skills for g in sk.gems[:1])
+    return max(len(rotation_presses(spec, st, phase, names)) for phase in ("mapping", "bossing")) or None
 
 
 def _shown_stats(stats: dict[str, Any]) -> dict[str, Any]:
@@ -6238,9 +6625,10 @@ def _hydrate_guide(
             if st.live_stats.get("offense", {}).get("main_skill_name") in CYCLE_SKILLS:
                 kwargs["cycle_profile"] = rotation
             elif is_valid_dps(rotation.get("dps")):
-                kwargs["guide_dps"] = (float(rotation["dps"]), "DPS over the whole rotation")
+                kwargs["guide_dps"] = graded_rotation(rotation, st.live_stats)
             elif is_valid_dps(ordinary.get("dps")):
-                kwargs["ordinary_dps"] = float(ordinary["dps"])
+                # The same evidence cap applies even when the guide has no rotation.
+                kwargs["ordinary_dps"] = graded_rotation(ordinary, st.live_stats)[0]
             else:
                 before_curse = (st.live_stats.get("setup_check") or {}).get("without_setup")
                 if before_curse is None:
@@ -6274,13 +6662,19 @@ def _hydrate_guide(
                 stage_type = resolve_stage_type(st.stage_type, (st.live_stats.get("character") or {}).get("level"))
             except ValueError:
                 stage_type = "endgame"  # preflight reports the bad name; imports must still render
-            st.feel_audit = audit_build_feel(st.live_stats, stage_type=stage_type, **kwargs)
+            st.feel_audit = confident_audit(audit_build_feel(st.live_stats, stage_type=stage_type, **kwargs), st)
+        elif st.feel_audit:
+            # A saved scorecard is kept, but in its corrected form, so the JSON written next, the stage grades, the
+            # guide list and the page all show one grade (read-only: the source file is never rewritten here).
+            st.feel_audit = confident_audit(st.feel_audit, st)
 
     if spec.stages and (not spec.scorecard or any(st.feel_audit for st in spec.stages)):
         for st in reversed(spec.stages):
             if st.feel_audit:
                 spec.scorecard = st.feel_audit
                 break
+    if spec.scorecard:
+        spec.scorecard = guide_scorecard(spec)
     return xml_by_stage, findings
 
 
@@ -6289,7 +6683,7 @@ def _preflight_hydrated(spec: BuildGuideSpec, hydration: list[dict[str, Any]]) -
     feel = [
         finding("warning", "feel_audit_failed", f"stages[{i}].feel_audit", f"{st.label}: {gate.get('message')}")
         for i, st in enumerate(spec.stages)
-        for gate in (st.feel_audit or {}).get("gates") or []
+        for gate in confident_audit(st.feel_audit, st).get("gates") or []
         # A failed check is not a mistake, but it is the first thing a player would want fixed, as are these warnings.
         if gate.get("status") == "FAIL" or (gate.get("status") == "WARN" and gate.get("category") in WORTH_FIXING)
     ]
@@ -6704,6 +7098,7 @@ def import_guide(
             "level_range": st.level_range,
             "build_id": st.build_id,
             "grade": st.feel_audit.get("grade"),
+            "overall_score": st.feel_audit.get("overall_score"),
         }
         for st in spec.stages
     ]
@@ -6720,6 +7115,10 @@ def list_guides(guides_dir: Path | None = None) -> list[dict[str, Any]]:
             payload = json.loads(jp.read_text(encoding="utf-8"))
             spec = payload.get("spec", payload)
             sc = spec.get("scorecard", {})
+            try:
+                sc = guide_scorecard(BuildGuideSpec.model_validate(spec)) or sc  # the grade the page shows
+            except Exception:
+                pass
             items.append(
                 {
                     "slug": spec.get("slug", jp.stem),

@@ -1010,7 +1010,9 @@ class _ObjectiveClient:
             rows = []
             for n in params["candidates"]:
                 hit, poison = self.TABLE.get(n, (0.0, 0.0))
-                rows.append({"name": n, "applied": False, "delta_combined_dps": hit, "delta_poison_dps": poison, "mana_cost": 0.0})
+                # Socket-count bonuses can increase DPS even for a support the skill cannot use.
+                rows.append({"name": n, "applied": n in self.TABLE, "delta_combined_dps": hit,
+                             "delta_poison_dps": poison if n in self.TABLE else 500.0, "mana_cost": 0.0})
             return {"baseline": {}, "results": rows}
         if action == "unmapped_support_stats":
             return {"lines": []}
@@ -1023,7 +1025,7 @@ def test_support_fill_follows_chosen_objective() -> None:
     client = _ObjectiveClient()
     with db.connect_db() as conn:
         res = optimizer.optimize_supports(client, conn, "b1", objective="poison_dps", fill_slots=2)  # type: ignore[arg-type]
-    assert [r["name"] for r in res["top_supports"]] == ["Cold Attunement"]
+    assert [r["name"] for r in res["top_supports"]] == ["Cold Attunement", "Rapid Attacks I"]
     assert [r["name"] for r in res["recommended_added_links"]] == ["Cold Attunement"]
     assert client.links == [["Blade of Night", "Cold Attunement"]]
 

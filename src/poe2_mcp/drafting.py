@@ -337,20 +337,26 @@ def _support_usable(name: str, level: int) -> bool:
 
 def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, index: int, skill: str, supports: list[str], level: int) -> str | None:
     """Swap one support if that gives more damage over a whole fight."""
+    from poe2_mcp.support_review import support_effect_note
+
     stats = client.call("get_stats", build_id=build_id)["stats"]
     if not supports or not upgrades.runs_dry(stats):
         return None
     now = float(stats["offense"].get("kept_up_dps", stats["offense"].get("combined_dps")) or 0)
     tier = optimizer.resolve_support_tier_cap(None, profiles.campaign_state(level)[0] if level < 65 else None)
     removals = client.call("eval_supports", build_id=build_id, group_index=index, candidates=[], measure_removals=True)["removals"]
+    # Automatic changes cannot weigh losing charge generation, extra hits or crowd control.
+    removals = [r for r in removals if not support_effect_note(conn, r["name"])]
+    if not removals:
+        return None
     weakest = max(removals, key=lambda r: float(r.get("delta_combined_dps") or 0))
     kept = [s for s in supports if s.lower() != weakest["name"].lower()]
     options = optimizer._filter_compatible_supports(conn, [skill], {s.lower() for s in supports}, {s.lower() for s in kept}, True, None, tier)
-    lineage, blocked = optimizer._lineage_supports(conn), optimizer.load_usage_limits(conn)
+    lineage, blocked = optimizer._lineage_supports(conn), optimizer.load_conditional_supports(conn)
     exact = optimizer._exact_link_sizes(conn)
     options = [o for o in options if o not in _FLASK_SUPPORTS and not o.startswith("Lifetap") and o.lower() not in lineage and o.lower() not in blocked and o.lower() not in exact]
     rows = client.call("eval_supports", build_id=build_id, group_index=index, candidates=options, replace_index=weakest["gem_index"])["results"]
-    rows = [r for r in rows if float(r.get("delta_life_cost") or 0) < 1]  # paying with Life instead is not a solution for a player who dies
+    rows = [r for r in rows if r.get("applied", True) and float(r.get("delta_life_cost") or 0) < 1]
     if not rows:
         return None
     # The worker measures each candidate at its own speed, costs and leech rate.
@@ -984,6 +990,120 @@ def rank_main_skills(
     }
 
 
+def tree_notes(tree: dict[str, Any]) -> dict[str, Any]:
+    """What the automatic passive spending left alone and why, so a guide never claims a full tree it does not have.
+    `tree` is what gearing.spend_passive_points returned."""
+    out = {key: tree[key] for key in ("points_not_spent", "ascendancy_passives_skipped", "ascendancy_points_not_spent") if tree.get(key)}
+    # Some ascendancy points spent, some not, for another reason than dead passives (nothing in reach, no gain measured).
+    if tree.get("ascendancy_points_left") and "ascendancy_points_not_spent" not in out and not tree.get("ascendancy"):
+        out["ascendancy_points_not_spent"] = (
+            f"{tree['ascendancy_points_left']} ascendancy point(s) are still free: the automatic spending found no ascendancy "
+            "passive worth them in reach. Pick them by hand (search_passives, modify_passives) before publishing this stage."
+        )
+    return out
+
+
+def price_check(limits: dict[str, Any]) -> str | None:
+    """The reminder a stage with a total budget gets: its gear targets carry no prices. Exalted and divine totals are
+    separate budgets, so either one asks for it."""
+    if any(limits.get(key) is not None for key in ("total_exalted", "total_divines")):
+        return "Unpriced gear targets. List all purchases and quantities before claiming this fits the total budget."
+    return None
+
+
+def ascendancy_order(conn: sqlite3.Connection, stats: dict[str, Any], known: list[str]) -> list[str]:
+    """Every ascendancy notable the build has allocated, in the order they were taken where that is known.
+
+    The remembered order only covers stages drafted in this session from the same build id. A stage continued from a copy,
+    an import or a repaired build has notables nobody remembered, and one swapped out on the way is no longer allocated:
+    the build itself is the record of what is taken. Unremembered ones were taken before this stage, so they come first.
+
+    The order always follows the tree: a notable reached through another one (Perfect Crime behind Stolen Sight) comes after
+    it, and one that another notable has to unlock (Sacred Unity behind Vivid Stampede, Wild Protector and Primal Bounty)
+    comes after those, whatever the node ids or the memory say. The remembered order is kept wherever the tree allows it.
+
+    Names are the ones this character sees: an alternate ascendancy (Abyssal Lich) shares its base's nodes under other names."""
+    char = stats.get("character") or {}
+    ids = [int(n) for n in char.get("allocated_node_ids") or []]
+    if not ids:
+        return list(dict.fromkeys(known))
+    graph = db._load_passive_graph(conn)
+    asc = str(char.get("ascendancy_name") or "")
+    try:
+        keys = db._class_variant_keys(conn, str(char.get("class_name") or "") or None, asc if asc and asc != "None" else None)
+    except ValueError:
+        keys = ()
+
+    def shown(n: int) -> str:
+        own = db._class_variant(graph[n].get("variants"), keys)
+        return str((own[1].get("name") if own else None) or graph[n]["name"])
+
+    notables = [n for n in dict.fromkeys(ids) if (g := graph.get(n)) and g["ascendancy"] and g["node_type"] == "Notable"]
+    names = {n: shown(n) for n in notables}
+    rank = {name: i for i, name in enumerate(n for n in dict.fromkeys(known) if n in names.values())}
+
+    def key(n: int, steps: int = 0) -> tuple[bool, int, int, int]:
+        # Unremembered first (taken before this stage), then the remembered order, then the nearest.
+        return (names[n] in rank, rank.get(names[n], 0), steps, n)
+
+    order = _tree_order(graph, notables, set(ids), key, strict=True)
+    if len(order) < len(notables):  # the build lists no path nodes for some notable: walk the tree's own small passives
+        order = _tree_order(graph, notables, set(ids), key, strict=False)
+    for n in sorted((n for n in notables if n not in order), key=key):
+        # A notable the tree gives no way to: still after whatever has to unlock it.
+        needs = [order.index(r) for r in _unlocks(graph, n) if r in order]
+        order.insert(max(needs) + 1 if needs else len(order), n)
+    return list(dict.fromkeys(names[n] for n in order))
+
+
+def _unlocks(graph: dict[int, dict[str, Any]], node: int) -> list[int]:
+    return [int(r) for r in graph[node].get("unlock_requires") or [] if isinstance(r, (int, float))]
+
+
+def _tree_order(graph: dict[int, dict[str, Any]], notables: list[int], allocated: set[int], key: Any, strict: bool) -> list[int]:
+    """Ascendancy notables in an order they can be taken: grow from the ascendancy's start, each time taking the notable
+    `key` prefers among those reachable through allocated small passives (any small passive when not `strict`). A path
+    never runs through a notable that is not taken yet: that one has to be taken first. A notable another one has to unlock
+    first waits until that one is taken, when the build has it; one the build lacks cannot be ordered and is not waited for."""
+    ascs = {graph[n]["ascendancy"] for n in notables}
+    region = {i for i, g in graph.items() if g["node_type"] == "AscendClassStart" and g["ascendancy"] in ascs}
+    left, out = set(notables), []
+    wanted = set(notables)
+    while left:
+        parent: dict[int, int | None] = {r: None for r in region}
+        queue, found = list(region), {}
+        while queue:
+            nxt = []
+            for cur in queue:
+                for nb in graph[cur]["neighbors"]:
+                    nb = int(nb)
+                    g = graph.get(nb)
+                    if nb in parent or not g or g["ascendancy"] != graph[cur]["ascendancy"]:
+                        continue
+                    if nb in left:
+                        parent[nb] = cur
+                        found[nb] = None
+                    elif g["node_type"] == "Normal" and (nb in allocated or not strict):
+                        parent[nb] = cur
+                        nxt.append(nb)
+            queue = nxt
+        found = {n: None for n in found if not any(r in wanted and r not in out for r in _unlocks(graph, n))}
+        if not found:
+            break
+        paths = {}
+        for n in found:
+            path, cur = [], n
+            while cur is not None and cur not in region:
+                path.append(cur)
+                cur = parent[cur]
+            paths[n] = path
+        pick = min(paths, key=lambda n: key(n, len(paths[n])))
+        out.append(pick)
+        region |= set(paths[pick])
+        left.discard(pick)
+    return out
+
+
 def _ascendancies(conn: sqlite3.Connection, class_name: str) -> list[str]:
     row = conn.execute("SELECT ascendancies_json FROM classes WHERE LOWER(name) = ?", (class_name.strip().lower(),)).fetchone()
     return [a["name"] for a in json.loads(row["ascendancies_json"])] if row else []
@@ -1224,7 +1344,7 @@ def draft_stage(
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
     granted = _granted_skills(conn, stats, [skill["name"], *[a["skill"] for a in auras]])
     first_level = min(level, previous + 1) if previous else 1
-    order = [*_ASCENDANCY_ORDER.get(from_build_id or "", []), *[t["passive"] for t in tree["taken_in_order"] if t.get("ascendancy")]]
+    order = ascendancy_order(conn, stats, [*_ASCENDANCY_ORDER.get(from_build_id or "", []), *[t["passive"] for t in tree["taken_in_order"] if t.get("ascendancy")]])
     _ASCENDANCY_ORDER[build_id] = order
     guide_stage = _guide_stage(stats, build_id, stage, _level_range(previous, level, stage), gear, tree["taken_in_order"], unanswered, granted, supports, auras, order)
     if anoint:
@@ -1284,6 +1404,7 @@ def draft_stage(
     }
     if skill.get("setup_requirement"):
         out["setup_requirement"] = skill["setup_requirement"]
+    out.update(tree_notes(tree))
     if safer:
         out["defensive_swap"] = safer["comparison"]
     if notes:
@@ -1295,8 +1416,8 @@ def draft_stage(
         if spirit_limit is not None:
             out["measured"]["spirit_available_on_gear_and_tree"] = stats["defense"].get("spirit")
             out["measured"]["spirit_limit"] = spirit_limit
-        if limits.get("total_exalted") is not None:
-            out["price_check"] = "Unpriced gear targets. List all purchases and quantities before claiming this fits the total budget."
+        if check := price_check(limits):
+            out["price_check"] = check
         findings = out["limit_findings"] = check_limits(limits, None, stats, conn=conn)
         out["not_good_yet"].extend(f["message"] for f in findings if f["severity"] == "error")
     if need_button:
@@ -1311,6 +1432,10 @@ def draft_stage(
         }
     if factors:
         out["discovery_factors"] = factors
+        out["discovery_factors_note"] = (
+            "This build already has these factors. Testing them again on it measures nothing: draft the same stage without "
+            "discovery_factors as the baseline and compare, or test only other changes on this build."
+        )
     if previous:
         def loadout(snapshot):
             return {g["name"] for group in snapshot.get("skills", []) if not group.get("granted")

@@ -257,6 +257,19 @@ def _self_state(clause: str, m: re.Match[str]) -> bool:
     return bool(re.search(r"\byou(?:r)?\s+(?:\w+\s+){0,2}(?:to\s+)?(?:accumulate|are|become|be|take|have been)\s+(?:\w+\s+){0,2}$", clause[: m.start()], re.I))
 
 
+# "Impales inflicted are Spectral": the state the skill makes becomes another kind of it, with rules of its own.
+_VARIANT_RE = re.compile(r"\b([A-Za-z]+?)s?\s+(?:you\s+)?inflict(?:ed)?\s+are\s+([A-Z][a-z]+)\b")
+
+
+def _variant(text: str) -> tuple[str, str] | None:
+    """(state, variant word) when the line turns a state into a variant the game defines, such as Spectral Impale."""
+    m = _VARIANT_RE.search(text)
+    if not m:
+        return None
+    state = next((s for s, p in STATES.items() if p.fullmatch(m.group(1)) or p.fullmatch(m.group(1) + "s")), None)
+    return (state, m.group(2)) if state else None
+
+
 def analyze_line(text: str) -> dict[str, Any]:
     """Inputs (conditions and consumed states), outputs (states the line creates), modified states and the rest of one line."""
     inputs: set[str] = set()
@@ -318,6 +331,7 @@ def analyze_line(text: str) -> dict[str, Any]:
         "offense": bool(_OFFENSE_RE.search(text)) and not _DEFENSE_RE.search(text),
         "downside": bool(_DOWNSIDE_RE.search(text)) and not (_OFFENSE_RE.search(text) and not _DOWNSIDE_RE.search(_OFFENSE_RE.search(text).group(0))),
         "trigger_skill": (m.group(1).strip() if (m := re.search(r"\btrigger(?:s)? (?:level \d+ )?([A-Z][\w' ]+?)(?: Skill)?(?: on| when| every| per|,|\.|$)", text)) else None),
+        "variant": _variant(text),
     }
 
 
@@ -830,6 +844,10 @@ def _single_step(ctx: _Context, prof: dict[str, Any]) -> list[_Cand]:
         for line in ctx.lines_of(key):
             if not ctx.line_ok(line, prof):
                 continue
+            variant = line.get("variant")
+            if variant and variant[0] in prof["produces"] and _variant_rule(*variant):
+                by_entity[key].append(("transforms", variant[0], line))
+                continue  # the line changes what the state does: no damage words needed, the game's definition says what it adds
             unmet = _unmet(line, produced)
             if unmet - set(prof["consumes"]):
                 continue  # a condition the skill never meets ("when you kill a Bleeding Enemy" for a skill that cannot Bleed)
@@ -852,7 +870,7 @@ def _single_step(ctx: _Context, prof: dict[str, Any]) -> list[_Cand]:
                 by_entity[key].append(("swap", "weapon_set", line))
             if line["trigger_skill"] and line["inputs"] & produced:
                 by_entity[key].append(("triggers", sorted(line["inputs"] & produced, key=lambda x: (x in ("hit", "kill"), x))[0], line))
-    order = {"triggers": 0, "converts": 1, "feeds": 2, "uses": 3, "swap": 4, "scales": 5, "names": 6, "weapon": 7}
+    order = {"triggers": 0, "transforms": 1, "converts": 1, "feeds": 2, "uses": 3, "swap": 4, "scales": 5, "names": 6, "weapon": 7}
     for key, links in by_entity.items():
         e = ctx.pool["entities"][key]
         links.sort(key=lambda x: (order[x[0]], not re.search(r"damage|speed|critical|penetrat", x[2]["text"], re.I), -idf.get(x[1], 0.5)))
@@ -867,7 +885,9 @@ def _single_step(ctx: _Context, prof: dict[str, Any]) -> list[_Cand]:
         mods = sorted({s for r, s, _ in links if r == "scales"} | {m for l in ev_lines for m in _targets(l)})
         conditions = [_condition(s) for s in uses if s not in ("hit", "kill")]
         explicit = all(_explicit(prof, s) for s in uses) if uses else True
-        if rel == "uses" or rel == "triggers":
+        if rel == "transforms":
+            cand = _transform(ctx, prof, key, name, state, line, evidence, rb)
+        elif rel == "uses" or rel == "triggers":
             ev_prod = [_prod_ev(prof, s) for s in uses[:2]]
             family = "trigger" if rel == "triggers" else (
                 "ailment" if state in AILMENTS else "stacking" if state in STACKABLE else "conditional")  # fmt: skip
@@ -920,6 +940,40 @@ def _single_step(ctx: _Context, prof: dict[str, Any]) -> list[_Cand]:
             cand["family"] = "overlooked_unique"
         out.append(cand)
     return out
+
+
+def _variant_rule(state: str, word: str) -> dict[str, Any] | None:
+    """The game's own definition of a state variant ("Spectral Impale"), or None when the game does not define it."""
+    try:
+        from poe2_mcp import keywords
+
+        row = keywords.lookup(f"{word} {_label(state)}") or keywords.lookup(f"{word}{state}")
+    except Exception:  # noqa: BLE001 - the definitions are optional evidence
+        return None
+    return row if row and str(row.get("term", "")).lower().startswith(word.lower()) else None
+
+
+def _transform(ctx: _Context, prof: dict[str, Any], key: str, name: str, state: str, line: dict[str, Any],
+               evidence: list[dict[str, Any]], rb: list[str]) -> _Cand:
+    """A passive or item that turns the skill's own state into a variant: the variant's definition is the evidence, never
+    a damage estimate. PoB2 does not model such variants, so the concept is tested in play."""
+    word = line["variant"][1]
+    rule = _variant_rule(state, word) or {}
+    term = str(rule.get("term") or f"{word} {_label(state)}")
+    more = [_evidence(ctx, l) for l in ctx.lines_of(key) if l is not line and state in l["inputs"]]
+    keyword = {"source": f"keyword:{term.replace(' ', '')}", "name": term, "kind": "keyword", "text": str(rule.get("definition") or "")}
+    needs: list[str] = []
+    if state == "impale":
+        # Always required, whatever the keyword text reads today: a skill that can Impale does not Extract its own Impales,
+        # and only Attack Hits Extract. Without this the concept would promise Extraction the build never makes.
+        needs.append(f"Impales are Extracted only by Attack Hits that cannot inflict Impale themselves: {prof['name']} needs a second skill, an Attack that does not Impale, to Extract them"
+                     if not prof.get("is_attack") else f"Hits that can inflict Impale cannot Extract it: use a second Attack that does not Impale to Extract what {prof['name']} stores")
+    hyp = (f"{prof['name']} inflicts {_label(state)}; {name} makes them {term}s, which the game defines as: {keyword['text'] or 'see the quoted line'} "
+           f"The value depends on how much each {_label(state)} stores and how often they are Extracted, which PoB2 does not count.")
+    return _make(ctx, prof, "conditional", [key], [_prod_ev(prof, state), *evidence, *more, keyword], title=f"{prof['name']} + {name}: {term}s",
+                 hypothesis=hyp, produces=[state], consumes=[state], modifies=[term.lower()], states=[state], extra_req=needs,
+                 conditions=[_condition(state)], targets=[f"damage from Extracting {term}s"], measurable=False,
+                 strength=1.2 + (0.4 if _explicit(prof, state) else 0), rule_benders=[*rb, "state_variant"])  # fmt: skip
 
 
 def _stacking(ctx: _Context, prof: dict[str, Any]) -> list[_Cand]:

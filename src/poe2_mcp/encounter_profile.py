@@ -99,18 +99,39 @@ def _check_rows(rows: list[dict[str, Any]], what: str) -> None:
         raise ValueError(f"PoB2 did not switch to {names} while reading {what}, so those numbers are not measurements of that skill.")
 
 
+CROSSBOW_COST_REASON = ("PoB2 reads 0 mana per shot because it copies the cost from the shot's Load skill, which lists none, "
+                        "while the shot's own level data lists a Mana cost, so the cost per use is not measured")
+
+
+def crossbow_cost_unmeasured(row: dict[str, Any]) -> bool:
+    """PoB2's 0 mana for this skill row is the Load skill's missing cost, not a measurement (see crossbow_mana_unknown)."""
+    from poe2_mcp.rotation_cost import crossbow_mana_unknown
+
+    name = str(row.get("measured_skill") or row.get("skill") or "")
+    return crossbow_mana_unknown(name, _num(row.get("mana_cost")) or 0.0)
+
+
 def _refuse_main(row: dict[str, Any], stats: dict[str, Any]) -> None:
     """ValueError for main skills one timed use per press cannot describe."""
     off = stats.get("offense") or {}
     skill = row.get("skill") or off.get("main_skill_name") or "The main skill"
     pulse = skill == "Resonating Shield" and row.get("channelled")
     fuel = skill == "Incinerate" and row.get("channelled") and bool(row.get("channel_fuel"))
+    per_second = any((_num(off.get(f"{pool}_cost_while_channelling")) or 0) > 0 for pool in ("mana", "life"))
+    crossbow = (_num(row.get("reload_time")) or 0) > 0
     reasons = []
+    if crossbow and not row.get("mana_cost"):
+        from poe2_mcp.rotation_cost import crossbow_skills
+
+        if not crossbow_skills([row.get("measured_skill") or skill]):
+            reasons.append("it reloads and its zero mana cost could not be verified against the local shot data")
     if off.get("minion") or row.get("minion"):
         reasons.append("its damage is dealt by minions")
+    channel_text = ("it is channelled, paying per second instead of per use" if per_second or not crossbow else
+                    "it is channelled to charge each shot before it fires, and a charged release is not verified as one timed use")
     for flag, text in (("totem", "it is used by totems"), ("trap", "it is thrown as traps"), ("mine", "it is placed as mines"),
                        ("triggered", "it is triggered by something else, not used by pressing it"),
-                       ("channelled", "it is channelled, paying per second instead of per use"),
+                       ("channelled", channel_text),
                        ("shows_average", "PoB2 shows average damage per use and the repeated damage pattern is unverified")):
         if flag == "shows_average" and skill == "Viper Strike":
             continue  # The separate hand readings and action clock are checked in _stab_parts.
@@ -134,6 +155,8 @@ def _refuse_main(row: dict[str, Any], stats: dict[str, Any]) -> None:
             reasons.append("it costs life while channelling")
     elif (_num(off.get("mana_cost_while_channelling")) or 0) > 0 or (_num(off.get("life_cost_while_channelling")) or 0) > 0:
         reasons.append("it costs mana or life per second")
+    if row.get("channelled") and crossbow_cost_unmeasured(row) and not per_second:
+        reasons.append(CROSSBOW_COST_REASON)
     if (_num(row.get("es_cost")) or _num(off.get("es_cost")) or 0) > 0:
         reasons.append("it costs energy shield, which the profile has no field for")
     if off.get("first_hit_only") and skill != "Viper Strike":
@@ -1246,6 +1269,12 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
     else:
         for r in main_rows:
             _refuse_main(r, stats)
+    unmeasured_cost = [r for r in main_rows if r.get("current", True) and crossbow_cost_unmeasured(r)]
+    if unmeasured_cost:
+        warnings.append(f"{skill}: {CROSSBOW_COST_REASON}. The forecast spends no mana on it, so every result is a best case "
+                        "for mana: mana waits and mana flask uses are lower bounds, end mana is withheld, and the kill time, "
+                        "damage and outcome assume free shots. Do not write that the build is mana positive or sustains "
+                        "from this forecast.")
     bite_group = _bite_group(groups, main_group) if with_bite else None
     curse_rows = [r for r in rows if r.get("role") == "curse"]
     manual = [r for r in curse_rows if not (groups.get(r.get("group")) or {}).get("spirit_reserved")]
@@ -1610,6 +1639,7 @@ def _measure(client: Any, work: str, enemy: str, *, with_bite: bool = False,
             **({"clock": clock} if clock else {}),
             **({"basic_attack": basic_read} if basic_read else {}),
             **({"bloodied_blade": blade} if blade else {}),
+            **({"costs_unverified": [skill]} if unmeasured_cost else {}),
             "hit": {k: parts["hit_row"].get(k) for k in ("skill", "stat_set_index", "stat_set_label", "hit_dps", "uses_per_second")},
             "debuff": {k: parts["dot_row"].get(k) for k in ("stat_set_index", "stat_set_label", "dot_dps", "duration")} if parts["dot_row"] else None,
             "curse": {k: curse_row.get(k) for k in ("skill", "group", "action_time", "curse_delay", "duration", "mana_cost")} if curse_row else None,

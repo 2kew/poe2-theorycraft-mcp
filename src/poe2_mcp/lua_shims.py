@@ -847,7 +847,25 @@ local function _tc_select_main_weapon_set()
 	if item_set.weaponSet ~= set then
 		item_set.weaponSet = set
 		build.itemsTab:PopulateSlots()
+		return true
 	end
+	return false
+end
+
+-- Every companion (and spectre) is the same skill, whose shared name PoB2 overwrites with the last minion it
+-- calculated ("Companion: {0}" becomes "Companion: Mighty Silverfist" for every companion). Name the skill after the
+-- minion this use of it summons, so the name matches the damage measured.
+local function _tc_skill_display_name(act)
+	local ge = act and act.activeEffect and act.activeEffect.grantedEffect
+	if not ge then return nil end
+	local name = tostring(ge.name or "")
+	local base = tostring(ge.baseTypeName or name)
+	local minion = act.minion and act.minion.minionData
+	if minion and minion.name then
+		if base:match("^Companion") or name:match("^Companion") then return "Companion: " .. minion.name end
+		if base:match("^Spectre") or name:match("^Spectre") then return "Spectre: " .. minion.name end
+	end
+	return name
 end
 
 local function _tc_flush()
@@ -857,6 +875,13 @@ local function _tc_flush()
 	build.modFlag = true
 	build.buildFlag = true
 	runCallback("OnFrame")
+	-- The calculation can rule the main group out of the set it was measured with (a spear skill added while the
+	-- sceptre set shows). Then the output belongs to a set the skill is not used in: measure again with its own set.
+	if _tc_select_main_weapon_set() then
+		build.modFlag = true
+		build.buildFlag = true
+		runCallback("OnFrame")
+	end
 end
 
 local function _tc_resolve_class_and_asc(class_arg, ascend_arg)
@@ -1021,7 +1046,7 @@ local function _tc_collect_stats_table()
 	if main_group and main_group.displaySkillList and main_group.displaySkillList[main_group.mainActiveSkill or 1] then
 		local act = main_group.displaySkillList[main_group.mainActiveSkill or 1]
 		local age = act.activeEffect and act.activeEffect.grantedEffect
-		main_skill_name = (age and age.name) or main_group.label or ""
+		main_skill_name = (age and _tc_skill_display_name(act)) or main_group.label or ""
 		local ss_idx = (act.activeEffect and act.activeEffect.statSet and act.activeEffect.statSet.index) or 1
 		main_skill_stat_set_index = tonumber(ss_idx) or 1
 		if age and age.statSets then
@@ -1324,6 +1349,7 @@ local function _tc_collect_stats_table()
 			passive_points_used = tree_points,
 			ascendancy_points_used = asc_points,
 			allocated_node_ids = alloc_ids,
+			level_auto = build.characterLevelAutoMode == true,
 		},
 		offense = {
 			main_skill_name = main_skill_name,
@@ -1647,6 +1673,43 @@ local function _tc_find_choice(node, choice)
 	end
 end
 
+-- A character has at most this many points for its ascendancy, and as many again for a secondary one.
+local TC_MAX_ASCENDANCY_POINTS = 8
+
+-- A build whose level PoB2 sets from the passives used (auto level) would gain or lose levels with every passive
+-- change, so the change would be compared at another level. Hold the level for the change and return what auto
+-- level would have made it.
+local function _tc_hold_level()
+	local held = { auto = build.characterLevelAutoMode == true, level = build.characterLevel }
+	build.characterLevelAutoMode = false
+	return held
+end
+
+local function _tc_set_level(level)
+	build.characterLevel = level
+	if build.controls and build.controls.characterLevel then
+		build.controls.characterLevel:SetText(tostring(level))
+	end
+	build.configTab:BuildModList()
+end
+
+-- The level auto level gives the passives now allocated. Leaves the build at the held level.
+local function _tc_auto_level(held)
+	build.characterLevelAutoMode = true
+	local ok = pcall(build.EstimatePlayerProgress, build)
+	local auto = build.characterLevel
+	build.characterLevelAutoMode = false
+	if build.characterLevel ~= held.level then _tc_set_level(held.level) end
+	return ok and auto or nil
+end
+
+-- Attribute travel node IDs and choices, read strictly: tonumber would also take "0x21A8" or "8.616e3".
+local function _tc_plain_id(v)
+	if type(v) == "number" then return (v >= 0 and v == math.floor(v)) and v or nil end
+	local digits = tostring(v or ""):match("^%s*(%d+)%s*$")
+	return digits and tonumber(digits) or nil
+end
+
 function tc_modify_passives(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local spec = build.spec
@@ -1655,6 +1718,8 @@ function tc_modify_passives(payload_json)
 	local attr_switches = args.attr_switches or {}
 	local weapon_set = tonumber(args.weapon_set) or 0
 	local failed_alloc = {}
+	local _, asc_before, secondary_before = spec:CountAllocNodes()
+	local held = _tc_hold_level()
 
 	for _, id in ipairs(dealloc_ids) do
 		local nid = tonumber(id)
@@ -1721,9 +1786,17 @@ function tc_modify_passives(payload_json)
 	table.sort(choice_warnings)
 
 	local failed_switch = {}
-	for nid_str, choice in pairs(attr_switches) do
-		local nid = tonumber(nid_str)
-		local idx = tonumber(choice) or attr_map[tostring(choice):lower()]
+	local switch_keys = {}
+	for key in pairs(type(attr_switches) == "table" and attr_switches or {}) do table.insert(switch_keys, key) end
+	table.sort(switch_keys, function(a, b)
+		local na, nb = _tc_plain_id(a), _tc_plain_id(b)
+		if na and nb and na ~= nb then return na < nb end
+		return tostring(a) < tostring(b)
+	end)
+	for _, nid_str in ipairs(switch_keys) do
+		local choice = attr_switches[nid_str]
+		local nid = _tc_plain_id(nid_str)
+		local idx = _tc_plain_id(choice) or attr_map[tostring(choice):lower():gsub("^%s+", ""):gsub("%s+$", "")]
 		local node = nid and spec.nodes[nid]
 		if not node or not node.alloc or not node.isAttribute then
 			table.insert(failed_switch, tostring(nid_str) .. " (not the ID of an allocated Attribute node)")
@@ -1747,9 +1820,46 @@ function tc_modify_passives(payload_json)
 	end
 
 	spec:BuildAllDependsAndPaths()
+	-- A path to a distant ascendancy passive can take more points than the character has. Refuse the whole change:
+	-- the error makes the worker reload the build as it was.
+	local _, asc_after, secondary_after = spec:CountAllocNodes()
+	if not args.allow_ascendancy_over_budget then
+		for _, pair in ipairs({ { asc_before, asc_after, "ascendancy" }, { secondary_before, secondary_after, "secondary ascendancy" } }) do
+			if pair[2] > TC_MAX_ASCENDANCY_POINTS and pair[2] > pair[1] then
+				local added = {}
+				for nid, node in pairs(spec.allocNodes) do
+					if node.ascendancyName and not was_alloc[nid] then table.insert(added, nid) end
+				end
+				table.sort(added)
+				local names = {}
+				for i = 1, math.min(#added, 6) do names[i] = string.format("%s (%d)", tostring(spec.nodes[added[i]].dn), added[i]) end
+				if #added > 6 then names[#names + 1] = string.format("%d more", #added - 6) end
+				build.characterLevelAutoMode = held.auto
+				return _tc_err(string.format(
+					"This change would use %d %s points, but a character has %d (%d before the change). It allocates %s. Nothing was changed. Remove other %s passives in the same call, or choose a passive closer to the ones you have.",
+					pair[2], pair[3], TC_MAX_ASCENDANCY_POINTS, pair[1], #names > 0 and table.concat(names, ", ") or "no new passive", pair[3]))
+			end
+		end
+	end
 	spec:AddUndoState()
 	_tc_flush()
+	local level_note = nil
+	if held.auto then
+		local auto = _tc_auto_level(held)
+		if auto == nil or auto == held.level then
+			build.characterLevelAutoMode = true -- auto level gives the same level: nothing to hold
+		else
+			level_note = { level = held.level, auto_level = auto }
+		end
+		_tc_flush()
+	end
 	local stats = _tc_collect_stats_table()
+	if level_note then
+		stats.level_held = level_note
+		table.insert(stats.warnings, string.format(
+			"This build set its level from the passives used (auto level). Auto level is now off for this build, so the level stays %d and the change is compared at the same level; with auto level it would be %d. Set the level yourself, or turn auto level back on, to change it.",
+			level_note.level, level_note.auto_level))
+	end
 	stats.applied_passive_choices = {}
 	for nid, selection in pairs(chosen) do
 		local actual = spec.hashOverrides[nid]
@@ -1786,6 +1896,44 @@ local function _tc_is_dw_gem_variant(gem)
 	local gid = tostring((gem and gem.id) or "")
 	return gid:match("DaggerDagger$") or gid:match("SwordSword$") or gid:match("MaceMace$")
 		or gid:match("ClawClaw$") or gid:match("AxeAxe$")
+end
+
+-- "Companion: Mighty Silverfist" names both the gem (every companion is one gem) and the beast it summons.
+local function _tc_minion_request(name)
+	local kind, minion = tostring(name or ""):match("^%s*(%a+)%s*:%s*(.-)%s*$")
+	kind = kind and kind:lower()
+	if (kind ~= "companion" and kind ~= "spectre") or not minion or minion == "" or minion == "{0}" then return nil end
+	return { kind = kind == "companion" and "Companion" or "Spectre", minion = minion }
+end
+
+-- The gem that summons this kind of minion. Its shared skill name changes during calculation, so match the template.
+local function _tc_minion_gem(kind)
+	local found = {}
+	for _, gem in pairs(build.data.gems) do
+		local ge = build.data.skills[gem.grantedEffectId or ""]
+		if ge and not ge.support and not gem.uniqueTriggered and tostring(ge.baseTypeName or ""):find("^" .. kind .. ": {0}") then
+			table.insert(found, gem)
+		end
+	end
+	table.sort(found, function(a, b) return tostring(a.id) < tostring(b.id) end)
+	return found[1]
+end
+
+-- PoB2's id and name of the companion or spectre called `name`, as PoB2 does when a skill list is pasted. Several
+-- beasts can share a name (Porcupine Crab is QuillCrab and QuillCrabBig): one of `prefer` with that name wins, so a
+-- gem named again keeps the beast it has.
+local function _tc_find_minion(name, prefer)
+	local q = tostring(name):lower()
+	for _, id in ipairs(prefer or {}) do
+		local spectre = build.data.spectres and build.data.spectres[id]
+		if spectre and tostring(spectre.name or ""):lower() == q then return id, spectre.name end
+	end
+	local ids = {}
+	for id, spectre in pairs(build.data.spectres or {}) do
+		if tostring(spectre.name or ""):lower() == q then table.insert(ids, id) end
+	end
+	table.sort(ids)
+	if ids[1] then return ids[1], build.data.spectres[ids[1]].name end
 end
 
 local function _tc_resolve_gem(name_or_id, explicit_gem_id, explicit_variant_id)
@@ -1868,6 +2016,10 @@ local function _tc_resolve_gem(name_or_id, explicit_gem_id, explicit_variant_id)
 		return base_matches[1], nil
 	end
 
+	local minion = _tc_minion_request(q)
+	local minion_gem = minion and _tc_minion_gem(minion.kind)
+	if minion_gem then return minion_gem, nil end
+
 	-- Fallback to PoB's built-in FindSkillGem
 	local err, found = build.skillsTab:FindSkillGem(q)
 	if found then return found, nil end
@@ -1945,15 +2097,40 @@ function tc_set_skill_group(payload_json)
 			return _tc_err(string.format("Skill group %d holds %s, which an item or passive grants, so %s cannot go there. Leave out group_index to add it as a new skill, or read the current indexes with get_build_stats.", idx, here, tostring(data.name)))
 		end
 	end
+	-- A Default Attack group belongs to its weapon slot. A different skill put in its place is the player's own group:
+	-- with the slot it would be read as that weapon's supports and hand them to another skill the weapon grants.
+	local replaces_default = false
+	if existing and existing.source == "Default Attack" and wanted then
+		local name = type(wanted) == "table" and (wanted.name or wanted.gem_id) or wanted
+		local data = _tc_resolve_gem(tostring(name), type(wanted) == "table" and wanted.gem_id or nil, type(wanted) == "table" and wanted.variant_id or nil)
+		local effect = data and (data.grantedEffect or build.data.skills[data.grantedEffectId or ""])
+		local here = existing.gemList[1]
+		replaces_default = data ~= nil and not (effect and effect.support) and not (here
+			and (data.grantedEffectId == here.skillId or tostring(data.name):lower() == tostring(here.nameSpec or ""):lower()))
+	end
+	-- Settings the request leaves out stay as the group has them. The skill picked inside the group only stays when
+	-- the group keeps its first gem: another skill's list of skills is different.
+	local same_first = false
+	if existing and existing.gemList[1] and wanted then
+		local name = type(wanted) == "table" and (wanted.name or wanted.gem_id) or wanted
+		local data = _tc_resolve_gem(tostring(name), type(wanted) == "table" and wanted.gem_id or nil, type(wanted) == "table" and wanted.variant_id or nil)
+		local here = existing.gemList[1]
+		same_first = data ~= nil and (data.id == here.gemId or data.grantedEffectId == here.skillId
+			or tostring(data.name):lower() == tostring(here.nameSpec or ""):lower())
+	end
+	local main_active = tonumber(args.main_active_skill)
 	local grp = {
 		label = args.label or (existing and existing.label) or "",
-		enabled = (args.enabled == nil) and true or (args.enabled == true),
-		includeInFullDPS = (args.include_in_full_dps == true),
-		slot = args.slot or (existing and existing.slot),
-		mainActiveSkill = tonumber(args.main_active_skill) or 1,
+		enabled = (args.enabled == nil) and not (existing and existing.enabled == false) or (args.enabled == true),
+		includeInFullDPS = (args.include_in_full_dps == nil and existing and existing.includeInFullDPS == true) or (args.include_in_full_dps == true),
+		slot = args.slot or (existing and not replaces_default and existing.slot) or nil,
+		mainActiveSkill = main_active or (same_first and tonumber(existing.mainActiveSkill)) or 1,
+		groupCount = same_first and existing.groupCount or nil,
 		skillPart = tonumber(args.skill_part),
 		gemList = {},
 	}
+	local same_active = same_first and grp.mainActiveSkill == (tonumber(existing.mainActiveSkill) or 1)
+	grp.mainActiveSkillCalcs = (same_active and tonumber(existing.mainActiveSkillCalcs)) or grp.mainActiveSkill
 	if args.weapon_set == 1 then
 		grp.set1 = true
 		grp.set2 = false
@@ -1967,10 +2144,32 @@ function tc_set_skill_group(payload_json)
 		grp.set1 = true
 		grp.set2 = true
 	end
+	if existing then grp.set3 = existing.set3 end
+
+	-- PoB2 state a gem keeps that the request cannot spell out (which beast a companion summons, mine counts...) or
+	-- did not (a stat set or part left out). A gem that stays in its group keeps it, unless the request sets it.
+	local old_gems, taken = (existing and existing.gemList) or {}, {}
+	local function previous(pos, entry)
+		local function fits(old)
+			if not old or taken[old] or old.gemId ~= entry.gemId then return false end
+			if entry.skillMinion then return old.skillMinion == entry.skillMinion end
+			return true
+		end
+		local pick = fits(old_gems[pos]) and old_gems[pos] or nil
+		for _, old in ipairs(old_gems) do
+			if pick then break end
+			if fits(old) then pick = old end
+		end
+		if pick then taken[pick] = true end
+		return pick
+	end
+	local KEPT = { "skillMinion", "skillMinionCalcs", "skillMinionItemSet", "skillMinionItemSetCalcs", "skillMinionSkill",
+		"skillMinionSkillCalcs", "skillMinionSkillStatSetIndexLookup", "skillMinionSkillStatSetIndexLookupCalcs",
+		"skillMineCount", "skillMineCountCalcs", "note" }
 
 	local gem_errors = {}
 	local applied_group_ss = false
-	for _, g in ipairs(args.gems or {}) do
+	for pos, g in ipairs(args.gems or {}) do
 		local g_tbl = (type(g) == "table") and g or { name = tostring(g) }
 		local g_name = g_tbl.name or g_tbl.gem_id or ""
 		local gem_data, g_err = _tc_resolve_gem(g_name, g_tbl.gem_id, g_tbl.variant_id)
@@ -2028,6 +2227,48 @@ function tc_set_skill_group(payload_json)
 				gem_entry.skillStageCountCalcs = stages
 			end
 
+			local wanted_minion = ge and not ge.support and _tc_minion_request(g_name)
+			if wanted_minion and tostring(ge.baseTypeName or ""):find("^" .. wanted_minion.kind .. ": {0}") then
+				local prefer = {}
+				for i, old in ipairs(old_gems) do -- the gem in this place first, then the others of this group
+					if old.skillMinion and not taken[old] and old.gemId == gem_entry.gemId then
+						table.insert(prefer, i == pos and 1 or #prefer + 1, old.skillMinion)
+					end
+				end
+				local id, minion_name = _tc_find_minion(wanted_minion.minion, prefer)
+				if not id then
+					table.insert(gem_errors, string.format("%s: PoB2 has no %s called %s.", tostring(g_name), wanted_minion.kind:lower(), wanted_minion.minion))
+				else
+					local list = wanted_minion.kind == "Companion" and build.beastList or build.spectreList
+					local listed = false
+					for _, v in ipairs(list) do listed = listed or v == id end
+					if not listed then table.insert(list, id) end
+					gem_entry.skillMinion, gem_entry.skillMinionCalcs = id, id
+					gem_entry.nameSpec = wanted_minion.kind .. ": " .. minion_name
+				end
+			end
+
+			local old = previous(pos, gem_entry)
+			if old then
+				gem_entry.enableGlobal1 = old.enableGlobal1 ~= false
+				gem_entry.enableGlobal2 = old.enableGlobal2 ~= false
+				for _, key in ipairs(KEPT) do
+					if gem_entry[key] == nil then gem_entry[key] = type(old[key]) == "table" and copyTable(old[key]) or old[key] end
+				end
+				if old.skillMinion and gem_entry.skillMinion == old.skillMinion and old.nameSpec then gem_entry.nameSpec = old.nameSpec end
+				if old.corrupted then -- the same gem the player owns, so it stays corrupted
+					gem_entry.corrupted, gem_entry.corruptLevel = true, old.corruptLevel or 0
+				end
+				if not gem_entry.statSet and type(old.statSet) == "table" then
+					gem_entry.statSet = copyTable(old.statSet)
+					gem_entry.statSetCalcs = copyTable(type(old.statSetCalcs) == "table" and old.statSetCalcs or old.statSet)
+				end
+				if gem_entry.skillPart == nil then gem_entry.skillPart, gem_entry.skillPartCalcs = old.skillPart, old.skillPartCalcs end
+				if gem_entry.skillStageCount == nil then
+					gem_entry.skillStageCount, gem_entry.skillStageCountCalcs = old.skillStageCount, old.skillStageCountCalcs
+				end
+			end
+
 			table.insert(grp.gemList, gem_entry)
 		end
 	end
@@ -2037,8 +2278,9 @@ function tc_set_skill_group(payload_json)
 	end
 
 	-- A skill granted by an item or passive owns its group. Replacing that group makes PoB2 add the skill again and
-	-- hand the old supports to another granted skill, so edit the granted group in place.
-	local granted = existing and existing.source and existing.source ~= "Default Attack" and existing.gemList[1]
+	-- hand the old supports to another granted skill, so edit the granted group in place. A weapon's Default Attack
+	-- is granted the same way: named again or given supports, it keeps its group, slot and weapon set.
+	local granted = existing and existing.source and existing.gemList[1]
 	local first = grp.gemList[1]
 	local first_effect = first and build.data.skills[first.skillId]
 	-- The granted version can be a separate skill with the same name, such as a triggered Lightning Bolt.
@@ -2055,7 +2297,7 @@ function tc_set_skill_group(payload_json)
 			table.remove(grp.gemList, 1)
 		end
 		table.insert(grp.gemList, 1, granted)
-		for _, key in ipairs({ "label", "enabled", "includeInFullDPS", "mainActiveSkill", "skillPart", "gemList", "set1", "set2" }) do
+		for _, key in ipairs({ "label", "enabled", "includeInFullDPS", "mainActiveSkill", "mainActiveSkillCalcs", "skillPart", "gemList", "set1", "set2", "set3" }) do
 			existing[key] = grp[key]
 		end
 		grp = existing
@@ -2070,8 +2312,24 @@ function tc_set_skill_group(payload_json)
 	if build.skillsTab.SetDisplayGroup then
 		build.skillsTab:SetDisplayGroup(grp)
 	end
+	local prev_main = sgl[build.mainSocketGroup or 1]
 	if args.set_as_main == true or (args.set_as_main == nil and idx == 1) then
 		build.mainSocketGroup = idx
+	end
+	-- A new group on every weapon set is measured with the set that happens to show. When that is a swap set only
+	-- because the previous main skill needs it, measure the new skill with set 1. The note is written once the build
+	-- is measured: the calculation can still move a skill to the set whose weapons it can use.
+	local item_set = build.itemsTab and build.itemsTab.activeItemSet
+	local shown = item_set and tonumber(item_set.weaponSet) or 1
+	local new_shared = not existing and args.weapon_set == nil and build.mainSocketGroup == idx
+	local moved_from = nil
+	if new_shared and shown ~= 1 then
+		local prev_locked = prev_main and prev_main ~= grp and not build.skillsTab:IsSocketGroupInAllWeaponSets(prev_main)
+		if prev_locked then
+			item_set.weaponSet = 1
+			build.itemsTab:PopulateSlots()
+			moved_from = shown
+		end
 	end
 	if build.skillsTab.AddUndoState then
 		build.skillsTab:AddUndoState()
@@ -2090,7 +2348,7 @@ function tc_set_skill_group(payload_json)
 	local function types_of(act)
 		return (act and (act.skillTypes or (act.activeEffect and act.activeEffect.grantedEffect and act.activeEffect.grantedEffect.skillTypes))) or {}
 	end
-	if (tonumber(args.main_active_skill) or 1) == 1 and list and #list > 1 and types_of(list[1])[SkillType.SummonsTotem] then
+	if tonumber(grp.mainActiveSkill) == 1 and list and #list > 1 and types_of(list[1])[SkillType.SummonsTotem] then
 		-- Placing the totem does no damage; the skill the totem uses does. Known without a weapon, so it holds before one is equipped.
 		for i = 2, #list do
 			if types_of(list[i])[SkillType.UsedByTotem] then
@@ -2105,6 +2363,21 @@ function tc_set_skill_group(payload_json)
 	stats.group_index = idx
 	stats.main_active_skill_picked = picked_active
 	stats.used_granted_group = used_granted_group and true or nil
+	local measured = build.itemsTab and build.itemsTab.activeItemSet and tonumber(build.itemsTab.activeItemSet.weaponSet) or 1
+	local weapon_set_note = nil
+	if new_shared and build.mainSocketGroup == idx then
+		if measured == 1 and moved_from then
+			weapon_set_note = string.format("This new skill is on every weapon set. It is measured with weapon set 1, not swap set %d, which only the previous main skill needed. Pass weapon_set=%d to use that set.", moved_from, moved_from)
+		elseif measured ~= 1 and (moved_from or shown == 1) then
+			weapon_set_note = string.format("This new skill is on every weapon set. PoB2 measures it with weapon set %d, the set whose weapons it can use, not set 1.", measured)
+		elseif measured ~= 1 then
+			weapon_set_note = string.format("This new skill is on every weapon set and is measured with weapon set %d, the set the build shows. Pass weapon_set=1 to measure it with set 1.", measured)
+		end
+	end
+	if weapon_set_note then
+		stats.weapon_set_note = weapon_set_note
+		stats.measured_weapon_set = measured
+	end
 	return _tc_ok(stats)
 end
 
@@ -2937,7 +3210,9 @@ function tc_skill_windows(payload_json)
 				_tc_flush()
 				local out = build.calcsTab.mainOutput or {}
 				local skill = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
-				local skill_name = skill and skill.activeEffect and skill.activeEffect.grantedEffect.name or ""
+				local skill_name = skill and skill.activeEffect and _tc_skill_display_name(skill) or ""
+				local now = grp.displaySkillList and grp.displaySkillList[t.k]
+				local target_name = (now and _tc_skill_display_name(now)) or ge.name
 				local got_ss = tonumber(skill and skill.activeEffect.statSet and skill.activeEffect.statSet.index) or 1
 				local time = _tc_hand_stat(out, "Time")
 				local speed = _tc_num(out.Speed)
@@ -3018,9 +3293,9 @@ function tc_skill_windows(payload_json)
 					group = t.gi,
 					group_label = grp.label or "",
 					role = t.role,
-					skill = ge.name,
+					skill = target_name,
 					measured_skill = skill_name,
-					matches = (skill_name == ge.name and got_ss == t.ss),
+					matches = (skill_name == target_name and got_ss == t.ss),
 					stat_set_index = t.ss,
 					stat_set_label = label and tostring(label) or nil,
 					current = t.current,
@@ -3433,6 +3708,8 @@ function tc_eval_passive_candidates(payload_json)
 		state.hashOverrides = copyTable(saved_state.hashOverrides, true)
 		spec:RestoreUndoState(state)
 	end
+	-- Each candidate is compared at the build's level, not at the level auto level gives the extra points.
+	local held = _tc_hold_level()
 	_tc_flush()
 
 	local base_stats = _tc_collect_stats_table()
@@ -3489,6 +3766,7 @@ function tc_eval_passive_candidates(payload_json)
 
 	restore()
 	spec:BuildAllDependsAndPaths()
+	build.characterLevelAutoMode = held.auto
 	_tc_flush()
 
 	return _tc_ok({

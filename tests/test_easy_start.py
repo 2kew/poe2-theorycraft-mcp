@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import re
@@ -87,8 +88,11 @@ def test_workflows_only_name_tools_that_exist() -> None:
         "how_to_play", "weapon_set", "mechanic_upkeep", "baseline_build_id", "second_pass", "live_checks_run", "improve_before_publishing", "damage_not_counted", "campaign_early", "campaign_late",
         "early_maps", "leveling_steps", "gem_levels", "gear_bases", "progression_profile", "max_level", "sign_in_required", "import_warnings",
         "build_id", "endgame_guide", "still_to_fix", "weapon_base", "class_name", "from_build_id", "guide_stage", "not_good_yet",
-        "setup_check", "fix_first", "budget_exalted", "player_limits",
+        "setup_check", "fix_first", "main_skill_name", "player_limits",
     }  # fmt: skip
+    upgrade_args = {"budget_exalted", "keep_gear", "self_found"}
+    assert upgrade_args <= inspect.signature(server.find_upgrades).parameters.keys()
+    other.update(upgrade_args)
     for task, flow in workflows.WORKFLOWS.items():
         assert 1 <= len(flow["questions"]) <= 3
         words = set(re.findall(r"\b[a-z0-9]+(?:_[a-z0-9]+)+\b", " ".join(flow["steps"])))
@@ -322,6 +326,17 @@ def test_adding_an_aura_keeps_the_main_skill():
     got = server.set_skill_setup(build_id, gems=[{"name": "Wind Dancer"}])
     assert got["main_skill_kept"] and got["stats"]["offense"]["main_skill_name"] == "Lightning Arrow"
     assert len(get_pob_client().call("get_stats", build_id=build_id)["stats"]["skills"]) >= 2
+
+
+def test_adding_a_herald_keeps_the_main_skill_unless_asked():
+    """Herald of Ash shows a little damage of its own, which used to make it the main skill of an imported character."""
+    build_id = server.create_build("Ranger", level=45, name="Herald")["build_id"]
+    server.set_skill_setup(build_id, gems=[{"name": "Lightning Arrow"}])
+    server.equip_realistic_gear(build_id, slots=["Weapon 1"], weapon_base="Zealot Bow")
+    got = server.set_skill_setup(build_id, gems=[{"name": "Herald of Ash"}])
+    assert got["main_skill_kept"] and got["stats"]["offense"]["main_skill_name"] == "Lightning Arrow"
+    chosen = server.set_skill_setup(build_id, group_index=got["group_index"], set_as_main=True)
+    assert "main_skill_kept" not in chosen and chosen["stats"]["offense"]["main_skill_name"] != "Lightning Arrow"
 
 
 def test_a_skill_that_runs_dry_is_reported():
@@ -580,7 +595,8 @@ def test_an_unmet_attribute_names_what_needs_it_and_a_useless_curse_comes_first(
     build_id = server.create_build("Witch", level=85, name="Needs")["build_id"]
     server.set_skill_setup(build_id, gems=[{"name": "Fireball"}])
     server.set_skill_setup(build_id, gems=[{"name": "Despair", "level": 5}], set_as_main=False)
-    fixes = [f["fix"] for f in upgrades.fix_first(get_pob_client(), server._conn(), build_id)]
+    with server._conn() as conn:
+        fixes = [f["fix"] for f in upgrades.fix_first(get_pob_client(), conn, build_id)]
     assert any(f.startswith("Unmet Intelligence") and "needed by" in f and "Despair level 5" in f for f in fixes)
     assert any("Despair does nothing to enemies above level" in f for f in fixes)
 

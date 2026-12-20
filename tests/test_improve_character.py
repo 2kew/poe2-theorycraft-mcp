@@ -103,7 +103,7 @@ def test_source_or_concern_routes_to_advice_and_hints_are_callable(monkeypatch) 
         reply = server.start_here(character="name", concern="I keep dying", player_limits=limits)
         hints = reply["preferences"]["find_upgrades"]
         inspect.signature(server.find_upgrades).bind("imported", **hints)
-        assert hints == {"self_found": True, "goal": "survival"}
+        assert hints == {"self_found": True, "goal": "survival", "concern": "survival"}
     seen = {}
     monkeypatch.setattr(server, "get_pob_client", lambda: None)
     monkeypatch.setattr(server.upgrades, "find_upgrades", lambda *args, **kw: seen.update(kw) or {"upgrades": [{"trade_url": "hidden"}]})

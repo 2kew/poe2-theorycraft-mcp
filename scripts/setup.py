@@ -37,8 +37,8 @@ def main() -> None:
 
     if sys.platform != "win32":
         stop("Windows is required, because the Path of Building 2 runtime used here is Windows only.")
-    if sys.version_info < (3, 11) or struct.calcsize("P") != 8:
-        stop(f"64-bit Python 3.11 or newer is required, this is {sys.version.split()[0]}. Get it from https://www.python.org/downloads/")
+    if sys.version_info < (3, 12) or struct.calcsize("P") != 8:
+        stop(f"64-bit Python 3.12 or newer is required. This is {sys.version.split()[0]}. Get it from https://www.python.org/downloads/")
     if not shutil.which("git"):
         stop("Git is missing. Get it from https://git-scm.com/download/win and open a new window.")
 
