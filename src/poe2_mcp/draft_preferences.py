@@ -61,6 +61,11 @@ def asks_for_shield(text: str | None) -> bool:
     return bool(_SHIELD_RE.search(str(text or "")))
 
 
+def asks_unarmed(text: str | None) -> bool:
+    """Whether the player's words ask for bare hands ('unarmed', 'hollow palm', 'no weapon')."""
+    return bool(re.search(r"\bunarmed\b|\bhollow palm\b|\bbare[- ]?(?:hands?|fists?|handed)\b|\bno weapons?\b|\bfists?\b", str(text or ""), re.I))
+
+
 def shield_main_hand(text: str | None) -> str | None:
     """The one-handed weapon held next to a shield in 'mace and shield' or 'hammer and board', or None when only the shield is named."""
     found = weapon_from_words(text)
@@ -189,6 +194,6 @@ def _norm(text: str) -> str:
 
 
 __all__ = [
-    "CLEAR_TAGS", "SHIELD_MAIN_HANDS", "asks_for_shield", "clears_packs", "closest_skill_names", "diverse_shortlist", "family", "needs_shield",
+    "CLEAR_TAGS", "SHIELD_MAIN_HANDS", "asks_for_shield", "asks_unarmed", "clears_packs", "closest_skill_names", "diverse_shortlist", "family", "needs_shield",
     "order_for_playstyle", "resolve_playstyle", "resolve_weapon", "shield_main_hand", "weapon_from_words",
 ]  # fmt: skip

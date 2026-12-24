@@ -370,11 +370,43 @@ local function _tc_cost_per_s(out, resource)
 	return _tc_num(out[resource .. "PerSecondCost"]) + percent
 end
 
+-- Raging Spirits come from the player's own Fire Spells: PoB2 shows the damage of one. Kept up: spirits per cast x casts
+-- per second x their duration, up to the limit. Nil for every other minion, and without a Fire Spell to summon them.
+local function _tc_spirits_kept_up(env, skill)
+	local data_ = skill and skill.minion and skill.minion.minionData
+	if not (data_ and data_.limit == "ActiveRagingSpiritLimit") then return nil end
+	local per_use = 1
+	for _, set in ipairs(skill.activeEffect.grantedEffect.statSets or {}) do
+		for _, st in ipairs(set.constantStats or {}) do
+			if st[1] == "skill_raging_spirits_max_per_action" then per_use = _tc_num(st[2], 1) end
+		end
+	end
+	local rate, from = 0, nil
+	for _, other in ipairs(env.player.activeSkillList or {}) do
+		local ge = other.activeEffect and other.activeEffect.grantedEffect
+		local types = other.skillTypes or {}
+		if other ~= skill and ge and types[SkillType.Spell] and types[SkillType.Fire] and not types[SkillType.Triggered] and not types[SkillType.Persistent] and not other.triggeredBy
+			and not types[SkillType.UsedByTotem] and not (other.skillFlags and other.skillFlags.disable) and _tc_num(ge.castTime) > 0 then
+			local casts = calcLib.mod(other.skillModList, other.skillCfg, "Speed") / ge.castTime
+			local cooldown = _tc_num(other.skillData and other.skillData.cooldown)
+			if cooldown > 0 then casts = math.min(casts, 1 / cooldown) end
+			if casts > rate then rate, from = casts, ge.name end
+		end
+	end
+	if not from then return nil end
+	local out = env.player.output or {}
+	local limit = _tc_num(out.ActiveMinionLimit, _tc_num(out.ActiveRagingSpiritLimit, 10))
+	local seconds = _tc_num(out.Duration, 5)
+	if seconds <= 0 then seconds = 5 end
+	return math.max(1, math.min(limit > 0 and limit or 10, per_use * rate * seconds)), from, limit
+end
+
 local function _tc_minion_count()
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local skill = env and env.player and env.player.mainSkill
 	local gem = skill and skill.activeEffect and skill.activeEffect.srcInstance
-	return math.max(1, _tc_num(gem and gem.count, 1))
+	local count = math.max(1, _tc_num(gem and gem.count, 1))
+	return _tc_spirits_kept_up(env, skill) or count
 end
 
 -- Skills such as Worldcutter: hold the button to add stages, release to hit. PoB2 counts quick uses at its attack speed.
@@ -787,7 +819,7 @@ local function _tc_full_dps(out)
 	return _tc_num(out.FullDPS)
 end
 
-local function _tc_combined_dps(out)
+local function _tc_combined_dps_raw(out)
 	local _, ailments_lost = _tc_trap_share(out)
 	local combined = math.max(0, _tc_num(out.CombinedDPS) - _tc_hits_lost(out) - ailments_lost)
 	if combined <= 0 and out.Minion then -- the skill's damage is its minions'
@@ -809,6 +841,98 @@ local function _tc_combined_dps(out)
 	return per_second * ((per_use > 0 and raw > 0) and raw / per_use or 1)
 end
 
+-- PoB2 has no rate for some triggers and then shows the damage as if the skill were cast back to back. Energy bounds the real
+-- rate, so estimate it from the meta gem's own numbers and one stated assumption. Nil when PoB2 has a rate or nothing triggers it.
+-- Returns { rate, share (of PoB2's uses), energy_per_s, needed, assumption }.
+local TC_ENERGY = {
+	["Cast on Minion Death"] = { stat = "cast_on_minion_death_gain_1_energy_per_X_minion_relative_defensiveness_%", per_s = function(v) return 100 / v end,
+		assumes = "one of your minions dies every second and is as tough as an ordinary minion" },
+	["Barrier Invocation"] = { stat = "barrier_invocation_gain_1_energy_per_X_energy_shield_damage_taken_when_hit", per_s = function(v, out) return _tc_num(out.EnergyShield) / v / 10 end,
+		assumes = "hits take your whole Energy Shield once every 10 seconds" },
+	["Reaper's Invocation"] = { stat = "melee_kill_invocation_gain_X_centienergy_per_monster_power_on_melee_kill", per_s = function(v) return v / 100 end,
+		assumes = "one ordinary monster dies to your melee attacks every second. A lone boss gives no Energy" },
+	["Spellslinger"] = { stat = "spellslinger_invocation_gain_X_centienergy_per_10ms_base_cast_time", per_s = function(v, out, skill)
+			return v * math.max(1, _tc_num(out.Speed) * _tc_num(skill.activeEffect.grantedEffect.castTime, 1)) end,
+		assumes = "you cast other spells without a pause" },
+	["Feral Invocation"] = { stat = "feral_invocation_gain_1_energy_per_X_mana_spent", per_s = function(v, out) return _tc_num(out.ManaRegenRecovery) / v end,
+		assumes = "you spend all the Mana you regenerate on other skills" },
+	["Cast on Charm Use"] = { stat = nil, per_s = function(_, _, _, meta) return 5 * _tc_num(meta.skillData.energyPerCharmCharge) end,
+		assumes = "your charms use 5 charges per second" },
+	["Cast on Block"] = { assumes = "PoB2 finds no chance to block on this character, so nothing sets it off" },
+}
+-- The share of the time a storm or damage area is there when it goes off `rate` times a second. Nil for a skill that simply hits.
+local function _tc_lasting_share(out, skill, rate)
+	if not (skill.skillData and skill.skillData.hitTimeOverride) and _tc_num(out.TotalDot) <= 0 then return nil end
+	local lasts = _tc_num(out.Duration)
+	return math.min(1, rate * (lasts > 0 and lasts or 1))
+end
+local function _tc_trigger_estimate(out)
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local effect = skill and skill.activeEffect
+	if not effect or not skill.socketGroup then return nil end
+	local alone = tostring(skill.infoMessage2 or ""):find("Self%-Cast") ~= nil
+	local visage = (skill.skillTypes or {})[SkillType.SupportedByFeralInvocation]
+	if not alone and not visage then return nil end
+	local meta
+	for _, other in ipairs(env.player.activeSkillList or {}) do
+		if other ~= skill and other.socketGroup == skill.socketGroup and other.skillTypes[SkillType.Meta] then meta = other break end
+	end
+	if not meta then return nil end
+	local name = tostring(meta.activeEffect.grantedEffect.name)
+	local rule = TC_ENERGY[name]
+	local uses = _tc_num(out.Speed)
+	if not rule or not rule.per_s then
+		-- No skill that sets it off, or no Energy at all: it never fires.
+		return { by = name, rate = 0, share = 0, energy_per_s = 0,
+			assumption = rule and rule.assumes or "no other skill of this character sets it off, so it never fires. Add one that does" }
+	end
+	local stat = 0
+	for _, set in ipairs(meta.activeEffect.grantedEffect.statSets or {}) do
+		for _, st in ipairs(set.constantStats or {}) do
+			if st[1] == rule.stat then stat = _tc_num(st[2]) end
+		end
+	end
+	if rule.stat and stat <= 0 then return nil end
+	local energy = rule.per_s(stat, out, skill, meta) * calcLib.mod(meta.skillModList, meta.skillCfg, "EnergyGenerated")
+	local needed = 0
+	for _, other in ipairs(env.player.activeSkillList) do
+		if other.socketGroup == skill.socketGroup and other ~= meta and (other.skillData.energyPerCastTimeMs or (visage and other.skillTypes[SkillType.SupportedByFeralInvocation])) then
+			local base = _tc_num(other.activeEffect.grantedEffect.castTime, 1)
+			if visage then
+				local weapon = env.player.weaponData1
+				base = 1 / math.max(0.5, _tc_num(weapon and weapon.AttackRate, 1))
+			end
+			needed = needed + 100 * base + 200 * other.skillModList:Sum("BASE", other.skillCfg, "TotalCastTime")
+		end
+	end
+	if needed <= 0 then needed = 100 end
+	local rate = energy / needed
+	local lasting = _tc_lasting_share(out, skill, rate)
+	return { by = name, rate = rate, share = lasting or (uses > 0 and math.min(1, rate / uses)) or 0, energy_per_s = energy, needed = needed, assumption = rule.assumes }
+end
+
+-- What PoB2 counts too much for a skill it has a trigger rate for: a storm or a damage-over-time area is shown as if one were
+-- always there, however rarely it goes off.
+local function _tc_trigger_excess(out)
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local data_ = skill and skill.skillData
+	if not data_ or not data_.triggered or not out.SkillTriggerRate then return 0, 0 end
+	local lasting = _tc_lasting_share(out, skill, _tc_num(out.SkillTriggerRate))
+	if not lasting then return 0, 0 end
+	return (data_.hitTimeOverride and _tc_num(out.TotalDPS) or 0) * (1 - lasting), _tc_num(out.TotalDot) * (1 - lasting)
+end
+
+-- Damage per second as the game deals it: an estimated trigger only counts as often as its Energy allows.
+local function _tc_combined_dps(out)
+	local estimate = _tc_trigger_estimate(out)
+	local raw = _tc_combined_dps_raw(out)
+	if estimate then return raw * estimate.share end
+	local hits, dots = _tc_trigger_excess(out)
+	return math.max(0, raw - hits - dots)
+end
+
 -- PoB2 only fills <res>LeechGainPerHit for those skills, but it still works out the per-second parts.
 local function _tc_leech_rate(out, res)
 	local rate = tonumber(out[res .. "LeechGainRate"])
@@ -822,7 +946,7 @@ local function _tc_mana_share(out, drafting)
 	-- A minion or totem pays when it is summoned or placed, not for each of its hits: PoB2's speed is theirs, not yours.
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local flags = env and env.player and env.player.mainSkill and env.player.mainSkill.skillFlags or {}
-	if flags.minion or flags.totem then return 1 end
+	if flags.minion or flags.totem or _tc_trigger_estimate(out) then return 1 end
 	local function share(resource, regen)
 		local spend = _tc_num(out[resource .. "Cost"]) * _tc_num(out.Speed) + _tc_cost_per_s(out, resource)
 		if spend <= 0 then return 1 end
@@ -1017,6 +1141,67 @@ local function _tc_sustained_output()
 	return (_tc_without_first_hit_passives(out)) or out
 end
 
+-- What sets off the main skill, when it is triggered: PoB2's own Energy and trigger-rate model. `assumed_self_cast` means
+-- PoB2 found no rate and shows the damage as if the player cast the skill back to back, which a triggered skill never does.
+local function _tc_trigger_info(out)
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	if not skill then return nil end
+	local by = skill.infoTrigger ~= "" and skill.infoTrigger or nil
+	local alone = tostring(skill.infoMessage2 or ""):find("Self%-Cast") ~= nil
+	local estimate = _tc_trigger_estimate(out)
+	if estimate then
+		return { by = estimate.by, estimated = true, triggers_per_s = estimate.rate, energy_per_s = estimate.energy_per_s,
+			energy_needed = estimate.needed, assumption = estimate.assumption, message = skill.infoMessage and tostring(skill.infoMessage) or nil }
+	end
+	if not alone and not (by and skill.skillData and skill.skillData.triggered) then return nil end
+	local source
+	local uuid = skill.skillData and skill.skillData.triggerSourceUUID
+	if uuid then
+		for _, other in ipairs(env.player.activeSkillList or {}) do
+			if cacheSkillUUID(other, env) == uuid then source = other.activeEffect.grantedEffect.name break end
+		end
+	end
+	return {
+		by = by,
+		source_skill = source,
+		assumed_self_cast = alone or nil,
+		message = skill.infoMessage and tostring(skill.infoMessage) or nil,
+		triggers_per_s = not alone and _tc_num(out.SkillTriggerRate or (skill.skillData and skill.skillData.triggerRate)) or nil,
+		trigger_rate_cap = out.TriggerRateCap and out.TriggerRateCap < math.huge and _tc_num(out.TriggerRateCap) or nil,
+		energy_per_s = out.EnergyPerSecond and _tc_num(out.EnergyPerSecond) or nil,
+		energy_needed = out.MaxEnergy and _tc_num(out.MaxEnergy) or nil,
+	}
+end
+
+-- Every skill of a group in PoB2's order, which is what main_active_skill counts: a meta gem or totem comes first and the skill
+-- socketed in it, which deals the damage, after it.
+local function _tc_group_skills(grp)
+	local list = grp and grp.displaySkillList
+	if not list or #list < 2 then return nil end
+	local out, first = {}, grp.gemList[1]
+	for i, act in ipairs(list) do
+		local ge = act.activeEffect and act.activeEffect.grantedEffect
+		local src = act.activeEffect and act.activeEffect.srcInstance
+		local types = act.skillTypes or (ge and ge.skillTypes) or {}
+		local carried = nil -- the first gem of the group works on this skill: it is legally socketed in it
+		for _, eff in ipairs(act.effectList or {}) do
+			if i > 1 and first and eff.srcInstance == first and src ~= first then carried = true end
+		end
+		table.insert(out, {
+			index = i,
+			name = _tc_skill_display_name(act) or "",
+			id = ge and ge.id or nil,
+			gem = src and src.nameSpec or nil,
+			triggered = (types[SkillType.Triggered] or act.triggeredBy ~= nil) or nil,
+			totem = types[SkillType.UsedByTotem] or nil,
+			minion = act.minion ~= nil or nil,
+			carried = carried,
+		})
+	end
+	return out
+end
+
 local function _tc_collect_stats_table()
 	local out = build.calcsTab and build.calcsTab.mainOutput or {}
 	local spec = build.spec
@@ -1146,6 +1331,7 @@ local function _tc_collect_stats_table()
 			effective_weapon_set = build.itemsTab.activeItemSet.weaponSet,
 			is_main = (idx == build.mainSocketGroup),
 			main_active_skill = grp.mainActiveSkill or 1,
+			active_skills = _tc_group_skills(grp),
 			gems = g_list,
 			-- PoB2 adds groups like Thorns by itself; their gem has no name and nothing is socketed
 			added_by_pob2 = (#g_list == 1 and g_list[1].name == "" and grp.source ~= nil) or nil,
@@ -1169,6 +1355,8 @@ local function _tc_collect_stats_table()
 	local all_minions = nil -- a summoner's damage is every kind of minion at once, not only the selected one
 	if dps_out.Minion and _tc_num(dps_out.CombinedDPS) <= 0 then
 		local count = _tc_minion_count()
+		local env_ = build.calcsTab.mainEnv
+		local _, kept_up_from, limit = _tc_spirits_kept_up(env_, env_ and env_.player and env_.player.mainSkill)
 		local each = _tc_num(dps_out.Minion.CombinedDPS)
 		local active = build.calcsTab.mainEnv and build.calcsTab.mainEnv.minion
 		local full = _tc_full_dps(dps_out)
@@ -1179,12 +1367,25 @@ local function _tc_collect_stats_table()
 		minion = {
 			name = active and active.minionData and active.minionData.name or nil,
 			count = count,
+			kept_up = kept_up_from and string.format("%.1f of at most %d stay up while %s is cast without a pause", count, limit or count, kept_up_from) or nil,
 			dps_each = each,
 			life = _tc_num(dps_out.Minion.Life),
 			note = (all_minions and string.format("combined_dps is all the minions together: these (%.0f) and the other groups ticked for Full DPS. It is not the character's own damage.", each * count))
 				or (each > 0 and "combined_dps is the damage of these minions together, not of the character.")
 				or "PoB2 shows no damage for this minion skill, so the 0 does not mean it deals none. Try another skill_part, stat_set_index or the minion's own skill.",
 		}
+	end
+	-- A triggered skill and the skill that sets it off are one rotation: with the other groups ticked for Full DPS, both count.
+	local trigger = _tc_trigger_info(dps_out)
+	if trigger and not minion then
+		trigger.triggered_dps = _tc_combined_dps(dps_out)
+		local group_ = build.skillsTab.socketGroupList[build.mainSocketGroup or 1]
+		local full = _tc_full_dps(dps_out)
+		if full > 0 and group_ and not group_.includeInFullDPS then
+			trigger.other_skills_dps = full
+			all_minions = full + trigger.triggered_dps
+			trigger.note = string.format("combined_dps is the triggered skill (%.0f) and the skills ticked for Full DPS that are used with it (%.0f).", trigger.triggered_dps, full)
+		end
 	end
 
 	local full_dps_breakdown = {}
@@ -1357,7 +1558,7 @@ local function _tc_collect_stats_table()
 			main_skill_stat_set_index = main_skill_stat_set_index,
 			main_skill_stat_set_label = main_skill_stat_set_label,
 			available_stat_sets = main_available_stat_sets,
-			total_dps = _tc_num(dps_out.TotalDPS) * _tc_time_hitting(dps_out),
+			total_dps = (_tc_num(dps_out.TotalDPS) - (_tc_trigger_excess(dps_out))) * _tc_time_hitting(dps_out) * ((_tc_trigger_estimate(dps_out) or {}).share or 1),
 			combined_dps = all_minions or _tc_combined_dps(dps_out),
 			-- The main skill's damage over a long fight, with what its mana pays for (the gear and passive rankings use it).
 			kept_up_dps = (all_minions or _tc_combined_dps(dps_out)) * _tc_mana_share(build.calcsTab.mainOutput or {}),
@@ -1365,6 +1566,7 @@ local function _tc_collect_stats_table()
 			time_hitting_estimated = select(2, _tc_time_hitting(dps_out)) or nil,
 			first_hit_only = first_hit_only,
 			minion = minion,
+			trigger = trigger,
 			usage_limits = #usage_limits > 0 and usage_limits or nil,
 			shows_average_damage = _tc_shows_average(),
 			charged_in_stages = _tc_charged_in_stages(),
@@ -1936,6 +2138,66 @@ local function _tc_find_minion(name, prefer)
 	if ids[1] then return ids[1], build.data.spectres[ids[1]].name end
 end
 
+-- Measure the minion skills of one skill group: of its own minion, or with `kind` of every monster a player can bind for a companion
+-- or spectre. Nothing is kept. args: group_index, kind, name (only monsters called that), all_skills.
+function tc_minion_options(payload_json)
+	local args = dkjson.decode(payload_json or "{}") or {}
+	local grp = build.skillsTab.socketGroupList[tonumber(args.group_index) or build.mainSocketGroup or 1]
+	local gem = grp and grp.gemList and grp.gemList[1]
+	if not gem then return _tc_err("No skill in that group.") end
+	local kind = args.kind
+	local list = kind == "Companion" and build.beastList or build.spectreList
+	local wanted = tostring(args.name or ""):lower()
+	local ids = {}
+	for id, m in pairs(kind and build.data.spectres or {}) do
+		local flags = m.extraFlags or {}
+		local found = #(m.spawnLocation or {}) > 0
+		local ok = _tc_num(m.attackTime) > 0
+		if wanted ~= "" then ok = tostring(m.name):lower() == wanted
+		elseif kind == "Companion" then ok = ok and m.monsterCategory == "Beast" and (found or flags.recommendedBeast)
+		else ok = ok and found and (_tc_num(m.damage) >= 1.2 or flags.recommendedSpectre) end
+		if ok then table.insert(ids, id) end
+	end
+	table.sort(ids)
+	if not kind then ids[1] = false end
+	local old, restore = {}, { "skillMinion", "skillMinionCalcs", "skillMinionSkill", "skillMinionSkillCalcs", "nameSpec" }
+	for _, key in ipairs(restore) do old[key] = gem[key] end
+	local main = build.mainSocketGroup
+	for i, g in ipairs(build.skillsTab.socketGroupList) do if g == grp then build.mainSocketGroup = i end end
+	local rows = {}
+	for _, id in ipairs(ids) do
+		local data_ = id and build.data.spectres[id] or {}
+		if id then
+			table.insert(list, id)
+			gem.skillMinion, gem.skillMinionCalcs = id, id
+		end
+		local row = { id = id or nil, name = data_.name, areas = data_.spawnLocation, skills = {},
+			reservation = kind == "Companion" and data_.companionReservation or data_.spectreReservation }
+		local i, n = 1, 1
+		while i <= n and i <= (args.all_skills and 12 or 1) do
+			gem.skillMinionSkill, gem.skillMinionSkillCalcs = i, i
+			_tc_flush()
+			local env = build.calcsTab.mainEnv
+			local out = build.calcsTab.mainOutput or {}
+			local active = env and env.player.mainSkill and env.player.mainSkill.minion
+			n = active and active.activeSkillList and #active.activeSkillList or 1
+			local used = active and active.mainSkill
+			local ge = used and used.activeEffect.grantedEffect
+			row.name = row.name or (active and active.minionData and active.minionData.name) or nil
+			row.spirit = _tc_num(out.Spirit)
+			table.insert(row.skills, { index = i, id = ge and ge.id, name = ge and ge.name, dps = _tc_num(out.Minion and out.Minion.CombinedDPS),
+				speed = _tc_num(out.Minion and out.Minion.Speed), triggered = used and used.skillTypes[SkillType.Triggered] or nil })
+			i = i + 1
+		end
+		table.insert(rows, row)
+		if id then table.remove(list) end
+	end
+	for _, key in ipairs(restore) do gem[key] = old[key] end
+	build.mainSocketGroup = main
+	_tc_flush()
+	return _tc_ok({ results = rows })
+end
+
 local function _tc_resolve_gem(name_or_id, explicit_gem_id, explicit_variant_id)
 	local data = build.data
 	if explicit_gem_id and explicit_gem_id ~= "" and data.gems[tostring(explicit_gem_id)] then
@@ -2246,6 +2508,9 @@ function tc_set_skill_group(payload_json)
 					gem_entry.skillMinion, gem_entry.skillMinionCalcs = id, id
 					gem_entry.nameSpec = wanted_minion.kind .. ": " .. minion_name
 				end
+			end
+			if tonumber(g_tbl.minion_skill) then
+				gem_entry.skillMinionSkill, gem_entry.skillMinionSkillCalcs = tonumber(g_tbl.minion_skill), tonumber(g_tbl.minion_skill)
 			end
 
 			local old = previous(pos, gem_entry)

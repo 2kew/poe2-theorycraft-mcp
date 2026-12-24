@@ -575,6 +575,10 @@ class PoB2Runtime:
         if action == "skill_hits":
             return {"build_id": build_id, **self._call("tc_skill_hits")}
 
+        if action == "minion_options":
+            # Tries monsters in one companion or spectre gem; the Lua side puts the build back, and nothing is saved.
+            return {"build_id": build_id, **self._call("tc_minion_options", json.dumps(params))}
+
         if action == "skill_windows":
             # Reads timings and alternate stat sets; the Lua side restores the build, and nothing is saved.
             return {"build_id": build_id, **self._call("tc_skill_windows", json.dumps(params))}
