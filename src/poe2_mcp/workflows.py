@@ -573,7 +573,7 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
     if mode not in ("standard", "creative", "discovery"):
         raise ValueError("mode must be standard, creative or discovery.")
     playstyle = draft_preferences.resolve_playstyle(playstyle)
-    if draft_preferences.asks_for_shield(weapon_type):
+    if draft_preferences.asks_for_shield(weapon_type) or draft_preferences.asks_unarmed(weapon_type):
         weapon = weapon_type.strip()
     else:
         weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""

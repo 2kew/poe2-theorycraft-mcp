@@ -1183,6 +1183,8 @@ def target_issues(
     # A persistent minion or a totem deals damage without a use rate of its own: PoB2 gives it 0 uses per second.
     no_rate_needed = _is_minion_shown(conn, groups, measured, selected) or (
         bool(selected) and ((info := support_review.gem_skill(selected))["minion"] or info["totem"]))
+    # A skill used by a totem or trigger has the rate of what uses it, and damage over time needs none.
+    no_rate_needed = no_rate_needed or bool(off.get("trigger")) or any(a.get("carried") for a in (main or {}).get("active_skills") or [])
     if main and measured and (not expected or matches_expected) and (dps <= 0 or (speed <= 0 and not no_rate_needed)):
         weapons = [s.split(":")[0] for s in stats.get("unused_slots") or [] if s.startswith("Weapon")]
         # Damaging skills of the build with the most supports first: those are the links a player actually uses.

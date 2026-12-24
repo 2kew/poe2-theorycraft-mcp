@@ -17,7 +17,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
-from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
+from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, skill_sources, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.pob_client import get_pob_client
@@ -35,7 +35,7 @@ RULES
 4. For new guides call `discover_builds` before `draft_stage` (creative by default, standard for quick builds, discovery for unusual interactions). Compare different mechanisms against a benchmark. Use `test_interaction` for pivotal effects.
 5. Before you recommend or publish a build, run `find_upgrades` on it. It finds weak items, missing anoints, empty slots and better supports by measuring them.
 6. Before answering, call review_build on the finished build. Re-read the original request and follow-ups. Test the suggested fixes on a copy, correct the build AND its advice, then recheck. For guides use get_guide_template, validate_build_guide (read second_pass and improve_before_publishing), repair and repeat until ok and live_checks_run, then publish_build_guide.
-7. Never recommend a gem marked `retired_or_unavailable` or `granted_only`, or a passive of another ascendancy.
+7. Never recommend a gem marked `retired_or_unavailable`, a `granted_only` one without its `granted_by` source, or a passive of another ascendancy.
 8. Do not start game-file extraction when refreshing or simulating a build.
 9. Write for the person playing: item names, levels, numbers, buttons. No tool names. Explain game terms to new players.
 
@@ -233,31 +233,90 @@ def _ranking_caution(build_id: str) -> str | None:
     return f"PoB2's DPS leaves out {', '.join(missing)} on this build, so this ranking can be wrong for the real damage.{check}"
 
 
-def _pick_main_skill(build_id: str) -> list[dict[str, Any]]:
-    """Measure every skill of an imported character and select the strongest one. PoB2 just selects the first it finds."""
+def _pick_main_skill(build_id: str, choose: Callable[[list[dict[str, Any]]], dict[str, Any] | None] | None = None) -> list[dict[str, Any]]:
+    """Measure every skill of an imported character and select the strongest one. PoB2 just selects the first it finds.
+    `choose` picks another row, or None to leave the selection as it is.
+
+    In a totem, trigger or other meta gem the socketed skill is measured, because the gem itself deals no damage. Skills that items and
+    passives grant count too. A finisher comes after the skills used all the time: PoB2 counts it used back to back."""
     client = get_pob_client()
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
     rows: list[dict[str, Any]] = []
 
-    def select(target: str, group: dict[str, Any]) -> dict[str, Any]:
-        gems = [{k: v for k, v in g.items() if k in _GEM_KEYS and v is not None} for g in group["gems"]]
-        return client.call(
-            "set_skill_group", build_id=target, group_index=group["index"], gems=gems, label=group.get("label") or "",
-            set_as_main=True, include_in_full_dps=bool(group.get("include_in_full_dps")), main_active_skill=group.get("main_active_skill") or 1,
-        )["stats"]  # fmt: skip
+    def select(target: str, group: dict[str, Any], active: int) -> dict[str, Any]:
+        return client.call("set_skill_group", build_id=target, group_index=group["index"], only_main=True, main_active_skill=active,
+                           shown_weapon_set=group.get("effective_weapon_set"))["stats"]
 
     try:
-        groups = [g for g in client.call("get_stats", build_id=work)["stats"]["skills"] if g.get("enabled", True) and (g.get("gems") or [{}])[0].get("gem_id")]
+        groups = [g for g in client.call("get_stats", build_id=work)["stats"]["skills"]
+                  if g.get("enabled", True) and not g.get("default_attack") and g.get("gems") and (g["gems"][0].get("gem_id") or g.get("granted"))]
         for group in groups:
-            offense = select(work, group)["offense"]
-            if (offense.get("combined_dps") or 0) > 0:
-                rows.append({"skill": group["gems"][0]["name"], "group_index": group["index"], "combined_dps": round(offense["combined_dps"])})
-        rows.sort(key=lambda r: -r["combined_dps"])
-        if rows:
-            select(build_id, next(g for g in groups if g["index"] == rows[0]["group_index"]))
+            if group.get("include_in_full_dps"):  # otherwise every minion shows the damage of all ticked skills together
+                client.call("set_skill_group", build_id=work, group_index=group["index"], only_full_dps=False)
+        for group in groups:
+            carried = [a for a in group.get("active_skills") or [] if a.get("carried")]
+            for active in [int(a["index"]) for a in carried] or [int(group.get("main_active_skill") or 1)]:
+                offense = select(work, group, active)["offense"]
+                if (offense.get("combined_dps") or 0) > 0:
+                    name = group["gems"][0].get("name") or offense.get("main_skill_name")
+                    row = {"skill": name, "group_index": group["index"], "combined_dps": round(offense["combined_dps"])}
+                    if carried:
+                        inside = next(a for a in carried if int(a["index"]) == active)
+                        row.update(skill=inside.get("gem") or inside.get("name"), used_by=name, main_active_skill=active)
+                        if trigger := offense.get("trigger"):
+                            row["how_often"] = skill_sources.trigger_text(trigger, str(row["skill"]))
+                    rows.append(row)
+        finishers = rotation_cost._finishers([str(r["skill"]) for r in rows])
+        for row in rows:
+            if row["skill"] in finishers and "used_by" not in row:
+                row["needs_first"] = finishers[row["skill"]]
+        rows.sort(key=lambda r: ("needs_first" in r, -r["combined_dps"]))
+        row = (choose(rows) if choose else rows[0]) if rows else None
+        if row:
+            best = next(g for g in groups if g["index"] == row["group_index"])
+            select(build_id, best, int(row.get("main_active_skill") or best.get("main_active_skill") or 1))
     finally:
         client.call("delete_session", build_id=work)
     return rows
+
+
+_MUCH_STRONGER = 3.0
+
+
+def _find_damage_skill(res: dict[str, Any]) -> dict[str, Any]:
+    """An export can have a buff, an empty totem placement or a trigger gem selected, which deals no damage. Select the skill that
+    does (the one in the selected group first) and say so. A selected skill that deals damage stays; one far stronger is only named."""
+    offense = res["stats"]["offense"]
+    had, was = float(offense.get("combined_dps") or 0), str(offense.get("main_skill_name") or "no skill")
+    group = next((g["index"] for g in res["stats"].get("skills") or [] if g.get("is_main")), None)
+    picked: list[dict[str, Any]] = []
+
+    def choose(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if had > 0:
+            return None
+        picked.append(next((r for r in rows if r["group_index"] == group), rows[0]))
+        return picked[0]
+
+    try:
+        rows = _pick_main_skill(res["build_id"], choose)
+        if picked:
+            res = {**res, "stats": get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]}
+    except (RuntimeError, TimeoutError, KeyError, StopIteration):
+        return res
+    if not rows:
+        return res
+
+    def named(row: dict[str, Any]) -> str:
+        return row["skill"] + (f" (used by {row['used_by']})" if row.get("used_by") else "")
+
+    other = "If the player's main skill is another one in skill_dps, select its group with set_skill_setup before judging anything."
+    if picked:
+        return {**res, "skill_dps": rows, "main_skill_note": f"The export had {was} selected, which PoB2 measures at 0 damage, so {named(picked[0])} is now the main skill. {other}"}
+    if rows[0]["group_index"] != group and "needs_first" not in rows[0] and rows[0]["combined_dps"] >= _MUCH_STRONGER * had:
+        return {**res, "skill_dps": rows, "main_skill_note": (
+            f"The export has {was} selected ({had:,.0f} damage per second), but {named(rows[0])} deals {rows[0]['combined_dps']:,.0f}. "
+            f"Ask the player which one is the main skill, or judge the stronger one. {other}")}
+    return res
 
 
 @atexit.register
@@ -339,10 +398,16 @@ def search_gems(
         if row.get("gem_type") != "Support" and not row.get("gem_tier") and not row.get("is_lineage"):
             if source := drafting._BOUND_MINIONS.get(row["name"]):
                 row["availability"], row["obtained_from"] = "from_another_gem", source
-                row["note"] = f"No uncut gem becomes it directly: cut {source}, and using {source} on a monster gives you this skill for that monster."
+                row["note"] = (f"No uncut gem becomes it directly: cut {source}, and using {source} on a monster gives you this skill for that monster. "
+                               f"draft_stage takes {row['name']} as main_skill and picks a monster (payload names one).")
                 continue
             row["availability"] = "granted_only"
             row["note"] = "No uncut gem becomes this skill. An item, passive or other gem has to grant it."
+            with _conn() as conn:
+                sources = [skill_sources.describe_grant(g) for g in skill_sources.grants(conn, row["name"])]
+            if sources:
+                row["granted_by"] = sources[:6]
+                row["note"] += " draft_stage takes it as main_skill and allocates or equips a source."
     return rows
 
 
@@ -529,10 +594,13 @@ def import_build(
     name: str | None = None,
     build_id: str | None = None,
 ) -> dict[str, Any]:
-    """Import an existing PoB2 share code, pobb.in URL, or XML string into a live session."""
+    """Import an existing PoB2 share code, pobb.in URL, or XML string into a live session.
+
+    When the skill selected in the export deals no damage, the strongest skill is selected instead: read `main_skill_note` and `skill_dps`."""
     res = get_pob_client().call("import_build", code_or_xml=code_or_xml, name=name, build_id=build_id)
     upgrades.BUILD_ORIGIN.pop(str(res["build_id"]), None)
-    return {"build_id": res["build_id"], "stats": _compact_stats(res["stats"])}
+    res = _find_damage_skill(res)
+    return {"build_id": res["build_id"], **{k: res[k] for k in ("main_skill_note", "skill_dps") if k in res}, "stats": _compact_stats(res["stats"])}
 
 
 @mcp.tool()
@@ -1047,7 +1115,15 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
             "and combined_dps is that at the rate the skill can be used. Quote average_damage only when you talk about one use, such as a finisher."
         )
     all_skills = main
-    if full > 0 and str((off.get("minion") or {}).get("note") or "").startswith("combined_dps is all the minions"):
+    trigger = off.get("trigger") or {}
+    carrier = next((g for g in stats.get("skills") or [] if g.get("is_main")), {})
+    if trigger:
+        words = f"Quote combined_dps ({main:,.0f}). " + skill_sources.trigger_text(trigger, name) + (f" {trigger['note']}" if trigger.get("note") else "")
+    elif next((a for a in carrier.get("active_skills") or [] if a.get("carried") and a["index"] == carrier.get("main_active_skill")), None):
+        words += f" {name} is used by {carrier['gems'][0]['name']}, not by the player."
+    if trigger.get("other_skills_dps"):
+        pass  # the skills ticked for Full DPS are already in combined_dps
+    elif full > 0 and str((off.get("minion") or {}).get("note") or "").startswith("combined_dps is all the minions"):
         words = f"Quote combined_dps ({main:,.0f}): every minion of the build together, already including full_dps."
     elif full > 0 and not off.get("shows_average_damage"):
         all_skills = full if main_ticked else full + main
@@ -1354,15 +1430,19 @@ def rank_main_skills(
     kind: str | None = None,
     playstyle: str = "",
     player_limits: dict[str, Any] | None = None,
+    main_skill: str = "",
+    payload: str | None = None,
 ) -> dict[str, Any]:
     """Which skills are strong at this level? Measures every skill gem the character can already use, each with a fitting weapon.
 
     Use it before choosing a main skill, above all for leveling: many skills that are good later do almost no damage early on.
     `weapon_type` limits it, e.g. 'Bow' or 'Quarterstaff'. `kind` limits it to one kind of skill: trap, totem, minion, spell,
     attack, projectile, melee, slam, strike, channelling, warcry or grenade. Pass playstyle='clear' for pack coverage,
-    'boss' or 'balanced'. Stick to the requested class and weapon. Compare distinct options before choosing."""
+    'boss' or 'balanced'. Stick to the requested class and weapon. Compare distinct options before choosing.
+    `main_skill` measures one skill only, also a totem, trigger, spectre, companion or a skill granted by an ascendancy or item;
+    `payload` is then the socketed skill or the monster (the best one is chosen without it). Give the ascendancy to see the skills it grants."""
     with _conn() as conn:
-        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind, playstyle=playstyle, player_limits=player_limits)
+        return drafting.rank_main_skills(get_pob_client(), conn, class_name, level, ascendancy=ascendancy, weapon_type=weapon_type, top=top, kind=kind, playstyle=playstyle, player_limits=player_limits, main_skill=main_skill, payload=payload)
 
 
 @mcp.tool()
@@ -1377,11 +1457,15 @@ def draft_stage(
     stage_type: str | None = None,
     discovery_factors: list[dict[str, Any]] | None = None,
     player_limits: dict[str, Any] | None = None,
+    payload: str | None = None,
 ) -> dict[str, Any]:
     """Build one complete guide stage in one call: weapon, supports, passive tree, ascendancy, aura, runes, gear, flasks and anoint.
 
     Pass a discover_builds finalist's draft_args intact. discovery_factors pins up to two verified
     supports, unique items or passive selections. Check the resulting stats and item costs.
+    `main_skill` can be any skill a player can use: also a totem, trigger or other gem that carries a skill, a spectre or companion, a form,
+    or a skill granted by an ascendancy, item or passive (the draft takes the source and says so). `payload` names the socketed skill,
+    the monster, or the skill used with a form; without it the best one is chosen by measurement. 'Spell Totem + Comet' works too.
     Start every guide with this instead of assembling a build by hand. Give `class_name` for the first stage and `from_build_id`
     for the next ones, so that the passive tree grows instead of starting over. `level` is the level the stage ends at.
     `price`: 'cheap', 'medium' or 'expensive'. Returns the live build_id, a grade, what is still wrong, and `guide_stage`,
@@ -1393,7 +1477,7 @@ def draft_stage(
     with _conn() as conn:
         return drafting.draft_stage(
             get_pob_client(), conn, main_skill, level, class_name=class_name, ascendancy=ascendancy, from_build_id=from_build_id,
-            price=price, weapon_type=weapon_type, stage_type=stage_type, discovery_factors=discovery_factors, player_limits=player_limits,
+            price=price, weapon_type=weapon_type, stage_type=stage_type, discovery_factors=discovery_factors, player_limits=player_limits, payload=payload,
         )  # fmt: skip
 
 

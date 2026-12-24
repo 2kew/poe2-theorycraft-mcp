@@ -839,7 +839,7 @@ def _class_of(conn: sqlite3.Connection, base: str) -> str:
 
 def rank_main_skills(
     client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, ascendancy: str | None = None, weapon_type: str | None = None, top: int = 12,
-    kind: str | None = None, playstyle: str = "", *, main_skill: str = "", player_limits: dict[str, Any] | None = None,
+    kind: str | None = None, playstyle: str = "", *, main_skill: str = "", player_limits: dict[str, Any] | None = None, payload: str | None = None,
 ) -> dict[str, Any]:
     """Every skill a character of this level can use, measured alone with a plain weapon of its level.
 
@@ -847,11 +847,32 @@ def rank_main_skills(
     'balanced' or '': 'clear' puts skills that hit packs first, each group still in measured order; the others keep the measured order.
     Each request also gets `shortlist`, the strongest usable skill of each weapon or mechanical family.
     A shield in `weapon_type` ('shield', 'mace and shield') measures shield skills with a rare shield in the off hand; a shield alone
-    ranks only skills that hit with the shield."""
-    locked = _read_skill(conn, main_skill, level)["name"] if main_skill.strip() else ""
+    ranks only skills that hit with the shield.
+    `main_skill` measures that one skill. It can be granted, a totem or trigger (`payload` is the skill socketed in it) or a spectre or
+    companion (`payload` is the monster); what is left out is chosen by measurement."""
     limits = normalize_limits(player_limits)
-    if locked and (reason := excluded_skill(locked, limits, conn)):
-        raise ValueError(reason)
+    asked = _read_skill(conn, main_skill, level, payload, class_name, ascendancy, bool(limits.get("no_uniques"))) if main_skill.strip() else None
+    locked = asked["name"] if asked else ""
+    for named in filter(None, (locked, asked and asked["kind"] == "carrier" and asked.get("payload"))):
+        if reason := excluded_skill(named, limits, conn):
+            raise ValueError(reason)
+    if asked and draft_preferences.asks_unarmed(weapon_type):
+        asked["hollow_palm"], weapon_type = not asked.get("unarmed"), None
+    if asked and (not skill_sources.is_plain(asked) or asked.get("fed_by") or asked["kind"] != "direct"):
+        style = draft_preferences.resolve_playstyle(playstyle)
+        row = skill_sources.rank_alone(client, conn, class_name, level, asked, ascendancy, weapon_type, limits)
+        weapon = row["weapon"]
+        row["weapon"] = _WEAPON_LABELS.get(weapon, weapon)
+        if draft_preferences.clears_packs(row):
+            row["clears_packs"] = True
+        found = row["damage"] > 0
+        return {
+            "level": level, **({"weapon_type": weapon} if weapon_type else {}), **({"playstyle": style} if style else {}),
+            "skills": [row] if found else [], "shortlist": [row["skill"]] if found else [], "special": True,
+            "not_measurable": [] if found else [f"{row['skill']}: PoB2 measures no damage for it. draft_stage still builds it and says what is missing."],
+            "how_to_read": "Damage of this skill alone against one target, with what it needs in place, an ordinary rare weapon of this level and no supports or passives. "
+                           "Compare it with other rows of the same level, and draft it with draft_with.",
+        }
     shield_asked = draft_preferences.asks_for_shield(weapon_type)
     shield_only = shield_asked and not draft_preferences.shield_main_hand(weapon_type)
     if shield_asked:
@@ -968,6 +989,27 @@ def rank_main_skills(
     finally:
         client.call("delete_session", build_id=build_id)
     rows.sort(key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), -r["damage"]))  # what the character cannot use yet comes last
+    special: list[dict[str, Any]] = []
+    if not locked and not wanted and not shield_asked:
+        # Skills the ascendancy grants, and for a totem or minion request the ones that need a socketed skill or a monster.
+        names = skill_sources.granted_by(conn, ascendancy) if ascendancy and level >= _ASCENDANCY_FROM_LEVEL else []
+        if only == "minion":
+            names += list(_BOUND_MINIONS)
+        elif only == "totem":
+            names += [r["name"] for r in conn.execute("SELECT DISTINCT name FROM gems WHERE gem_type = 'Totem' AND availability = 'craftable' AND tags_json LIKE '%\"meta\"%' ORDER BY name")]
+        for name in dict.fromkeys(names):
+            if excluded_skill(name, limits, conn):
+                continue
+            try:
+                row = skill_sources.rank_alone(client, conn, class_name, level, _read_skill(conn, name, level, None, class_name, ascendancy, bool(limits.get("no_uniques"))), ascendancy, None, limits)
+            except (RuntimeError, ValueError):
+                unmeasured.append(name)
+                continue
+            if row["damage"] > 0:
+                special.append({**row, "weapon": _WEAPON_LABELS.get(row["weapon"], row["weapon"])})
+            else:
+                unmeasured.append(name)
+        special.sort(key=lambda r: -r["damage"])
     others: list[dict[str, Any]] = []
     if not locked and not wanted and not only and usual_weapons:
         # Minions and skills that need no weapon suit every class.
@@ -995,11 +1037,8 @@ def rank_main_skills(
         **({"with_weapons_unusual_for_the_class": others[:6]} if others else {}),
         **({"ascendancies_to_choose_from": _ascendancies(conn, class_name)} if level >= _ASCENDANCY_FROM_LEVEL and not ascendancy else {}),
         "not_measurable": unmeasured,
-        "not_ranked": [
-            *(f"{k}: made by using {v} on a monster, so its strength depends on the monster chosen in PoB2." for k, v in _BOUND_MINIONS.items()),
-            *(f"{r['name']}: a totem that uses a skill socketed with it. Put both gems in one group with set_skill_setup to measure them together."
-              for r in conn.execute("SELECT DISTINCT name FROM gems WHERE gem_type = 'Totem' AND availability = 'craftable' AND tags_json LIKE '%\"meta\"%' ORDER BY name")),
-        ],  # fmt: skip
+        **({"other_main_skills": special} if special else {}),
+        "not_ranked": skill_sources.also_possible(conn, level),
         "how_to_read": (
             "Damage of the skill alone against one target, with an ordinary rare weapon of this level and no supports, so only the order means something. Skills that hit an area "
             "(`area`, `chaining`, `projectile`) clear packs better than the number says. `needs_setup`: a corpse, a frozen enemy or a built-up Combo has to be there first, so it is weaker in practice and not a first choice for a new player. "

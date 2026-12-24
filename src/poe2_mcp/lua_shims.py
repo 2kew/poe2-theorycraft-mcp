@@ -2416,6 +2416,19 @@ function tc_set_skill_group(payload_json)
 		_tc_flush()
 		return _tc_ok(_tc_collect_stats_table())
 	end
+	if args.only_main and existing and tonumber(args.group_index) == idx then
+		-- Look at this group, and at the skill of that number in it, without touching its gems.
+		build.mainSocketGroup = idx
+		existing.mainActiveSkill = math.max(1, math.floor(tonumber(args.main_active_skill) or existing.mainActiveSkill or 1))
+		-- A skill on every weapon set is measured with the set that shows, and looking at another skill can have changed that.
+		local shown = tonumber(args.shown_weapon_set)
+		if shown and build.itemsTab.activeItemSet.weaponSet ~= shown then
+			build.itemsTab.activeItemSet.weaponSet = shown
+			build.itemsTab:PopulateSlots()
+		end
+		_tc_flush()
+		return _tc_ok(_tc_collect_stats_table())
+	end
 	local wanted = args.gems and args.gems[1]
 	if existing and existing.source and existing.source ~= "Default Attack" and wanted then
 		-- The caller's index is out of date: an item or passive grants the skill that is here now.

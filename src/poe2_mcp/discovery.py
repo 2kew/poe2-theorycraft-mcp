@@ -361,6 +361,29 @@ def _prior(terms):
     return {"results": list(prior.values())[:8], "use": "Check the patch and setup before relying on a match. Retest past failures only if assumptions changed."}
 
 
+def _special(rank: dict, mode: str, constraints: dict, limits: dict, exclusion: dict) -> dict:
+    """The answer for a named skill that is granted, socketed, triggered or bound from a monster. The variations a player can choose
+    between are its payloads or monsters, so those are the candidates instead of support experiments on a bare gem."""
+    level = constraints["level"]
+    row = next(iter(rank["skills"]), None)
+    base = {k: v for k, v in dict(class_name=constraints["class_name"], level=level, main_skill=constraints["main_skill"], weapon_type=constraints["weapon_type"],
+                                  ascendancy=constraints["ascendancy"], price="cheap" if level < 85 else "medium", player_limits=dict(limits) if limits else None).items() if v}
+    if row:
+        base.update(row["draft_with"])
+        constraints = {**constraints, "main_skill": base["main_skill"]}
+    options = [{"payload": o["skill"], "compared_with_the_best": o["compared_with_the_best"]} for o in ((row or {}).get("socketed_skill") or {}).get("compared") or []]
+    options += [{"payload": m["name"], "damage_each": m["damage_each"], "found_in": m["found_in"]} for m in ((row or {}).get("monster") or {}).get("alternatives") or []]
+    others = [{**o, "draft_args": {**base, "payload": o["payload"]}} for o in options if o["payload"] != base.get("payload")]
+    return {
+        "ok": True, "mode": mode, "constraints": constraints, "shortlist": rank["shortlist"], **exclusion, **({"benchmark": row} if row else {}),
+        "finalists": [{"skill": row["skill"] if row else constraints["main_skill"], "draft_args": base}, *[{"skill": f"{base['main_skill']} + {o['payload']}", **o} for o in others[:3]]],
+        **({"not_measurable": rank["not_measurable"]} if rank.get("not_measurable") else {}),
+        "scope": "A bare character with a plain weapon. The tree, supports and gear change the numbers, so draft before choosing.",
+        "next": "Pass draft_args to draft_stage. Draft one alternative too and compare them at the same level and price. Then look for interactions with find_synergies "
+                "and check each one with test_interaction on the drafted build.",
+    }
+
+
 def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, *, weapon_type: str = "",
              main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "", no_uniques: bool = False,
              player_limits: dict[str, Any] | None = None) -> dict:
@@ -388,6 +411,8 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
                        weapon_type=rank.get("weapon_type", "" if rank.get("off_hand") == "Shield" else weapon_type), playstyle=rank.get("playstyle", ""))
     exclusion = ({"excluded_by_player_limits": [{"name": k, "reason": v} for k, v in excluded.items()][:20],
                   "excluded_count": len(excluded)} if excluding else {})
+    if rank.get("special"):
+        return _special(rank, mode, {**constraints, "weapon_type": weapon_type}, limits, exclusion)
     if not rows:
         return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank.get("not_measurable", []), **exclusion,
                 "message": "No measured match. Check the weapon, gem unlock and damage PoB2 omits. Preserve the player's choice."}
