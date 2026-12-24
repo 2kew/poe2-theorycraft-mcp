@@ -3380,6 +3380,212 @@ function tc_skill_windows(payload_json)
 	})
 end
 
+-- Everything reachable_damage.py needs about the build's skills. `facts` lists every enabled skill with its game stats
+-- (each stat set at the gem's own level and quality), cooldown, stored uses, cast time, types and supports; that part
+-- costs no calculation. `lines` are the passive and item lines about gaining charges. `measure` = {{group, skill, stat_set,
+-- stages}, ...} (stages may be left out), or "main" for every stat set of the main skill, is one calculation per row plus
+-- one to put the build back. Nothing in the build changes.
+function tc_reach_facts(payload_json)
+	local args = dkjson.decode(payload_json or "{}") or {}
+	_tc_flush()
+	local groups = build.skillsTab.socketGroupList or {}
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	if not env then return _tc_err("PoB2 has not calculated this build.") end
+	local alt = env.useAltGemQualityStats
+	local type_names = {}
+	-- PoB2 has two names for some types (Damage and Hit are both 7): always take the first by alphabet.
+	for name, id in pairs(SkillType) do
+		if not type_names[id] or name < type_names[id] then type_names[id] = name end
+	end
+	local main_idx = build.mainSocketGroup or 1
+
+	local function numbers(effect, ge, set)
+		local ok, stats = pcall(calcLib.buildSkillInstanceStats, effect, ge, set, alt)
+		local out = {}
+		for k, v in pairs(ok and type(stats) == "table" and stats or {}) do
+			if type(v) == "number" then out[tostring(k)] = v end
+		end
+		return out
+	end
+	-- displaySkillList is rebuilt from the calculation, so it is what a player can select in PoB2.
+	local function fact(gi, grp, k, act)
+		local ae = act.activeEffect
+		local ge = ae and ae.grantedEffect
+		if not ge then return nil end
+		local types, sets, supports = {}, {}, {}
+		for id, on in pairs(act.skillTypes or ge.skillTypes or {}) do
+			if on and type_names[id] then table.insert(types, type_names[id]) end
+		end
+		table.sort(types)
+		for i, set in ipairs(ge.statSets or {}) do
+			sets[i] = { index = i, label = tostring(set.label or ge.name), stats = numbers(ae, ge, set) }
+		end
+		for _, eff in ipairs(act.effectList or {}) do
+			local sge = eff.grantedEffect
+			if sge and sge.support then
+				table.insert(supports, { name = sge.name, stats = sge.statSets and sge.statSets[1] and numbers(eff, sge, sge.statSets[1]) or {} })
+			end
+		end
+		local data_, mods, cfg = act.skillData or {}, act.skillModList, act.skillCfg
+		local cooldown = _tc_num(data_.cooldown)
+		if cooldown > 0 and mods and type(calcSkillCooldown) == "function" then
+			local ok, value = pcall(calcSkillCooldown, mods, cfg, data_)
+			if ok and tonumber(value) then cooldown = tonumber(value) end
+		end
+		local src = ae.srcInstance
+		return {
+			group = gi, skill = k, name = _tc_skill_display_name(act), base_name = ge.name, id = ge.id, types = types, sets = sets,
+			supports = supports, stat_set = tonumber(ae.statSet and ae.statSet.index) or 1, level = tonumber(ae.level),
+			cast_time = tonumber(ge.castTime), cooldown = cooldown > 0 and cooldown or nil,
+			stored_uses = cooldown > 0 and (_tc_num(data_.storedUses, 1) + (mods and mods:Sum("BASE", cfg, "AdditionalCooldownUses") or 0)) or nil,
+			duration = tonumber(data_.duration), duration_mod = mods and calcLib.mod(mods, cfg, "Duration") or 1,
+			triggered = (data_.triggered or (act.skillFlags or {}).triggered) and true or false,
+			is_main = gi == main_idx and k == (grp.mainActiveSkill or 1),
+			in_full_dps = grp.includeInFullDPS == true, source = grp.source, count = src and src.count or nil,
+			stages = src and src.skillStageCount or nil, weapon_set = not build.skillsTab:IsSocketGroupInAllWeaponSets(grp) and build.skillsTab:GetSocketGroupWeaponSet(grp) or nil,
+			minion = act.minion and act.minion.minionData and act.minion.minionData.name or nil,
+		}
+	end
+
+	local facts = {}
+	for gi, grp in ipairs(groups) do
+		if grp.enabled ~= false then
+			for k, act in ipairs(grp.displaySkillList or {}) do
+				local f = fact(gi, grp, k, act)
+				if f then table.insert(facts, f) end
+			end
+		end
+	end
+
+	local lines = {}
+	local function keep(line)
+		line = tostring(line or "")
+		if line:lower():find("gain") and (line:find("Power Charge") or line:find("Frenzy Charge") or line:find("Endurance Charge")) then table.insert(lines, line) end
+	end
+	for _, node in pairs(build.spec.allocNodes or {}) do
+		for _, line in ipairs(node.sd or {}) do keep(line) end
+	end
+	for _, item in pairs((env.player or {}).itemList or {}) do
+		for _, list in ipairs({ item.enchantModLines or {}, item.runeModLines or {}, item.implicitModLines or {}, item.explicitModLines or {} }) do
+			for _, mod in ipairs(list) do keep(mod.line) end
+		end
+	end
+	table.sort(lines)
+
+	local enemyDB = env.enemyDB
+	local enemy, conditions = {}, {}
+	for _, name in ipairs({ "Shocked", "Ignited", "Chilled", "Frozen", "Poisoned", "Bleeding", "Cursed", "Marked", "Stunned", "HeavyStunned", "ArmourFullyBroken",
+		"HasFireExposure", "HasColdExposure", "HasLightningExposure", "Intimidated", "Withered", "Immobilised", "Pinned" }) do
+		if enemyDB and enemyDB:Flag(nil, "Condition:" .. name) then table.insert(conditions, name) end
+	end
+	enemy.boss = build.configTab.input.enemyIsBoss
+	enemy.conditions = conditions
+	enemy.level = env.enemyLevel
+	enemy.withered_stacks = enemyDB and enemyDB:Sum("BASE", nil, "Multiplier:WitheredStack") or 0
+	enemy.taken_inc = enemyDB and enemyDB:Sum("INC", nil, "DamageTaken") or 0
+	enemy.shock = _tc_num((build.calcsTab.mainOutput or {}).CurrentShock)
+	local pout = build.calcsTab.mainOutput or {}
+	enemy.ailment_threshold = _tc_num(pout.EnemyAilmentThreshold, _tc_num((data.monsterAilmentThresholdTable or {})[env.enemyLevel]))
+	local charges = {
+		power = _tc_num(pout.PowerCharges), power_max = _tc_num(pout.PowerChargesMax), frenzy = _tc_num(pout.FrenzyCharges), frenzy_max = _tc_num(pout.FrenzyChargesMax),
+		endurance = _tc_num(pout.EnduranceCharges), endurance_max = _tc_num(pout.EnduranceChargesMax), rage = _tc_num(pout.Rage), rage_max = _tc_num(pout.MaximumRage),
+	}
+
+	-- A skill of the other weapon set makes PoB2 show that set, and a main skill allowed in both would then stay in it.
+	local item_set = build.itemsTab and build.itemsTab.activeItemSet or {}
+	local saved = { main = build.mainSocketGroup, groups = {}, gems = {}, weapon_set = item_set.weaponSet }
+	for i, grp in ipairs(groups) do
+		saved.groups[i] = grp.mainActiveSkill or false
+		for _, gem in ipairs(grp.gemList or {}) do
+			table.insert(saved.gems, { gem = gem, statSet = copyTable(gem.statSet or {}, true), statSetCalcs = copyTable(gem.statSetCalcs or {}, true),
+				stages = gem.skillStageCount or false, stagesCalcs = gem.skillStageCountCalcs or false })
+		end
+	end
+	local targets = {}
+	local main_grp = groups[main_idx]
+	if args.measure == "main" and main_grp then
+		local k = main_grp.mainActiveSkill or 1
+		local act = main_grp.displaySkillList and main_grp.displaySkillList[k]
+		local ge = act and act.activeEffect and act.activeEffect.grantedEffect
+		for ss = 1, math.max(1, #((ge and ge.statSets) or {})) do table.insert(targets, { main_idx, k, ss }) end
+	elseif type(args.measure) == "table" then
+		targets = args.measure
+	end
+	local rows = {}
+	local function measure()
+		for _, t in ipairs(targets) do
+			local grp = groups[t[1]]
+			local act = grp and grp.displaySkillList and grp.displaySkillList[t[2]]
+			local ge = act and act.activeEffect and act.activeEffect.grantedEffect
+			local src = act and act.activeEffect and act.activeEffect.srcInstance
+			if ge then
+				build.mainSocketGroup = t[1]
+				item_set.weaponSet = saved.weapon_set
+				grp.mainActiveSkill = t[2]
+				if src and t[3] then
+					src.statSet = src.statSet or {}
+					src.statSetCalcs = src.statSetCalcs or {}
+					src.statSet[ge.id] = t[3]
+					src.statSetCalcs[ge.id] = t[3]
+				end
+				if src and t[4] then
+					src.skillStageCount = t[4]
+					src.skillStageCountCalcs = t[4]
+				end
+				_tc_flush()
+				local out = build.calcsTab.mainOutput or {}
+				local menv = build.calcsTab.mainEnv
+				local skill = menv and menv.player.mainSkill
+				local got = tonumber(skill and skill.activeEffect.statSet and skill.activeEffect.statSet.index) or 1
+				local later = _tc_sustained_output()
+				table.insert(rows, {
+					group = t[1], skill = t[2], stat_set = t[3] or got, name = skill and _tc_skill_display_name(skill) or "", id = ge.id,
+					matches = skill ~= nil and skill.activeEffect.grantedEffect.id == ge.id and (not t[3] or got == t[3]),
+					combined_dps = _tc_combined_dps(later), total_dps = _tc_num(later.TotalDPS), average_damage = _tc_num(later.AverageDamage),
+					average_hit = _tc_hand_stat(later, "AverageHit"), speed = _tc_num(out.Speed), hit_speed = _tc_num(out.HitSpeed or out.Speed),
+					cast_rate = _tc_num(out.CastRate or (out.MainHand and out.MainHand.CastRate) or out.Speed),
+					cooldown = _tc_num(out.Cooldown) > 0 and _tc_num(out.Cooldown) or nil, stored_uses = tonumber(out.StoredUses),
+					duration = _tc_num(out.Duration) > 0 and _tc_num(out.Duration) or nil, reload = _tc_num(out.ReloadTime) > 0 and _tc_num(out.ReloadTime) or nil,
+					trap_cooldown = _tc_num(out.TcTrapCooldown) > 0 and _tc_num(out.TcTrapCooldown) or nil, trap_uses = out.TcTrapUses,
+					projectiles = tonumber(out.ProjectileCount or (out.MainHand and out.MainHand.ProjectileCount)), time_hitting = _tc_time_hitting(out, skill),
+					dot_dps = _tc_num(later.TotalDotDPS or later.TotalDot), skill_dot = _tc_num(later.TotalDot), minion_dps = out.Minion and _tc_num(out.Minion.CombinedDPS) or nil,
+					poison_dps = _tc_num(later.TotalPoisonDPS or later.PoisonDPS), poison_duration = tonumber(out.PoisonDuration), poison_chance = _tc_num(out.PoisonChance), poison_limit = tonumber(out.PoisonStacksMax),
+					poison_one = _tc_num(out.PoisonStacks) > 0 and _tc_num(later.PoisonDPS) or nil, poison_stacks = tonumber(out.PoisonStacks),
+					bleed_dps = _tc_num(later.TotalBleedDPS or later.BleedDPS), bleed_duration = tonumber(out.BleedDuration),
+					ignite_dps = _tc_num(later.TotalIgniteDPS or later.IgniteDPS), ignite_duration = tonumber(out.IgniteDuration),
+					shock_chance = _tc_hand_stat(out, "ShockChanceOnHit") * (1 - _tc_num(out.CritChance) / 100) + _tc_hand_stat(out, "ShockChanceOnCrit") * _tc_num(out.CritChance) / 100, freeze_buildup = _tc_num(out.FreezeBuildupAvg), stun_buildup = _tc_num(out.HeavyStunBuildupAvg),
+					stages = t[4], shock_now = _tc_num(out.CurrentShock), shock_max = tonumber(out.MaximumShock), shock_mod = tonumber(out.ShockEffectMod),
+					hit_chance = _tc_num(out.HitChance), crit_chance = _tc_num(out.CritChance), perfect_timing = tonumber(out.PerfectTiming),
+					trigger_rate = tonumber(out.SkillTriggerRate), totem_limit = tonumber(out.ActiveTotemLimit), shows_average = _tc_shows_average(),
+					mana_cost = _tc_num(out.ManaCost), radius_m = _tc_num(out.AreaOfEffectRadiusMetres), action_speed = _tc_num(out.ActionSpeedMod, 1),
+					phys_share = (function()
+						local h = later.MainHand or later
+						local total = 0
+						for _, kind in ipairs({ "Physical", "Lightning", "Cold", "Fire", "Chaos" }) do total = total + _tc_num(h[kind .. "HitAverage"]) end
+						return total > 0 and _tc_num(h.PhysicalHitAverage) / total or 0
+					end)(),
+				})
+			end
+		end
+	end
+	local ok, err = true, nil
+	if #targets > 0 then
+		ok, err = pcall(measure)
+		build.mainSocketGroup = saved.main
+		item_set.weaponSet = saved.weapon_set
+		for i, grp in ipairs(groups) do grp.mainActiveSkill = saved.groups[i] or nil end
+		for _, s in ipairs(saved.gems) do
+			s.gem.statSet = s.statSet
+			s.gem.statSetCalcs = s.statSetCalcs
+			s.gem.skillStageCount = s.stages or nil
+			s.gem.skillStageCountCalcs = s.stagesCalcs or nil
+		end
+		_tc_flush()
+	end
+	if not ok then return _tc_err("Measuring the skills failed: " .. tostring(err)) end
+	return _tc_ok({ facts = facts, rows = rows, lines = lines, enemy = enemy, charges = charges, level = build.characterLevel, main_group = main_idx })
+end
+
 -- Supports with a damage stat PoB2 ignores, so a ranking by measured damage undervalues them.
 function tc_unmapped_support_stats()
 	local found = {}

@@ -579,6 +579,10 @@ class PoB2Runtime:
             # Reads timings and alternate stat sets; the Lua side restores the build, and nothing is saved.
             return {"build_id": build_id, **self._call("tc_skill_windows", json.dumps(params))}
 
+        if action == "reach_facts":
+            # Reads every skill's game data and measures the named ones; the Lua side restores the build, nothing is saved.
+            return {"build_id": build_id, **self._call("tc_reach_facts", json.dumps(params))}
+
         if action == "unmapped_support_stats":
             return self._call("tc_unmapped_support_stats")
 

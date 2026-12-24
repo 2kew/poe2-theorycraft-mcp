@@ -377,8 +377,12 @@ def audit_build_feel(
     cycle_profile: dict[str, Any] | None = None,
     ordinary_is_sustained: bool = False,
     resource_base_dps: float | None = None,
+    reachable: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates.
+
+    ``reachable`` is the result of ``reachable_damage.reachable_damage`` (or ``stats["reachable_damage"]``). It is graded
+    instead of PoB2's number unless the caller brings a rotation or ordinary DPS of its own.
 
     ``stage_type`` accepts ``STAGE_TYPES`` and the aliases in ``resolve_stage_type``; other names raise ValueError.
     ``dps`` in the result names the graded metric, so a guide can print the same number.
@@ -427,6 +431,12 @@ def audit_build_feel(
         eff_dps = float(guide_dps[0])
     elif ordinary_dps is not None:
         eff_dps = ordinary_dps
+    reachable = reachable or stats.get("reachable_damage")
+    reach = (reachable or {}).get("reachable_boss_dps")
+    if conditional or guide_dps or ordinary_dps is not None or boss_stats is not None:
+        reach = None
+    if reach is not None:
+        eff_dps = float(reach)
     full_dps = float(graded_off.get("full_dps", 0) or 0)
     boss_raw = _log_curve(eff_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"])
     ramp_penalty = max(0.0, (float(ramp_time_s) - 1.5) * 0.8)
@@ -438,6 +448,8 @@ def audit_build_feel(
         dps_label = guide_dps[1]
     elif ordinary_dps is not None:
         dps_label = "Ordinary DPS"
+    elif reach is not None:
+        dps_label = "Reachable DPS"
     enemy = graded_off.get("enemy")
     against = {"None": " against normal monsters", "Boss": " against a map boss", "Pinnacle": " against a pinnacle boss", "Uber": " against an uber boss"}.get(str(enemy), "")
     dps_report: dict[str, Any] = {
@@ -447,11 +459,17 @@ def audit_build_feel(
         "skill": off.get("main_skill_name") or None,
         "scope": "boss_sustained" if boss_stats is not None else "current_config",
         "enemy": enemy,
-        "input_basis": "sustained" if ordinary_is_sustained and ordinary_dps is not None else "rotation" if guide_dps else "raw",
+        "input_basis": "sustained" if ordinary_is_sustained and ordinary_dps is not None else "rotation" if guide_dps else "reachable" if reach is not None else "raw",
         "full_dps": round(full_dps, 1),
     }
     if guide_dps:
         dps_report["note"] = f"The guide reports a rotation estimate. PoB2's {metric_label} is {pob_dps:,.0f}."
+    elif reach is not None:
+        low, high = reachable.get("range") or (reach, reach)
+        dps_report["note"] = (
+            f"What this build can keep up on a lone boss: {reachable.get('loop')} PoB2's {metric_label} is {pob_dps:,.0f}. "
+            f"Likely range {low:,.0f} to {high:,.0f} ({reachable.get('confidence')})."
+        )
     elif graded_off.get("shows_average_damage") or dps_metric == "hit_plus_dot_dps":
         dps_report["note"] = (
             "PoB2 shows this skill as average damage per use. This per-second figure assumes back-to-back uses at its "
@@ -465,7 +483,8 @@ def audit_build_feel(
     # An already limited rate is an absolute claim. Check it against the measured
     # ceiling instead of multiplying the claimed rate by uptime a second time.
     limited = ordinary_is_sustained and ordinary_dps is not None
-    resource_dps = pob_dps if guide_dps else eff_dps
+    # A loop that waits for something also spends less mana, so its limit is the full-rate one unless extra parts raise it.
+    resource_dps = pob_dps if guide_dps else max(pob_dps, eff_dps) if reach is not None else eff_dps
     if limited:
         resource_dps = pob_dps if resource_base_dps is None else resource_base_dps
         dps_label = dps_report["label"] = "Sustained ordinary DPS"
@@ -485,12 +504,12 @@ def audit_build_feel(
     graded_dps = eff_dps
     if (
         sustained_value is not None and char_level_now >= _SUSTAIN_GRADED_FROM_LEVEL
-        and sustained_value < eff_dps * (1.0 if guide_dps or limited else 0.95)
+        and sustained_value < eff_dps * (1.0 if guide_dps or limited or reach is not None else 0.95)
     ):
         graded_dps = sustained_value
         boss_score = _clamp(_log_curve(graded_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"]) - ramp_penalty)
     dps_report["graded_value"] = round(graded_dps, 1)
-    dps_report["graded_on"] = "sustained" if graded_dps != eff_dps else ("guide" if guide_dps else "ordinary" if ordinary_dps is not None else "raw")
+    dps_report["graded_on"] = "sustained" if graded_dps != eff_dps else ("guide" if guide_dps else "ordinary" if ordinary_dps is not None else "reachable" if reach is not None else "raw")
     shown = f"{dps_label} ({eff_dps:,.0f}" + (f", about {graded_dps:,.0f} sustained over a long fight)" if graded_dps != eff_dps else ")")
     if conditional:
         note = ("Recorded damage divided by the observed time window. Repeatability is unverified." if observed else
