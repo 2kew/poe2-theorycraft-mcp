@@ -263,6 +263,9 @@ class PoB2Runtime:
         )
         self.lua.execute(bootstrap, "@bootstrap")
         self.lua.execute(LUA_HELPERS_SCRIPT, "@helpers")
+        # PoB2 lets garbage grow to four times its live data (about 1.3 GB per worker). 200 roughly halves that.
+        pause = os.environ.get("POE2_LUA_GC_PAUSE", "200")
+        self.lua.execute(f'collectgarbage("setpause", {int(pause) if pause.isdigit() else 200})', "@gc")
 
         self.sessions: dict[str, str] = {}
         self.active_build_id: str | None = None
