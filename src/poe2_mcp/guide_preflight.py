@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from poe2_mcp import db, draft_preferences, keywords, privacy, profiles
+from poe2_mcp import db, draft_preferences, item_classes, keywords, privacy, profiles
 from poe2_mcp.feel_audit import STAGE_TARGETS, STAGE_TYPES, resolve_stage_type
 from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_codec import check_build_xml, decode_pob_code, strip_identifiers
@@ -1286,10 +1286,10 @@ def run_preflight(spec: BuildGuideSpec) -> list[Finding]:
             if shield and slot:
                 off_hand = slot.replace("Weapon 1", "Weapon 2")
                 item = (stats.get("equipment") or {}).get(off_hand) or {}
-                if item.get("type") not in ("Shield", "Buckler"):
+                if not item_classes.is_shield(item.get("type")):
                     out.append(finding("error", "wrong_player_shield", base + ".build_id",
                                        f"The player asked for a shield. Equip a shield in {off_hand} on the measured weapon set."))
-            if weapon and (equipped or "None") != weapon:
+            if weapon and not item_classes.fits_request(weapon, equipped or "None", spec.requested_weapon):
                 out.append(finding("error", "wrong_player_weapon", base + ".build_id",
                                    f"The player asked for {weapon}, but {slot} has {equipped or 'no weapon'}. "
                                    "Use the requested weapon when ranking skills and drafting every stage."))

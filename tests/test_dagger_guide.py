@@ -86,7 +86,7 @@ def test_attribute_rules_match_pob_formulas(plan) -> None:
     assert plan.tree_attributes(8)["dex"] == 21
     assert plan.tree_attributes(9) == {"str": 7, "dex": 21, "int": 21}
     assert plan.tree_attributes(len(plan.MAIN_ORDER)) == {"str": 7, "dex": 36, "int": 36}
-    # Quest points (PoB2 QuestRewards questPoints) fit the stage passive counts.
+    # Quest points (quest_rewards.passive_points) fit the stage passive counts.
     assert plan.points_available(14) == len(plan.STAGE1_MAIN) == 17
     assert plan.points_available(26) == len(plan.MAIN_ORDER) == 31
 

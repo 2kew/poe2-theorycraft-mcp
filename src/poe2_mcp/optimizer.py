@@ -8,7 +8,7 @@ import sqlite3
 from functools import lru_cache
 from typing import Any
 
-from poe2_mcp import damage_coverage
+from poe2_mcp import damage_coverage, item_classes
 from poe2_mcp.config import POB2_SRC_DIR
 
 from poe2_mcp.db import get_reachable_notables_and_keystones, search_uniques
@@ -1172,7 +1172,8 @@ def rank_uniques_for_slot(
         eq = st_resp["stats"].get("equipment", {})
         cur_item = eq.get(slot_norm) or eq.get(db_slot_filter)
         if cur_item and cur_item.get("type"):
-            weapon_class_filter.add(cur_item["type"].lower())
+            worn = cur_item["type"]
+            weapon_class_filter.update(c.lower() for c in (item_classes.SHIELDS if item_classes.is_shield(worn) else (worn,)))
         main_sk = st_resp["stats"].get("offense", {}).get("main_skill_name")
         if main_sk and db_slot_filter == "Weapon 1":
             grow = conn.execute(

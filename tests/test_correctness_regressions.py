@@ -94,11 +94,11 @@ def test_cross_proxy_calibration_signs_units_and_variants() -> None:
     gems = _snapshot_gems()
     with db.connect_db() as conn:
         conn.row_factory = sqlite3.Row
-        # A "new" quarterstaff skill must land on a Staff proxy (Quarterstaves -> PoB2 "Staff").
+        # A "new" quarterstaff skill must land on a Quarterstaff proxy (Quarterstaves -> PoB2 "Quarterstaff").
         ice = dict(gems["Ice Strike"], name="Zz Unreleased Staff Strike")
         proxy = datamine._pick_proxy_gem(conn, ice)
         prow = datamine._select_proxy_row(conn, proxy, ice)
-        assert "staff" in datamine._weapon_tokens(prow["weapon_types"])
+        assert "quarterstaff" in datamine._weapon_tokens(prow["weapon_types"])
 
         dagger_stab = conn.execute(
             "SELECT * FROM gems WHERE name = 'Dagger Stab' AND attack_speed_mult_pct = 100"

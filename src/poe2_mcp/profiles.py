@@ -1,4 +1,4 @@
-"""Campaign progression profiles, QuestRewards overrides, and scenario evaluation."""
+"""Campaign progression profiles, quest reward overrides, and scenario evaluation."""
 
 from __future__ import annotations
 
@@ -6,16 +6,10 @@ import difflib
 import math
 import re
 import uuid
-from pathlib import Path
 from typing import Any
 
-from poe2_mcp.config import POB2_SRC_DIR
+from poe2_mcp import quest_rewards
 from poe2_mcp.pob_client import PoB2Client
-
-_ENTRY_RE = re.compile(r"\{\s*(?:\[\s*\"Act\"[^\}]*?)\}", re.S)
-_STR_FIELD_RE = re.compile(r'\["(?P<k>[A-Za-z0-9_]+)"\]\s*=\s*"(?P<v>(?:[^"\\]|\\.)*)"')
-_NUM_FIELD_RE = re.compile(r'\["(?P<k>[A-Za-z0-9_]+)"\]\s*=\s*(?P<v>-?\d+(?:\.\d+)?)')
-_BOOL_FIELD_RE = re.compile(r'\["(?P<k>[A-Za-z0-9_]+)"\]\s*=\s*(?P<v>true|false)')
 
 # ``max_support_tier``: highest Uncut Support Gem tier assumed obtainable in that profile. This is the
 # campaign convention the guides use (Act 1 -> Tier 1, Act 2 -> Tier 2, ...), not datamined data
@@ -104,88 +98,19 @@ PROGRESSION_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
-def load_quest_rewards(pob2_src_dir: Path | None = None, include_passive_points: bool = False) -> list[dict[str, Any]]:
-    """Parse upstream PoB2 `src/Data/QuestRewards.lua` into config-addressable quest rewards.
+def load_quest_rewards(include_passive_points: bool = False) -> list[dict[str, Any]]:
+    """The campaign's permanent rewards, each with the config key that turns it on.
 
     Rewards that give passive points are not config options, so they are left out unless asked for."""
-    qr_path = Path(pob2_src_dir or POB2_SRC_DIR) / "Data" / "QuestRewards.lua"
-    if not qr_path.exists():
-        return []
-    text = qr_path.read_text(encoding="utf-8", errors="replace")
-
-    entries: list[dict[str, Any]] = []
-    # Enter the outer `return { ... }` table so each iteration reads one quest entry block.
-    outer_start = text.find("{")
-    if outer_start < 0:
-        return []
-    idx = outer_start + 1
-    while True:
-        start = text.find("{", idx)
-        if start < 0:
-            break
-        depth = 0
-        end = -1
-        in_str = False
-        esc = False
-        for pos in range(start, len(text)):
-            ch = text[pos]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-                continue
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end = pos + 1
-                    break
-        if end < 0:
-            break
-        block = text[start:end]
-        idx = end
-
-        if '["Act"]' not in block or '["Info"]' not in block:
-            continue
-
-        # Parse top-level scalar fields in this quest entry
-        str_fields = {m.group("k"): m.group("v").replace('\\"', '"') for m in _STR_FIELD_RE.finditer(block)}
-        num_fields = {m.group("k"): float(m.group("v")) for m in _NUM_FIELD_RE.finditer(block)}
-        bool_fields = {m.group("k"): (m.group("v") == "true") for m in _BOOL_FIELD_RE.finditer(block)}
-
-        if bool_fields.get("useConfig") is False and not include_passive_points:
-            continue
-
-        desc = str_fields.get("Description", "")
-        area = str_fields.get("Area", "")
-        info = str_fields.get("Info", "")
-        if not (desc and area and info):
-            continue
-
-        listed = re.search(r'\["Options"\]\s*=\s*\{(.*?)\n\s*\}', block, re.S)
-        entries.append(
-            {
-                "options": [
-                    ", ".join(part.strip() for part in re.split(r"\\[nt]", o) if part.strip())
-                    for o in re.findall(r'"((?:[^"\\]|\\.)*)"', listed.group(1) if listed else "")
-                ],
-                "act": int(num_fields.get("Act", 0)),
-                "area_level": int(num_fields.get("AreaLevel", 0)),
-                "description": desc,
-                "area": area,
-                "info": info,
-                "stat": str_fields.get("Stat", ""),
-                "has_options": '["Options"]' in block,
-                "config_key": f"quest{desc}{area}{info}",
-            }
-        )
-    return entries
+    return [
+        {
+            "options": [", ".join(part.strip() for part in option.split("\n") if part.strip()) for option in r["options"]],
+            **{k: r[k] for k in ("act", "area_level", "description", "area", "info", "stat", "config_key")},
+            "has_options": bool(r["options"]),
+        }
+        for r in quest_rewards.REWARDS
+        if include_passive_points or not r["points"]
+    ]
 
 
 def campaign_rewards() -> list[str]:
@@ -201,9 +126,8 @@ def build_progression_config(
     *,
     enemy_is_boss: str | None = None,
     extra_config: dict[str, Any] | None = None,
-    pob2_src_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Build PoB2 Config inputs enforcing exact campaign QuestRewards and resistance penalty."""
+    """Config inputs (enemy, quest rewards) for this point of the campaign, with its exact rewards and resistance penalty."""
     key = (profile_name or "endgame").strip().lower()
     if key not in PROGRESSION_PROFILES:
         valid = ", ".join(sorted(PROGRESSION_PROFILES))
@@ -217,7 +141,7 @@ def build_progression_config(
         "enemyIsBoss": enemy_is_boss if enemy_is_boss is not None else prof["default_boss"],
     }
 
-    for q in load_quest_rewards(pob2_src_dir):
+    for q in load_quest_rewards():
         if q.get("stat"):
             unlocked = (q["act"] < max_act) or (q["act"] == max_act and q["area_level"] <= max_area_lv)
             cfg[q["config_key"]] = bool(unlocked)
@@ -263,6 +187,12 @@ def check_config_inputs(config: dict[str, Any], options: list[dict[str, Any]]) -
         opt = known.get(key)
         if opt is None and key == "customMods":
             problems.append("'customMods' is not a config input here. Use set_custom_mods to add modifier text.")
+        elif key in quest_rewards.UNSUPPORTED_KEYS:
+            if value and value != "None":  # switching it off is what PoB2 already does
+                problems.append(
+                    f"PoB2 has no setting for '{key}' any more. Add the chosen reward's text with set_custom_mods, "
+                    f"group_title='{quest_rewards.CUSTOM_MODS_TITLE}'."
+                )
         elif opt is None:
             words = {w.lower() for w in _CONFIG_WORD_RE.findall(key)}
             words = (words - _CONFIG_FILLER) or words

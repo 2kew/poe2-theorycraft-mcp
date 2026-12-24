@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from poe2_mcp import item_classes
 from poe2_mcp.config import DB_PATH, POB2_DIR
 
 
@@ -987,10 +988,12 @@ def get_class_overview(conn: sqlite3.Connection, class_name: str | None = None) 
 
 
 def weapon_class(name: str) -> str:
-    """The game data's name for a weapon type: players write "Two Handed Sword" and "Quarterstaff", the data "Two Hand Sword" and "Staff"."""
+    """The game data's name for a weapon type: players write "Two Handed Sword", the data "Two Hand Sword".
+
+    A plain "staff" means a quarterstaff: no skill needs a caster staff, and the class the skills name is "Quarterstaff"."""
     wanted = re.sub(r"\b(one|two)[- ]?hand(?:ed)?\b", r"\1 hand", name.strip().lower())
-    wanted = {"quarterstaff": "staff", "quarterstaves": "staff", "warstaff": "staff", "trap tool": "trap", "trap tools": "trap"}.get(wanted, wanted)
-    known = ("Bow", "Claw", "Crossbow", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Spear", "Staff", "Talisman",
+    wanted = {"staff": "quarterstaff", "staves": "quarterstaff", "quarterstaves": "quarterstaff", "warstaff": "quarterstaff", "trap tool": "trap", "trap tools": "trap"}.get(wanted, wanted)
+    known = ("Bow", "Claw", "Crossbow", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Quarterstaff", "Spear", "Talisman",
              "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Trap", "Wand", "Sceptre", "None")  # fmt: skip
     exact = next((k for k in known if wanted in (k.lower(), f"{k.lower()}s")), None)
     if exact is None:
@@ -1079,9 +1082,12 @@ def search_uniques(
     where = ["1=1"]
     params: list[Any] = []
     if slot:
-        where.append("(LOWER(u.slot) LIKE ? OR LOWER(u.item_class) LIKE ?)")
-        s = f"%{slot.strip().lower()}%"
-        params.extend([s, s])
+        if slot.strip().lower() in ("shield", "shields"):
+            where.append(f"u.item_class IN {item_classes.SHIELD_SQL}")
+        else:
+            where.append("(LOWER(u.slot) LIKE ? OR LOWER(u.item_class) LIKE ?)")
+            s = f"%{slot.strip().lower()}%"
+            params.extend([s, s])
 
     expr = _build_fts_expr(query)
     if expr:
@@ -1290,10 +1296,13 @@ def search_bases_and_runes(
         params: list[Any] = []
         if slot_or_type:
             kind_of_item = slot_or_type.strip().lower()
-            # The game files call a quarterstaff a warstaff and list it with the caster staves.
-            where.append("(LOWER(b.slot) LIKE ? OR LOWER(b.item_class) LIKE ? OR LOWER(b.sub_type) LIKE ?)")
-            s = "%warstaff%" if "quarterstaff" in kind_of_item.replace(" ", "") else f"%{kind_of_item}%"
-            params.extend([s, s, s])
+            if item_classes.is_shield(kind_of_item.removesuffix("s")) or item_classes.is_quarterstaff(kind_of_item.replace(" ", "")):
+                classes = item_classes.classes_for(kind_of_item.replace("quarter staff", "quarterstaff"))
+                where.append(f"b.item_class IN ({', '.join('?' * len(classes))})")
+                params.extend(classes)
+            else:
+                where.append("(LOWER(b.slot) LIKE ? OR LOWER(b.item_class) LIKE ? OR LOWER(b.sub_type) LIKE ?)")
+                params.extend([f"%{kind_of_item}%"] * 3)
         if max_level is not None:
             where.append("b.req_level <= ?")
             params.append(max_level)
@@ -1313,7 +1322,7 @@ def search_bases_and_runes(
         if not rows and (words := f"{query} {slot_or_type or ''}".lower().strip()):
             classes = [c for (c,) in conn.execute("SELECT DISTINCT item_class FROM bases ORDER BY item_class")]
             out["no_match"] = (
-                f"No base matches '{words}'. Put the item type in slot_or_type ({', '.join(classes)}, Quarterstaff), or a defence type such as "
+                f"No base matches '{words}'. Put the item type in slot_or_type ({', '.join(classes)}, Shield), or a defence type such as "
                 "'Evasion/Energy Shield', and leave query empty or use part of a base's name."
             )
         out["bases"] = [
@@ -1321,7 +1330,7 @@ def search_bases_and_runes(
                 "name": r["name"],
                 "item_class": r["item_class"],
                 "slot": r["slot"],
-                **({"defences": r["sub_type"]} if r["sub_type"] and "Warstaff" not in r["sub_type"] else {}),
+                **({"defences": r["sub_type"]} if r["sub_type"] else {}),
                 "req_level": r["req_level"],
                 "req_str": r["req_str"],
                 "req_dex": r["req_dex"],

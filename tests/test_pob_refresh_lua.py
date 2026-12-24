@@ -9,11 +9,12 @@ from typing import Any
 
 import pytest
 
+from poe2_mcp import quest_rewards
 from poe2_mcp.config import POB2_RUNTIME_DIR, WORKSPACE_ROOT
 from poe2_mcp.pob_worker import LuaJITBridge
 
 
-ADDON_PATH = WORKSPACE_ROOT / "src" / "poe2_mcp" / "pob_refresh.lua"
+ADDON_PATH = Path(__file__).resolve().parents[1] / "src" / "poe2_mcp" / "pob_refresh.lua"
 RUNTIME_LUA_DIR = POB2_RUNTIME_DIR / "lua"
 
 
@@ -40,7 +41,7 @@ def _run_lua_scenario(
         env_entries = ", ".join(
             f"[{_lua_str(k)}] = {_lua_str(v)}" for k, v in env.items()
         )
-        load_snippet = f"assert(loadfile({addon_path_lua}))()"
+        load_snippet = f"{quest_rewards.LUA}\nassert(loadfile({addon_path_lua}))()"
         if load_twice:
             load_snippet = f"{load_snippet}\n{load_snippet}"
 
@@ -1070,6 +1071,7 @@ def test_concatenated_with_vendor_launch_lua_compiles_in_luajit() -> None:
     combined = (
         vendor_launch.read_text(encoding="utf-8").rstrip()
         + "\n\n-- === BEGIN POE2_MCP POB_REFRESH ADDON ===\n"
+        + quest_rewards.LUA
         + ADDON_PATH.read_text(encoding="utf-8").rstrip()
         + "\n-- === END POE2_MCP POB_REFRESH ADDON ===\n"
     )
@@ -1098,18 +1100,13 @@ return "compiled_ok"
 
 
 _IMPORT_GAPS = """
-data = { questRewards = {
-    { Act = 1, Description = "Act 1", Area = "Freythorn", Info = "King In The Mists", Stat = "+30 to Spirit", AreaLevel = 11, useConfig = true },
-    { Act = 1, Description = "Act 1", Area = "Hunting Grounds", Info = "Crowbell", Stat = "+2 Weapon Set Passive Skill Points", AreaLevel = 10, useConfig = false },
-    { Act = 2, Description = "Act 2", Area = "Valley of the Titans", Info = "Medallion", Options = { "a", "b" }, AreaLevel = 26, useConfig = true },
-    { Act = 5, Description = "Interlude 3", Area = "Kriar Village", Info = "Lythara", Stat = "+40 to Spirit", AreaLevel = 61, useConfig = true },
-} }
+data = {}
 launch.main = makeMain({
     initialAuthMode = "GETACCOUNTNAME",
     onDownloadCharacter = function(tab, l, charObj, callback)
         callback({
             name = charObj.name, level = LEVEL, class = charObj.class, league = charObj.league,
-            passives = { hashes = {}, quest_stats = { QUEST_STATS } },
+            passives = { hashes = {} },
             equipment = {
                 { id = "a", inventoryId = "Offhand", name = "Off", typeLine = "Dagger" },
                 SET2_WEAPON
@@ -1127,10 +1124,17 @@ local imported = ""
 build.importTab.ImportItemsAndSkills = function(self, charData)
     for _, item in ipairs(charData.equipment) do imported = imported .. item.inventoryId .. "," end
 end
-build.configTab = { input = {}, BuildModList = function() end }
+build.configTab = { input = {} }
+-- PoB2's tree has a node per reward. The character's `hashes` allocate the ones the character service sent.
+build.spec = { nodes = {}, allocNodes = {}, hashOverrides = {}, BuildAllDependsAndPaths = function() end }
+for _, id in ipairs({ 46213, 55625, 22820 }) do build.spec.nodes[id] = { id = id, isQuestReward = true } end
+for _, id in ipairs({ SENT_NODES }) do
+    build.spec.nodes[id].alloc = true
+    build.spec.allocNodes[id] = build.spec.nodes[id]
+end
 build.SaveDB = function(self)
     local on = {}
-    for key, value in pairs(self.configTab.input) do on[#on + 1] = key .. "=" .. tostring(value) end
+    for key, value in pairs(self.configTab.input) do if value then on[#on + 1] = key .. "=" .. tostring(value) end end
     table.sort(on)
     return "<PathOfBuilding2>" .. imported .. "|" .. table.concat(on, ";") .. "</PathOfBuilding2>"
 end
@@ -1138,33 +1142,35 @@ end
 
 
 @pytest.mark.parametrize(
-    "level, quest_stats, saved, assumed, set2_weapon",
+    "level, sent_nodes, saved, assumed, set2_weapon",
     [
-        # No reward line came with the character: fill in what the level says is done.
-        (85, '"62 [BrokenFace|Broken Boss Faces]"', "questAct 1FreythornKing In The Mists=true;questInterlude 3Kriar VillageLythara=true", 2, True),
+        # No reward came with the character: fill in what the level says is done.
+        (85, "", "questAct 1FreythornKing In The Mists=true;questInterlude 3Kriar VillageLythara=true", 2, True),
         (40, "", "questAct 1FreythornKing In The Mists=true", 1, False),
-        # Reward lines came: PoB2's own reading stands.
-        (85, '"+30 to [Spirit|Spirit]"', "", 0, True),
+        # One came: PoB2's own reading stands, also for the reward that is missing.
+        (85, "46213", "questAct 1FreythornKing In The Mists=true", 0, True),
     ],
 )
 def test_refresh_reports_what_the_import_left_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: int, quest_stats: str, saved: str, assumed: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: int, sent_nodes: str, saved: str, assumed: int,
     set2_weapon: bool,
 ) -> None:
     out = _run_lua_scenario(
         tmp_path,
         monkeypatch,
         env={"POE2_POB_ACTION": "refresh", "POE2_POB_CHARACTER": "ZetaShadow"},
-        scenario_lua=_IMPORT_GAPS.replace("LEVEL", str(level)).replace("QUEST_STATS", quest_stats).replace(
+        scenario_lua=_IMPORT_GAPS.replace("LEVEL", str(level)).replace("SENT_NODES", sent_nodes).replace(
             "SET2_WEAPON", '{ id = "w", inventoryId = "Weapon2", name = "Main", typeLine = "Dagger" },' if set2_weapon else ""
         ),
     )
     assert out["build_xml"] == f"<PathOfBuilding2>Offhand,{'Weapon2,' if set2_weapon else ''}IncursionArmLeft,{'Weapon,' if set2_weapon else ''}|{saved}</PathOfBuilding2>"
     notes = out["result"]["import_notes"]
+    assert "unconnected_passives" not in notes  # a reward's node has no path to it
     quests = notes.get("quest_rewards") or {"assumed": []}
     assert len(quests["assumed"]) == assumed
     if assumed:
-        assert quests["unknown_choices"] == ["Valley of the Titans (Medallion)"]
+        assert quests["unknown_choices"][0] == "Valley of the Titans (Medallion)"
+        assert ("Qimah (Seven Pillars)" in quests["unknown_choices"]) == (level > 66)
     assert notes["dropped_items"] == [{
         "slot": "IncursionArmLeft", "name": "", "base": "Maligaro's Perfection",
         "mods": ["Extract an additional [Impale|Impale] on Hit", "Grants Skill: Level 19 Extraction"],

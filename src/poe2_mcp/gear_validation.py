@@ -98,13 +98,8 @@ _RUNE_INFLUENCES = {
 # The game grants these tags at runtime through the Genesis Tree. PoB's exporter adds them to
 # every ring and belt base, so they must not count towards ordinary spawn weights here.
 _GENESIS_TAGS = frozenset({"genesis_tree_caster", "genesis_tree_minion"})
-_SHIELD_ESSENCE_CLASSES = ("TowerShield", "Buckler", "Targe", "CrestShield")
-_SHIELD_RUNE_SLOTS = {
-    "armour": "tower shield",
-    "evasion": "buckler",
-    "armour/evasion": "targe",
-    "armour/energy shield": "crest shield",
-}
+# Data/Essence.lua uses the game's own class names.
+_ESSENCE_CLASSES = {"Trap": "TrapTool", "Quarterstaff": "Warstaff", "Tower Shield": "TowerShield", "Crest Shield": "CrestShield"}
 # Some crafts have no spawn weights, only an id that names the kind of base they go on.
 _ID_BASE_HINTS = (
     (r"TwoHand|2H", {"twohand"}),
@@ -253,7 +248,11 @@ def _parse_item(raw_text: str, bases: dict[str, Any]) -> _Item:
 
     is_pob_text = any(re.fullmatch(r"Implicits: \d+", row) for row in rows)
     implicits_left: int | None = None
-    selected_variant: str | None = None
+    # Which text an item with several patch versions or choices has: "Selected Variant: 2", "Selected Version: 4" (the last
+    # one when none is named) and, for each group of choices, "Selected Variant Group: 1=13".
+    versions = sum(row.startswith("Version: ") for row in rows)
+    selected = {"version": str(versions)} if versions else {}
+    groups: dict[str, str] = {}
     header_flags: set[str] = set()
     in_reminder = False
     for row in rows:
@@ -301,8 +300,11 @@ def _parse_item(raw_text: str, bases: dict[str, Any]) -> _Item:
                 item.declared_runes.append(value.strip())
                 if value.lower() != "none":
                     item.rune_names.append(value.lower())
-        elif key == "Selected Variant":
-            selected_variant = value
+        elif key in ("Selected Variant", "Selected Version"):
+            selected[key.split()[1].lower()] = value
+        elif key == "Selected Variant Group" and "=" in value:
+            group, _, choice = value.partition("=")
+            groups[group.strip()] = choice.strip()
         elif key == "CatalystQuality":
             digits = re.search(r"\d+", value)
             item.catalyst_quality = int(digits.group()) if digits else 0
@@ -329,9 +331,14 @@ def _parse_item(raw_text: str, bases: dict[str, Any]) -> _Item:
             continue
         if "disabled" in flags:
             continue
-        if selected_variant and "variant" in tags:
-            if selected_variant not in re.findall(r"\d+", tags["variant"]):
+        ids = {name: re.findall(r"\d+", tags[name]) for name in ("version", "variant", "group") if name in tags}
+        if "version" in selected and "version" in ids and selected["version"] not in ids["version"]:
+            continue
+        if "group" in ids:
+            if groups and not any(groups.get(group) in ids.get("variant", ()) for group in ids["group"]):
                 continue
+        elif "variant" in selected and "variant" in ids and selected["variant"] not in ids["variant"]:
+            continue
         if "corruptedRange" in tags:
             item.uncertain.append("corrupted roll")
         try:
@@ -386,12 +393,7 @@ def _id_fits_base(mod_id: str, tags: frozenset[str]) -> bool:
 def _rune_slots(base: dict[str, Any]) -> set[str]:
     """Socketed-augment slot names for a base, as in PoB's Item:GetSocketedAugmentTypes."""
     kind = str(base.get("type") or "").lower()
-    sub_type = str(base.get("subType") or "").lower()
     slots = {kind}
-    if sub_type == "warstaff":
-        slots = {"quarterstaff"}
-    elif kind == "shield":
-        slots = {_SHIELD_RUNE_SLOTS.get(sub_type, kind)}
     if base.get("weapon"):
         slots.add("weapon")
     elif base.get("armour"):
@@ -554,13 +556,7 @@ def _mods_for_base(base_name: str, base_index: int) -> tuple[list[_Mod], list[_M
     if kind in ("Flask", "Charm"):
         return ordinary, []
 
-    if kind == "Shield":
-        classes = _SHIELD_ESSENCE_CLASSES
-    elif kind == "Staff" and sub_type:
-        classes = (sub_type,)
-    else:
-        classes = ({"Trap": "TrapTool"}.get(kind, kind),)
-    essence_ids = set().union(*(data.essences.get(name, set()) for name in classes))
+    essence_ids = data.essences.get(_ESSENCE_CLASSES.get(kind, kind), set())
     special += [replace(table[i], source="essence") for i in sorted(essence_ids) if i in table]
 
     influences = {tag for key, names in _RUNE_INFLUENCES.items() if key in tags for tag in names}
@@ -773,7 +769,7 @@ def _load_uniques() -> dict[str, _Unique]:
         key = str(name).lower()
         earlier = found[key].stats if key in found else ()
         # Some uniques moved to another base, and older drops keep theirs.
-        own = {str(base), *re.findall(r"^\{variant:[\d,]+\}([^\d\n]+)$", head, flags=re.M)}
+        own = {str(base), *re.findall(r"^(?:\{(?:variant|version):[\d,]+\})+([^{\d\n]+)$", head, flags=re.M)}
         own |= found[key].bases if key in found else set()
         found[key] = _Unique(str(name), frozenset(own), (*earlier, *stats))
     return found

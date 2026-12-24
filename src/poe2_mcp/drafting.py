@@ -48,7 +48,7 @@ _ASCENDANCY_FROM_LEVEL = 22
 _USUAL_WEAPONS = {
     "Warrior": ("One Hand Mace", "Two Hand Mace"), "Marauder": ("Two Hand Axe", "One Hand Axe", "Two Hand Mace", "One Hand Mace"), "Ranger": ("Bow",),
     "Huntress": ("Spear",), "Witch": ("Wand",), "Sorceress": ("Wand",), "Mercenary": ("Crossbow",), "Druid": ("Talisman", "Wand"),
-    "Duelist": ("One Hand Sword", "Two Hand Sword", "One Hand Axe", "Two Hand Axe"), "Monk": ("Staff",), "Shadow": ("Dagger", "Claw", "Trap"), "Templar": ("Flail", "Wand"),
+    "Duelist": ("One Hand Sword", "Two Hand Sword", "One Hand Axe", "Two Hand Axe"), "Monk": ("Quarterstaff",), "Shadow": ("Dagger", "Claw", "Trap"), "Templar": ("Flail", "Wand"),
 }  # fmt: skip
 # Weapons that only one kind of skill uses, so an attack that names no weapon is never measured with them.
 _SPECIAL_WEAPONS = ("Wand", "Sceptre", "Trap")
@@ -60,7 +60,7 @@ def _weapons_of(weapon_types: str | None, tags_json: str | None, gem_type: str |
     if not kinds and gem_type == "Attack" and '"trap"' in str(tags_json or ""):
         return ["Trap"]
     return kinds
-_WEAPON_LABELS = {"Staff": "Quarterstaff", "Wand": "Wand, or any caster weapon"}
+_WEAPON_LABELS = {"Wand": "Wand, or any caster weapon"}
 _ASCENDANCY_ORDER: dict[str, list[str]] = {}  # build_id -> ascendancy passives in the order they were taken
 _NEEDS_SETUP_RE = re.compile(r"corpse|frozen enem|heavy stunned enem|primed", re.I)
 # Skills that can only be used with a resource another skill builds. PoB2 counts them used back to back.
@@ -154,7 +154,9 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
     if skill.get("unarmed") or skill.get("hollow_palm"):
         return _arm_unarmed(client, conn, build_id, skill)
     kinds = skill["weapon_types"]
-    if skill.get("weapon_base") and not (weapon_type and draft_preferences.resolve_weapon(weapon_type, db.weapon_class) != _class_of(conn, skill["weapon_base"])):
+    if skill.get("fixed_weapon") and not skill.get("weapon_base"):
+        return str(client.call("get_stats", build_id=build_id)["stats"]["equipment"]["Weapon 1"]["base_name"])  # the unique that grants the main skill
+    if skill.get("weapon_base"):
         # This base grants the main skill, so it stays in the main hand.
         client.call("equip_item", build_id=build_id, slot_name="Weapon 1", raw_text=gearing._plain(conn, "Weapon 1", skill["weapon_base"], level))
         gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=["Weapon 1"], weapon_base=skill["weapon_base"], replace=True, stage=stage)
@@ -240,7 +242,7 @@ def _arm_with_shield(client: PoB2Client, conn: sqlite3.Connection, build_id: str
 def _typical_shield(conn: sqlite3.Connection, level: int) -> str | None:
     """An ordinary rare armour shield, so that shield attacks are compared with the shield they hit with. None below the first shield."""
     row = conn.execute(
-        "SELECT name FROM bases WHERE item_class = 'Shield' AND sub_type = 'Armour' AND req_level <= ? AND name NOT LIKE 'Runeforged %' "
+        "SELECT name FROM bases WHERE item_class = 'Tower Shield' AND req_level <= ? AND name NOT LIKE 'Runeforged %' "
         "AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name LIMIT 1", (max(level, 1),),
     ).fetchone()
     if row is None:
@@ -869,7 +871,7 @@ def rank_main_skills(
         usual_weapons = [db.weapon_class(w) for w in _USUAL_WEAPONS.get(class_name.strip().title(), ())]
         for kind in gearing.WEAPON_KINDS:
             row = conn.execute(
-                "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+                "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? "
                 "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC LIMIT 1", (kind, max(level, 1)),
             ).fetchone()
             if row:
@@ -1172,7 +1174,7 @@ def _weapon_for(conn: sqlite3.Connection, label: str, level: int) -> list[str]:
     if kind == "any":
         return []
     row = conn.execute(
-        "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+        "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? "
         "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name LIMIT 1", (kind, max(level, 1)),
     ).fetchone()
     return [row["name"]] if row else []
@@ -1249,11 +1251,26 @@ def _link_source(client: PoB2Client, conn: sqlite3.Connection, build_id: str, sk
         return
     name = skill["source"]["name"]
     index = _index_of(client, build_id, name)
-    client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=False)
     side = next(s for s in sides if s["skill"] == name)
-    side["supports"] = _link(client, conn, build_id, skill["source"]["link"], index, level, stage, excluded=excluded)
-    client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
-    _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
+    before = _trigger_rate(client, build_id)
+    for _ in range(4):
+        side["supports"] = _link(client, conn, build_id, skill["source"]["link"], index, level, stage, excluded=excluded)
+        client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
+        _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
+        if not before or _trigger_rate(client, build_id):
+            return
+        # A support stopped the trigger altogether, such as one that forbids critical hits for Cast on Critical.
+        stops = set()
+        for name in side["supports"]:
+            _set_skill(client, build_id, index, [*skill["source"]["link"], *(s for s in side["supports"] if s != name)], level, main=False)
+            if _trigger_rate(client, build_id):
+                stops.add(name)
+        excluded = frozenset(excluded | (stops or set(side["supports"])))
+        client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=False)
+
+
+def _trigger_rate(client: PoB2Client, build_id: str) -> float:
+    return float(((client.call("get_stats", build_id=build_id)["stats"]["offense"]).get("trigger") or {}).get("triggers_per_s") or 0)
 
 
 def _save_source_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], sides: list[dict[str, Any]], level: int) -> list[str]:
@@ -1354,8 +1371,10 @@ def draft_stage(
         index = int(stats.get("group_index") or (_main_group(stats) or {}).get("index") or 1)
         _reselect(client, build_id, index)
         # A trigger is only as good as the skill that sets it off, so the weapon has to suit that one.
-        wielder = skill.get("source") or skill
+        wielder = {**(skill.get("source") or skill), **{k: skill[k] for k in ("weapon_base", "fixed_weapon") if skill.get(k)}}
         weapon = _arm(client, conn, build_id, wielder, weapon_type or skill.get("source_weapon"), level, price, stage)
+        if skill.get("source"):
+            skill_sources.quiet_plain_attack(client, build_id)
     except (RuntimeError, ValueError):
         client.call("delete_session", build_id=build_id)
         raise

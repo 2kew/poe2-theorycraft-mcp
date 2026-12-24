@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-/RFyGO6Ofh6zDMonass6ZuCU65S+hg9kwr6EH2faoVE='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Vpw3v64THSpzUJAmy6Huqmq2/+3wDLvcH/9jghNL6r0='; style-src 'unsafe-inline'; img-src 'self' data: https://cdn.poe2db.tw; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>PoE2 Patch 1.0 Build Guide Viewer</title>
 <style>
 :root {
@@ -1801,7 +1801,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
   function parsePobItemBlockJs(rawText, sortedBases) {
     const lines = String(rawText || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     if (!lines.length) return null;
-    const META_PRE = ["Unique ID:","Item Level:","Quality:","Sockets:","Rune:","LevelReq:","Implicits:","Armour:","Evasion:","Energy Shield:","Ward:","Charm Slots:","ArmourBasePercentile:","EvasionBasePercentile:","EnergyShieldBasePercentile:","Variant:","Selected Variant:","Has Alt Variant:","Selected Alt Variant:","Radius:","Crafted:","Prefix:","Suffix:","Catalyst:","Corrupted","Mirrored","Split","Sanctified","Unidentified","Limited to:"];
+    const META_PRE = ["Unique ID:","Item Level:","Quality:","Sockets:","Rune:","LevelReq:","Implicits:","Armour:","Evasion:","Energy Shield:","Ward:","Charm Slots:","ArmourBasePercentile:","EvasionBasePercentile:","EnergyShieldBasePercentile:","Variant:","Selected Variant:","Selected Variant Group:","Version:","Selected Version:","Has Alt Variant:","Selected Alt Variant:","Radius:","Crafted:","Prefix:","Suffix:","Catalyst:","Corrupted","Mirrored","Split","Sanctified","Unidentified","Limited to:"];
     const isMeta = (s) => META_PRE.some(p => s.startsWith(p));
     let idx = 0;
     let rarity = "rare";
@@ -1843,7 +1843,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     while (idx < lines.length) {
       const ln = lines[idx++];
       if (ln === "Corrupted") { cor = true; continue; }
-      if (/^(Unique ID|Variant|Selected Variant|Radius|Prefix|Suffix):/.test(ln)) continue;
+      if (/^(Unique ID|Variant|Selected Variant|Selected Variant Group|Version|Selected Version|Radius|Prefix|Suffix):/.test(ln)) continue;
       const c = cleanLine(ln);
       if (c.txt) mods.push(c.txt);
     }
@@ -4246,13 +4246,23 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     const r = Array.isArray(v) ? v : [v, v];
     return r.length === 2 && r.every(hasDps) && r[0] <= r[1] ? r : null;
   }
+  // What a mechanic adds may start at 0: "nothing if the explosion misses".
+  function gapRange(v) {
+    const r = Array.isArray(v) ? v : [v, v];
+    return r.length === 2 && r.every(n => typeof n === "number" && isFinite(n) && n >= 0) && r[0] <= r[1] && r[1] > 0 ? r : null;
+  }
   function fmtRange(v) {
-    const r = dmgRange(v);
+    const r = gapRange(v);
     const show = n => n < 10 ? String(Number(n.toPrecision(2))) : fmtNum(n);
     return !r ? "" : show(r[0]) === show(r[1]) ? show(r[0]) : show(r[0]) + " to " + show(r[1]);
   }
   const DMG_KEYS = [["ordinary", "Ordinary"], ["buffed", "Buffed"], ["rotation", "Rotation"]];
+  const CONFIDENCE_TAGS = { estimate: " (estimate, not measured)", recorded: " (recorded in game)", unverified: " (not verified against PoB2)" };
 
+  // A mana figure the author wrote from PoB2's unmeasured 0 mana: kept as written, marked as unverified.
+  function manaMark(p, text) {
+    return asList(p.unverified_mana).includes(text) ? ' <strong>[' + esc(p.mana_note || "unverified") + ']</strong>' : "";
+  }
   function getDamageProfiles(st) {
     const all = st.damage_profiles || {};
     return DMG_KEYS.filter(([k]) => all[k] && typeof all[k] === "object").map(([k, label]) => ({ label, p: all[k] }));
@@ -4268,10 +4278,11 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     if (!rows.length && !sustain && !mapping) return "";
     return '<div class="subpanel"><h4>Damage Estimates</h4>' + mapping + sustain + rows.map(({ label, p }) => {
       const what = [p.skill, p.variant].filter(Boolean).map(esc).join(", ");
-      return '<div class="dmg-row"><strong>' + label + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
+      const tag = CONFIDENCE_TAGS[p.confidence] || (p.confidence === "unknown" && (hasDps(p.dps) || dmgRange(p.total_damage)) ? " (basis not stated)" : "");
+      return '<div class="dmg-row"><strong>' + label + tag + ': ' + (hasDps(p.dps) ? fmtDps(p.dps) + ' DPS' : dmgRange(p.total_damage) ? 'about ' + fmtRange(p.total_damage) + ' damage per combo' : fmtDps(p.dps)) + '</strong>' +
         (what ? ' &mdash; ' + what : '') + (p.enemy ? ' vs ' + esc(p.enemy) : '') +
-        (asList(p.assumptions).length ? '<div class="dmg-meta">Assumes: ' + esc(asList(p.assumptions).join("; ")) + '</div>' : '') +
-        (p.method ? '<div class="dmg-meta">Method: ' + esc(p.method) + '</div>' : '') + '</div>';
+        (asList(p.assumptions).length ? '<div class="dmg-meta">Assumes: ' + asList(p.assumptions).map(a => esc(a) + manaMark(p, a)).join("; ") + '</div>' : '') +
+        (p.method ? '<div class="dmg-meta">Method: ' + esc(p.method) + manaMark(p, p.method) + '</div>' : '') + '</div>';
     }).join("") + '</div>';
   }
 
@@ -4289,7 +4300,7 @@ details.fold-card > summary::-webkit-details-marker { display: none; }
     if (!rows.length) return "";
     // The counted/not counted line comes from the checked fields, so the text next to it cannot contradict it unnoticed.
     const figures = st.damage_profiles || {};
-    const figureOf = g => dmgRange(g.adds) && DMG_KEYS.find(([k]) => k === g.counted_in && figures[k] && (hasDps(figures[k].dps) || dmgRange(figures[k].total_damage)));
+    const figureOf = g => gapRange(g.adds) && DMG_KEYS.find(([k]) => k === g.counted_in && figures[k] && (hasDps(figures[k].dps) || dmgRange(figures[k].total_damage)));
     const list = (title, some) => !some.length ? "" : '<div class="dmg-row"><strong>' + title + '</strong></div>' + some.map(g => {
       const figure = figureOf(g);
       return '<div class="dmg-row"><strong>' + esc(g.mechanic) + '</strong>: ' + esc(g.effect) + '<div class="dmg-meta">' +

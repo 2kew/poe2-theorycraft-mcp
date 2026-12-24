@@ -124,7 +124,7 @@ ATTR_SWITCHES: dict[int, str] = {
 # Next Act 3 route continues from the Stage 2 tree (verified by BFS in plan_problems / next_targets).
 NEXT_TARGETS = ["Oath of the Brotherhood", "Silent Steps", "Perandus Heirloom", "Blighted Blade"]
 
-# Campaign quest passive points (PoB2 Data/QuestRewards.lua `questPoints`): (area level, points, source).
+# Campaign quest passive points (poe2_mcp.quest_rewards): (area level, points, source).
 QUEST_POINTS = [
     (10, 2, "Crowbell (Hunting Grounds)"),
     (12, 2, "Una's Lute (Ogham Farmlands)"),

@@ -19,7 +19,7 @@ POB2_DIR: Path = Path(os.environ.get("POE2_POB2_DIR", str(VENDOR_DIR / "pob2")))
 POB2_SRC_DIR: Path = POB2_DIR / "src"
 POB2_RUNTIME_DIR: Path = POB2_DIR / "runtime"
 # The PoB2 revision this version of the project was tested with. Setup installs exactly this one.
-TESTED_POB2_COMMIT = "9e06f6a0697320471d6dd78bd950117232ed5d00"
+TESTED_POB2_COMMIT = "cce19dded62c037ef570ebbcb7080dc18adb83cb"
 POB2_REMOTE = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git"
 DATA_DIR: Path = WORKSPACE_ROOT / "data"
 DATAMINE_DIR: Path = Path(

@@ -466,7 +466,7 @@ def test_an_unknown_option_is_an_error_and_not_ignored():
 def test_weapon_types_match_whole_names():
     for wanted, forbidden in (("Bow", "Crossbow"), ("Quarterstaff", "Bow")):
         rows = server.search_gems(weapon_type=wanted, limit=50)
-        assert rows and all(("Staff" if wanted == "Quarterstaff" else wanted) in r["weapon_types"] for r in rows)
+        assert rows and all(wanted in r["weapon_types"] for r in rows)
         assert any(forbidden not in r["weapon_types"] for r in rows)
     with pytest.raises(Exception, match="Use one of"):
         server.search_gems(weapon_type="Laser")
@@ -614,13 +614,17 @@ def test_the_stats_say_which_damage_number_to_quote():
 
 
 def test_one_quest_gives_one_of_its_rewards():
-    """Seven Pillars gives one choice. Typing two of its choices in a quest block, or one beside PoB2's own setting, is changing numbers by hand."""
+    """A quest gives one choice. Typing two of Seven Pillars' choices in a quest block, or one of a quest beside PoB2's own setting, is changing numbers by hand."""
     build_id = server.create_build("Monk", level=70, name="Pillars")["build_id"]
     server.set_custom_mods(build_id, mods=["12% increased Cooldown Recovery Rate"], group_title="Campaign Quest Rewards")
     assert "custom_modifiers_active" not in str(server.get_build_stats(build_id))
-    server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "+5 to all Attributes"})
+    with pytest.raises(ValueError, match="set_custom_mods"):
+        server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "+5 to all Attributes"})
+    server.set_custom_mods(build_id, mods=["25% increased Stun Threshold"], group_title="Campaign Quest Rewards", mode="replace")
+    assert "custom_modifiers_active" not in str(server.get_build_stats(build_id))
+    server.set_config(build_id, config={"questAct 3Venom CryptsVenom Draught": "25% increased Mana Regeneration Rate"})
     assert "custom_modifiers_active" in str(server.get_build_stats(build_id)), "PoB2's own setting already picks this quest's reward"
-    server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "None"})
+    server.set_config(build_id, config={"questAct 3Venom CryptsVenom Draught": "None"})
     server.set_custom_mods(build_id, mods=["12% increased Cooldown Recovery Rate", "+5% to all Elemental Resistances"], group_title="Campaign Quest Rewards", mode="replace")
     stats = str(server.get_build_stats(build_id))
     assert "custom_modifiers_active" in stats and "all Elemental Resistances" in stats
