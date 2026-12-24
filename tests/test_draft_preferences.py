@@ -14,7 +14,7 @@ from poe2_mcp import db, draft_preferences as prefs, drafting, server
     [
         ("big hammer", "Two Hand Mace"), ("a big hammer that blows up the screen", "Two Hand Mace"), ("two handed mace", "Two Hand Mace"),
         ("Two-Handed Mace", "Two Hand Mace"), ("2h mace", "Two Hand Mace"), ("hammer", "Two Hand Mace"), ("one handed hammer", "One Hand Mace"),
-        ("Shadow dagger", "Dagger"), ("daggers", "Dagger"), ("knives", "Dagger"), ("greatsword", "Two Hand Sword"), ("quarterstaff", "Staff"),
+        ("Shadow dagger", "Dagger"), ("daggers", "Dagger"), ("knives", "Dagger"), ("greatsword", "Two Hand Sword"), ("quarterstaff", "Quarterstaff"), ("staff", "Quarterstaff"),
         ("xbow", "Crossbow"), ("bows", "Bow"),
     ],
 )  # fmt: skip

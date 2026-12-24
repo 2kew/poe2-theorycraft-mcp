@@ -783,7 +783,7 @@ def _build_index_html(docs_dir: Path) -> Path:
   function parsePobItemBlockJs(rawText, sortedBases) {{
     const lines = String(rawText || "").split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
     if (!lines.length) return null;
-    const META_PRE = ["Unique ID:","Item Level:","Quality:","Sockets:","Rune:","LevelReq:","Implicits:","Armour:","Evasion:","Energy Shield:","Ward:","Charm Slots:","ArmourBasePercentile:","EvasionBasePercentile:","EnergyShieldBasePercentile:","Variant:","Selected Variant:","Has Alt Variant:","Selected Alt Variant:","Radius:","Crafted:","Prefix:","Suffix:","Catalyst:","Corrupted","Mirrored","Split","Sanctified","Unidentified","Limited to:"];
+    const META_PRE = ["Unique ID:","Item Level:","Quality:","Sockets:","Rune:","LevelReq:","Implicits:","Armour:","Evasion:","Energy Shield:","Ward:","Charm Slots:","ArmourBasePercentile:","EvasionBasePercentile:","EnergyShieldBasePercentile:","Variant:","Selected Variant:","Selected Variant Group:","Version:","Selected Version:","Has Alt Variant:","Selected Alt Variant:","Radius:","Crafted:","Prefix:","Suffix:","Catalyst:","Corrupted","Mirrored","Split","Sanctified","Unidentified","Limited to:"];
     const isMeta = (s) => META_PRE.some(p => s.startsWith(p));
     let idx = 0;
     let rarity = "rare";
@@ -825,7 +825,7 @@ def _build_index_html(docs_dir: Path) -> Path:
     while (idx < lines.length) {{
       const ln = lines[idx++];
       if (ln === "Corrupted") {{ cor = true; continue; }}
-      if (/^(Unique ID|Variant|Selected Variant|Radius|Prefix|Suffix):/.test(ln)) continue;
+      if (/^(Unique ID|Variant|Selected Variant|Selected Variant Group|Version|Selected Version|Radius|Prefix|Suffix):/.test(ln)) continue;
       const c = cleanLine(ln);
       if (c.txt) mods.push(c.txt);
     }}

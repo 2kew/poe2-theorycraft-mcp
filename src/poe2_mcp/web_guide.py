@@ -364,6 +364,9 @@ _POB_ITEM_META_PREFIXES = (
     "EnergyShieldBasePercentile:",
     "Variant:",
     "Selected Variant:",
+    "Selected Variant Group:",
+    "Version:",
+    "Selected Version:",
     "Has Alt Variant:",
     "Selected Alt Variant:",
     "Radius:",
@@ -483,7 +486,7 @@ def _parse_pob_item_block(raw_text: str, base_names_desc: list[str] | None = Non
         if ln == "Corrupted":
             corrupted = True
             continue
-        if any(ln.startswith(p) for p in ("Unique ID:", "Variant:", "Selected Variant:", "Radius:", "Prefix:", "Suffix:")):
+        if any(ln.startswith(p) for p in ("Unique ID:", "Variant:", "Selected Variant:", "Selected Variant Group:", "Version:", "Selected Version:", "Radius:", "Prefix:", "Suffix:")):
             continue
         cleaned, _ = _clean_pob_mod_line(ln)
         if cleaned:

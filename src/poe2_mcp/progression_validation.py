@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from poe2_mcp import db, draft_preferences
+from poe2_mcp import db, draft_preferences, item_classes, quest_rewards
 from poe2_mcp.config import DB_PATH, POB2_SRC_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec, LevelingStep, ProgressionStageSpec, SkillGroupSpec
 from poe2_mcp.pob_codec import decode_pob_code
@@ -239,27 +239,18 @@ def quest_reward_choices(level: int) -> list[dict[str, Any]]:
     """Every quest reward a character of this level can have: its PoB2 config key and its options.
 
     Each option maps its lines (text with the number as '#') to their numbers. A quest gives exactly one option."""
-    path = Path(POB2_SRC_DIR) / "Data" / "QuestRewards.lua"
-    if not path.is_file():
-        return []
     out: list[dict[str, Any]] = []
-    for block in path.read_text(encoding="utf-8", errors="replace").split('["Act"]')[1:]:
-        area = re.search(r'\["AreaLevel"\]\s*=\s*(\d+)', block)
-        if not area or int(area.group(1)) > level + _QUEST_LEVEL_SLACK:
+    for reward in quest_rewards.REWARDS:
+        if reward["points"] or reward["area_level"] > level + _QUEST_LEVEL_SLACK:
             continue
-        field = {k: v for k, v in re.findall(r'\["(Description|Area|Info)"\]\s*=\s*"([^"]*)"', block)}
-        stat = re.findall(r'\["Stat"\]\s*=\s*"([^"]+)"', block)
-        texts = stat or re.findall(r'^\s*"([^"]+)",?\s*$', block, re.M)
         options = []
-        for text in texts:
+        for text in reward["options"] or (reward["stat"],):
             option: dict[str, float] = {}
-            for line in text.split("\\n\\t"):
+            for line in text.split("\n"):
                 if m := re.search(r"\d+(?:\.\d+)?", line):
                     option[quest_line_key(line)] = option.get(quest_line_key(line), 0) + float(m.group())
-            if option:
-                options.append(option)
-        if options:
-            out.append({"config_key": f"quest{field.get('Description', '')}{field.get('Area', '')}{field.get('Info', '')}", "options": options})
+            options.append(option)
+        out.append({"config_key": reward["config_key"], "options": options})
     return out
 
 
@@ -267,22 +258,9 @@ def quest_line_key(line: str) -> str:
     return re.sub(r"\d+(?:\.\d+)?", "#", line.strip()).lower()
 
 
-def _load_quest_points(src: Path) -> tuple[tuple[int, int], ...]:
-    path = src / "Data" / "QuestRewards.lua"
-    if not path.is_file():
-        return ()
-    out = []
-    for block in path.read_text(encoding="utf-8", errors="replace").split('["Act"]')[1:]:
-        points = re.search(r'\["questPoints"\]\s*=\s*(\d+)', block)
-        area = re.search(r'\["AreaLevel"\]\s*=\s*(\d+)', block)
-        if points and area:
-            out.append((int(area.group(1)), int(points.group(1))))
-    return tuple(sorted(out))
-
-
 def _game_data(db_path: Path, src: Path) -> _GameData:
     """Cached game data, reloaded when a patch sync rewrites the index or the PoB2 tables."""
-    files = (db_path, src / "Data" / "Gems.lua", src / "Data" / "QuestRewards.lua")
+    files = (db_path, src / "Data" / "Gems.lua")
     return _load_game_data(db_path, src, tuple(f.stat().st_mtime_ns if f.is_file() else 0 for f in files))
 
 
@@ -335,7 +313,7 @@ def _load_game_data(db_path: Path, src: Path, _mtimes: tuple[int, ...]) -> _Game
         gems_by_effect=by_effect,
         gems_by_name=by_name,
         gem_re=_name_regex(g.name for g in by_name.values() if g.tier > 0),
-        quest_points=_load_quest_points(src),
+        quest_points=quest_rewards.passive_points(),
         bases=bases,
         # One-word bases ("Ring", "Ruby", "Garment") are ordinary words in prose.
         base_re=_name_regex(name for name, _, _ in bases.values() if " " in name),
@@ -540,6 +518,7 @@ class _Validator:
     def __init__(self, data: _GameData) -> None:
         self.data = data
         self.requested_weapon = ""
+        self.requested_words = ""
         self.findings: list[Finding] = []
 
     def add(self, severity: str, code: str, path: str, message: str) -> None:
@@ -1004,7 +983,7 @@ class _Validator:
             path = f"{at}.gear_bases[{i}]"
             base = self.data.base_in(str(name))
             held = self.data.weapon_classes.get(base[0].lower()) if base else None
-            if self.requested_weapon and held and held != self.requested_weapon:
+            if self.requested_weapon and held and not item_classes.fits_request(self.requested_weapon, held, self.requested_words):
                 self.add("error", "wrong_player_weapon", path,
                          f"{base[0]} is a {held}. Use a {self.requested_weapon} from the start of this step.")
             if base is None:
@@ -1103,6 +1082,7 @@ def validate_progression(
     data = _game_data(Path(db_path or DB_PATH), Path(pob_src_dir or POB2_SRC_DIR))
     check = _Validator(data)
     if getattr(spec, "requested_weapon", ""):
+        check.requested_words = spec.requested_weapon
         try:
             if draft_preferences.asks_for_shield(spec.requested_weapon):
                 check.requested_weapon = draft_preferences.shield_main_hand(spec.requested_weapon) or ""
@@ -1114,7 +1094,6 @@ def validate_progression(
         label
         for label, present in (
             ("gem levels (PoB2 Data/Gems.lua and Data/Skills)", any(g.levels for g in data.gems_by_name.values())),
-            ("quest points (PoB2 Data/QuestRewards.lua)", data.quest_points),
             ("item bases (data/poe2.db)", data.bases),
             ("passive nodes (data/poe2.db)", data.node_types),
         )

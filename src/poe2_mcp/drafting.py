@@ -48,7 +48,7 @@ _ASCENDANCY_FROM_LEVEL = 22
 _USUAL_WEAPONS = {
     "Warrior": ("One Hand Mace", "Two Hand Mace"), "Marauder": ("Two Hand Axe", "One Hand Axe", "Two Hand Mace", "One Hand Mace"), "Ranger": ("Bow",),
     "Huntress": ("Spear",), "Witch": ("Wand",), "Sorceress": ("Wand",), "Mercenary": ("Crossbow",), "Druid": ("Talisman", "Wand"),
-    "Duelist": ("One Hand Sword", "Two Hand Sword", "One Hand Axe", "Two Hand Axe"), "Monk": ("Staff",), "Shadow": ("Dagger", "Claw", "Trap"), "Templar": ("Flail", "Wand"),
+    "Duelist": ("One Hand Sword", "Two Hand Sword", "One Hand Axe", "Two Hand Axe"), "Monk": ("Quarterstaff",), "Shadow": ("Dagger", "Claw", "Trap"), "Templar": ("Flail", "Wand"),
 }  # fmt: skip
 # Weapons that only one kind of skill uses, so an attack that names no weapon is never measured with them.
 _SPECIAL_WEAPONS = ("Wand", "Sceptre", "Trap")
@@ -60,7 +60,7 @@ def _weapons_of(weapon_types: str | None, tags_json: str | None, gem_type: str |
     if not kinds and gem_type == "Attack" and '"trap"' in str(tags_json or ""):
         return ["Trap"]
     return kinds
-_WEAPON_LABELS = {"Staff": "Quarterstaff", "Wand": "Wand, or any caster weapon"}
+_WEAPON_LABELS = {"Wand": "Wand, or any caster weapon"}
 _ASCENDANCY_ORDER: dict[str, list[str]] = {}  # build_id -> ascendancy passives in the order they were taken
 _NEEDS_SETUP_RE = re.compile(r"corpse|frozen enem|heavy stunned enem|primed", re.I)
 # Skills that can only be used with a resource another skill builds. PoB2 counts them used back to back.
@@ -221,7 +221,7 @@ def _arm_with_shield(client: PoB2Client, conn: sqlite3.Connection, build_id: str
 def _typical_shield(conn: sqlite3.Connection, level: int) -> str | None:
     """An ordinary rare armour shield, so that shield attacks are compared with the shield they hit with. None below the first shield."""
     row = conn.execute(
-        "SELECT name FROM bases WHERE item_class = 'Shield' AND sub_type = 'Armour' AND req_level <= ? AND name NOT LIKE 'Runeforged %' "
+        "SELECT name FROM bases WHERE item_class = 'Tower Shield' AND req_level <= ? AND name NOT LIKE 'Runeforged %' "
         "AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name LIMIT 1", (max(level, 1),),
     ).fetchone()
     if row is None:
@@ -840,7 +840,7 @@ def rank_main_skills(
         usual_weapons = [db.weapon_class(w) for w in _USUAL_WEAPONS.get(class_name.strip().title(), ())]
         for kind in gearing.WEAPON_KINDS:
             row = conn.execute(
-                "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+                "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? "
                 "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC LIMIT 1", (kind, max(level, 1)),
             ).fetchone()
             if row:
@@ -1143,7 +1143,7 @@ def _weapon_for(conn: sqlite3.Connection, label: str, level: int) -> list[str]:
     if kind == "any":
         return []
     row = conn.execute(
-        "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+        "SELECT name FROM bases WHERE item_class = ? AND req_level <= ? "
         "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name LIMIT 1", (kind, max(level, 1)),
     ).fetchone()
     return [row["name"]] if row else []

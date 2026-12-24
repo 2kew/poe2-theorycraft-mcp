@@ -16,7 +16,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, Iterable
 
-from poe2_mcp import db, draft_preferences, discovery_scope
+from poe2_mcp import db, draft_preferences, discovery_scope, item_classes
 from poe2_mcp import player_limits as _pl
 from poe2_mcp.interactions import (
     _AILMENT_VERB_EFFECT_RE,
@@ -132,13 +132,14 @@ _SWAP_RE = re.compile(r"\bweapon set\b|\bweapon swap\b|\bswap(?:ping)? weapons?\
 
 # Weapon words in modifier text and the weapon classes they cover. A line naming only other weapons is never offered.
 _ONE_HAND = {"Claw", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Spear", "Wand", "Sceptre"}
-_TWO_HAND = {"Bow", "Crossbow", "Staff", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword"}
+_TWO_HAND = {"Bow", "Crossbow", "Quarterstaff", "Staff", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword"}
 _WEAPON_WORDS: list[tuple[re.Pattern[str], set[str]]] = [
     (re.compile(r"\bcrossbows?\b", re.I), {"Crossbow"}),
     (re.compile(r"(?<!cross)\bbows?\b", re.I), {"Bow"}),
     (re.compile(r"\bquivers?\b", re.I), {"Bow"}),
     (re.compile(r"\bspears?\b", re.I), {"Spear"}),
-    (re.compile(r"\b(?:quarter)?staff\b|\b(?:quarter)?staves\b", re.I), {"Staff"}),
+    (re.compile(r"\bquartersta(?:ff|ves)\b", re.I), {"Quarterstaff"}),
+    (re.compile(r"\bsta(?:ff|ves)\b", re.I), {"Staff"}),
     (re.compile(r"\bmaces?\b", re.I), {"One Hand Mace", "Two Hand Mace"}),
     (re.compile(r"\bswords?\b", re.I), {"One Hand Sword", "Two Hand Sword"}),
     (re.compile(r"\baxes?\b", re.I), {"One Hand Axe", "Two Hand Axe"}),
@@ -623,7 +624,7 @@ class _Context:
                     return False  # another weapon's unique: never offered to this build
             if ic == "Quiver" and "Bow" not in allowed:
                 return False
-            if ic in ("Shield", "Focus") and allowed and not allowed & _ONE_HAND:
+            if (ic == "Focus" or item_classes.is_shield(ic)) and allowed and not allowed & _ONE_HAND:
                 return False
         if kind in ("support", "skill", "meta") and not granting:
             if e["availability"] == "non_craftable" and not self.granted_by(e["name"]):
@@ -1428,7 +1429,7 @@ def limit_reason(conn: sqlite3.Connection, concept: dict[str, Any], limits: dict
 
 def _row_weapon(row: dict[str, Any]) -> str:
     label = str(row.get("weapon") or "")
-    return {"Quarterstaff": "Staff", "Wand, or any caster weapon": "Wand"}.get(label, label)
+    return {"Wand, or any caster weapon": "Wand"}.get(label, label)
 
 
 def generate_concepts(

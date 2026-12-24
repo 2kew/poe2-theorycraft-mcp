@@ -259,14 +259,14 @@ local function installRefreshAddon()
 		return true
 	end
 
-	-- The character service can leave the campaign rewards out of `quest_stats`. PoB2 then switches every
-	-- reward off, which drops up to 100 Spirit and a lot of resistance and life. When no reward line was
+	-- PoB2 holds campaign rewards as passive tree nodes, which a character's `hashes` name. The character
+	-- service can leave them out, which drops up to 100 Spirit and a lot of resistance and life. When none was
 	-- sent, switch on the fixed rewards the character's level says are done, and name the choice rewards.
+	-- TC_QUEST_REWARDS and the TC_ functions come from quest_rewards.py, placed before this file.
 	local function fillMissingQuestRewards(build, charData)
-		local configTab = build.configTab
-		local rewards = type(data) == "table" and data.questRewards
+		local spec = build.spec
 		local level = tonumber(charData.level)
-		if type(configTab) ~= "table" or type(configTab.input) ~= "table" or type(rewards) ~= "table" or not level then
+		if type(spec) ~= "table" or type(spec.nodes) ~= "table" or not level or TC_HasQuestNodes(spec) then
 			return nil
 		end
 		local passives = type(charData.passives) == "table" and charData.passives or {}
@@ -276,23 +276,22 @@ local function installRefreshAddon()
 			end
 		end
 		local assumed, unknown = makeJsonArray({}), makeJsonArray({})
-		for _, quest in ipairs(rewards) do
-			if quest.useConfig == true and level >= (tonumber(quest.AreaLevel) or 100) + 3 then
-				local label = quest.Area .. " (" .. quest.Info .. ")"
-				if quest.Stat then
-					configTab.input["quest" .. quest.Description .. quest.Area .. quest.Info] = true
-					assumed[#assumed + 1] = { quest = label, reward = quest.Stat }
-				elseif quest.Options then
-					unknown[#unknown + 1] = label
+		for _, quest in ipairs(TC_QUEST_REWARDS) do
+			if level >= quest.level + 3 then
+				if quest.options then
+					unknown[#unknown + 1] = quest.label
+				elseif TC_SetQuest(spec, quest, true) then
+					assumed[#assumed + 1] = { quest = quest.label, reward = quest.stat }
 				end
 			end
 		end
 		if #assumed == 0 and #unknown == 0 then
 			return nil
 		end
-		configTab:BuildModList()
-		configTab.modFlag = true
-		build.buildFlag = true
+		if #assumed > 0 then
+			spec:BuildAllDependsAndPaths()
+			build.buildFlag = true
+		end
 		return { assumed = assumed, unknown_choices = unknown }
 	end
 
@@ -454,7 +453,7 @@ local function installRefreshAddon()
 		if type(spec) == "table" and type(spec.allocNodes) == "table" then
 			spec.tcKeep = {}
 			for id, node in pairs(spec.allocNodes) do
-				if TC_KEEP_NODES and TC_KEEP_NODES[id] and not node.connectedToStart and not node.ascendancyName and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
+				if TC_KEEP_NODES and TC_KEEP_NODES[id] and not node.connectedToStart and not node.isQuestReward and not node.ascendancyName and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
 					unconnected[#unconnected + 1] = id
 					spec.tcKeep[id] = true
 				end
@@ -463,6 +462,7 @@ local function installRefreshAddon()
 		TC_KEEP_NODES = nil
 		table.sort(unconnected)
 		notes.unconnected_passives = #unconnected > 0 and #unconnected or nil
+		pcall(TC_NoteQuests, build)
 		local okSave, xmlText = pcall(build.SaveDB, build, "code")
 		if not okSave or type(xmlText) ~= "string" or #xmlText == 0 then
 			fail("save_build_failed", build)

@@ -845,7 +845,7 @@ def evaluate_build_scenarios(
     boss_config: dict[str, Any] | None = None,
     ambush_stat_set: int | str | None = "Ambushing",
 ) -> dict[str, Any]:
-    """Evaluate Mapping, Sustained Boss, and secondary/Ambush stat sets on an isolated clone using accurate campaign QuestRewards."""
+    """Evaluate Mapping, Sustained Boss, and secondary/Ambush stat sets on an isolated clone using accurate campaign quest rewards."""
     if rejected := _config_problems(build_id, mapping_config, boss_config):
         return rejected
     return profiles.evaluate_build_scenarios(
