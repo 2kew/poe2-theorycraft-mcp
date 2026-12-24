@@ -278,7 +278,7 @@ def monsters(client: Any, build_id: str, index: int, kind: str, name: str | None
         basic = next((s["dps"] for s in usable if "basic attack" in str(s.get("name")).lower()), None)
         fits = 1 if kind == "Companion" else max(1, int(r["spirit"] // r["reservation"])) if r.get("reservation") else 1
         row = {"name": r["name"], "id": r["id"], "dps": round(best["dps"], 1), "skill": best["name"], "minion_skill": best["index"], "reservation": r.get("reservation"),
-               "areas": r.get("areas") or [], "score": best["dps"] * fits, **({"basic_attack_dps": round(basic, 1)} if basic and basic < best["dps"] else {})}
+               "areas": r.get("areas") or [], "unique": bool(r.get("unique")), "score": best["dps"] * fits, **({"basic_attack_dps": round(basic, 1)} if basic and basic < best["dps"] else {})}
         if r["name"] not in out or row["score"] > out[r["name"]]["score"]:
             out[r["name"]] = row
     return sorted(out.values(), key=lambda m: -m["score"])
@@ -287,12 +287,13 @@ def monsters(client: Any, build_id: str, index: int, kind: str, name: str | None
 def monster_report(kind: str, chosen: dict[str, Any], others: list[dict[str, Any]]) -> dict[str, Any]:
     """What the player needs to go and get it."""
     def short(m: dict[str, Any]) -> dict[str, Any]:
-        return {"name": m["name"], "damage_each": m["dps"], "with": m["skill"], "spirit": f"{m['reservation']:g}%" if kind == "Companion" else m["reservation"], "found_in": _areas(m)}
+        return {"name": m["name"], "damage_each": m["dps"], "with": m["skill"], "spirit": f"{m['reservation']:g}%" if kind == "Companion" else m["reservation"], "found_in": _areas(m),
+                **({"unique_beast": True} if kind == "Companion" and m["unique"] else {})}
 
     gem = "Tame Beast" if kind == "Companion" else "Bind Spectre"
     known = [m for m in others if m["areas"] and m["name"] != chosen["name"]][:2]  # next to the strongest, some with a known place
     top = [m for m in others if m["name"] != chosen["name"] and m not in known][: 4 - len(known)]
-    rare = "a rare " if kind == "Companion" and chosen["areas"] else "a " if chosen["areas"] else "the boss "
+    rare = "the boss " if chosen["unique"] or not chosen["areas"] else "a rare " if kind == "Companion" else "a "
     return {
         "monster": chosen["name"], "kind": kind.lower(), **{k: v for k, v in short(chosen).items() if k != "name"},
         "how_to_get": f"Use {gem} on {rare}{chosen['name']}: the gem then becomes this {kind.lower()}.",
@@ -351,7 +352,7 @@ def trigger_text(trigger: dict[str, Any], skill: str) -> str:
 
 # ---------------------------------------------------------------- setting a skill up in a draft
 
-_TRIED = 8  # skills tried as the one that sets a trigger off
+_TRIED = 16  # skills tried as the one that sets a trigger off
 _KEEP_SHARE = 0.6  # of the best total: among sources this strong, the one that triggers more often wins
 _OWN_WEAPON_RE = re.compile(r"^(Mace|Spear|Quarterstaff|Talisman|Sword|Axe|Flail|Claw|Dagger|Bow|Crossbow)\b")
 _SOLO_TYPES = {"CreatesCompanion", "Companion", "Singlular"}
@@ -457,7 +458,7 @@ def prepare(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[st
     if skill["kind"] == "state":
         return _with_state(client, conn, build_id, skill, level, weapon_type, limits or {}), taken
     if skill["kind"] == "monster":
-        _choose_monster(client, conn, build_id, skill, level)
+        taken += _choose_monster(client, conn, build_id, skill, level)
     elif skill["kind"] == "carrier":
         _choose_payload(client, conn, build_id, skill, level, weapon_type, limits or {})
     elif skill.get("fed_by"):
@@ -473,8 +474,17 @@ def _plain_weapon(conn: sqlite3.Connection, base: str, level: int) -> str:
     return drafting._typical_weapon(conn, base, level)
 
 
-def _choose_monster(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int) -> None:
+def _unique_beasts(conn: sqlite3.Connection, ascendancy: str) -> dict[str, Any] | None:
+    """The passive that lets Tame Beast capture unique beasts, as a grant. Without it only rare beasts can be tamed."""
+    row = conn.execute("SELECT id, name, ascendancy FROM passives WHERE stats_text LIKE '%Tame Beast can capture Unique Beasts%' LIMIT 1").fetchone()
+    return {"kind": "passive", "name": row["name"], "id": int(row["id"]), "ascendancy": row["ascendancy"] or ""} if row and (not row["ascendancy"] or row["ascendancy"].lower() == ascendancy.lower()) else None
+
+
+def _choose_monster(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int) -> list[dict[str, Any]]:
+    """Choose the monster, and take the passive a unique beast needs. Returns the passives taken."""
     from poe2_mcp import drafting
+
+    taken: list[dict[str, Any]] = []
 
     kind, asked = _BOUND_KIND[skill["gem"]], skill.get("payload")
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
@@ -490,6 +500,24 @@ def _choose_monster(client: Any, conn: sqlite3.Connection, build_id: str, skill:
         others = found if not asked else []
     finally:
         client.call("delete_session", build_id=work)
+    if kind == "Companion" and any(m["unique"] for m in found):
+        # Only some characters can tame a unique beast.
+        character = client.call("get_stats", build_id=build_id)["stats"]["character"]
+        key, why = _unique_beasts(conn, str(character.get("ascendancy_name") or "")), "Only a Spirit Walker with The Natural Order can tame a unique beast"
+        if key and level >= ASCENDANCY_FROM_LEVEL and found[0]["unique"] and key["id"] not in set(map(int, character.get("allocated_node_ids") or [])):
+            try:
+                taken = apply_grant(client, conn, build_id, key, level)
+            except ValueError as exc:
+                key, why = None, str(exc)
+        elif level < ASCENDANCY_FROM_LEVEL:
+            key = None
+        if key:
+            if found[0]["unique"]:
+                skill["notes"].append(f"{found[0]['name']} is a unique beast: {describe_grant(key)} is allocated, because Tame Beast can only capture rare beasts without it.")
+        else:
+            if asked and all(m["unique"] for m in found):
+                raise ValueError(f"{found[0]['name']} is a unique beast. {why}. Leave the monster out and the strongest rare beast is chosen.")
+            found = others = [m for m in found if not m["unique"]]
     if not found:
         raise ValueError(f"PoB2 measures no damage for any monster as a {kind.lower()} at level {level}.")
     best = found[0]
@@ -497,6 +525,7 @@ def _choose_monster(client: Any, conn: sqlite3.Connection, build_id: str, skill:
     skill["name"], skill["monster"] = f"{kind}: {best['name']}", monster_report(kind, best, others)
     skill["several"] = kind == "Spectre"
     skill["assumptions"].append(skill["monster"]["assumes"])
+    return taken
 
 
 def _choose_command(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int) -> None:
@@ -530,28 +559,43 @@ def _choose_command(client: Any, conn: sqlite3.Connection, build_id: str, skill:
     skill["assumptions"].append(f"The minion uses {best['name']} whenever it is ready" + (f", and nothing in between (its {rows[0]['name']} alone deals {rows[0]['dps'] / best['dps']:.0%} of that)" if best["index"] != 1 and rows[0]["dps"] > 0 else ""))
 
 
-def _choose_source(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, weapon_type: str | None, limits: dict[str, Any]) -> None:
-    """The skill the player presses to set the main one off, by what both deal together."""
+def _finished_power(client: Any, build_id: str, level: int) -> None:
+    """Give a comparison copy about the power tree and gear add by this level. Energy grows with critical hits and damage, so on a
+    bare character a trigger hardly ever goes off and the comparison of what sets it off would mean nothing."""
+    share = min(1.0, level / 90)
+    client.call("set_custom_mods", build_id=build_id, group_title="poe2-tc: comparison only", mods=[
+        f"{250 * share:.0f}% increased Damage", f"{200 * share:.0f}% increased Critical Hit Chance", f"{100 * share:.0f}% increased Critical Damage Bonus",
+        f"{30 * share:.0f}% increased Attack Speed", f"{30 * share:.0f}% increased Cast Speed"])
+
+
+def _source_rows(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, weapon_type: str | None, limits: dict[str, Any]) -> list[dict[str, Any]]:
+    """Skills a player could press to set the main one off, strongest first."""
     from poe2_mcp import drafting
 
-    stats = client.call("get_stats", build_id=build_id)["stats"]
-    cls = _class_name(stats)
+    cls = _class_name(client.call("get_stats", build_id=build_id)["stats"])
     row = conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
     tags = set(skill.get("fed_by") or ()) or ({t} if (t := source_tag(row)) else set())
     ranked = drafting.rank_main_skills(client, conn, cls, level, weapon_type=skill.get("fixed_weapon") or weapon_type, top=40, player_limits=limits or None)
-    rows = [r for r in (*ranked["skills"], *ranked.get("with_weapons_unusual_for_the_class", []))
+    rows = [r for r in ranked["skills"] or ranked.get("with_weapons_unusual_for_the_class", [])
             if not any(r.get(k) for k in ("needs_setup", "needs_resource", "minions", "attributes_missing", "held_down", "setup_requirement", "off_hand"))
             and not {"totem", "trap"} & set(r["tags"]) and r["skill"] != skill.get("payload")]
-    kept = [r for r in rows if (not tags or tags <= _all_tags(conn, r["skill"])) and _dependable_named(conn, r["skill"])][: 3 * _TRIED]
+    kept = [r for r in rows if (not tags or tags <= _all_tags(conn, r["skill"])) and _dependable_named(conn, r["skill"])]
     if not kept:
         skill["notes"].append(f"No {' '.join(sorted(tags)) or 'other'} skill was found to set {skill['gem']} off at this level, so its rate stays unknown. Add one yourself.")
-        return
-    tried: list[tuple[float, float, dict[str, Any], str | None]] = []
+    return kept
+
+
+def _try_sources(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, rows: list[dict[str, Any]], most: int) -> list[dict[str, Any]]:
+    """Each source together with the main skill as linked now: what both deal, and how often it goes off."""
+    from poe2_mcp import drafting
+
+    tried: list[dict[str, Any]] = []
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
     try:
-        previous, working = None, 0
-        for r in kept:
-            if working >= _TRIED:
+        _finished_power(client, work, level)
+        previous = None
+        for r in rows[: 2 * most]:
+            if len(tried) >= most:
                 break
             held = _hold(client, conn, work, [drafting.ranked_weapon_class(r["weapon"]).split(",")[0] if r["weapon"] != "any" else "Wand"], level, skill)
             if previous and (old := _at(client, work, previous)):
@@ -560,21 +604,32 @@ def _choose_source(client: Any, conn: sqlite3.Connection, build_id: str, skill: 
             client.call("set_skill_group", build_id=work, group_index=int(after["group_index"]), only_full_dps=True)
             previous = r["skill"]
             quiet_plain_attack(client, work)
-            after = drafting._set_skill(client, work, _at(client, work, skill["gem"]), skill["link"], level)
-            trigger = after["offense"].get("trigger") or {}
-            if trigger and not trigger.get("estimated") and (trigger.get("source_skill") != r["skill"] or not float(trigger.get("triggers_per_s") or 0)):
+            offence = drafting._set_skill(client, work, _at(client, work, skill["gem"]), skill["link"], level)["offense"]
+            trigger = offence.get("trigger") or {}
+            rate = float(trigger.get("triggers_per_s") or 0)
+            if trigger and not trigger.get("estimated") and (trigger.get("source_skill") != r["skill"] or not rate):
                 continue  # PoB2: this skill gives the trigger no Energy (a storm's hits, for example), or another one sets it off
-            working += 1
-            together = float(after["offense"].get("combined_dps") or 0)
-            tried.append((together, float(trigger.get("triggers_per_s") or 0), r, held))
+            tried.append({"row": r, "weapon": held, "together": float(offence.get("combined_dps") or 0), "rate": rate, "energy": float(trigger.get("energy_per_s") or 0),
+                          "triggered": float(trigger.get("triggered_dps") or 0), "own": float(trigger.get("other_skills_dps") or 0)})
     finally:
         client.call("delete_session", build_id=work)
+    return tried
+
+
+def _take_source(conn: sqlite3.Connection, skill: dict[str, Any], tried: list[dict[str, Any]], level: int) -> None:
+    """The player asked for the triggered skill, so between sources of similar strength the one that makes it deal most is right."""
+    from poe2_mcp import drafting
+
     if tried:
-        # The player asked for the triggered skill, so between sources of similar strength the one that sets it off most often is right.
-        peak = max(t[0] for t in tried)
-        best = max((t for t in tried if t[0] >= _KEEP_SHARE * peak), key=lambda t: (t[1], t[0]))
-        skill["source"] = drafting._read_skill(conn, best[2]["skill"], level)
-        skill["source_weapon"] = best[3]
+        peak = max(t["together"] for t in tried)
+        best = max((t for t in tried if t["together"] >= _KEEP_SHARE * peak), key=lambda t: (t["triggered"], t["rate"], t["together"]))
+        skill["source"], skill["source_weapon"] = drafting._read_skill(conn, best["row"]["skill"], level), best["weapon"]
+
+
+def _choose_source(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, weapon_type: str | None, limits: dict[str, Any]) -> None:
+    """The skill the player presses to set the main one off, by what both deal together."""
+    rows = _source_rows(client, conn, build_id, skill, level, weapon_type, limits)
+    _take_source(conn, skill, _try_sources(client, conn, build_id, skill, level, rows, _TRIED), level)
 
 
 def _all_tags(conn: sqlite3.Connection, name: str) -> set[str]:
@@ -604,16 +659,22 @@ def _choose_payload(client: Any, conn: sqlite3.Connection, build_id: str, skill:
         mine = drafting._weapons_of(info["weapon_types"], info["tags_json"], info["gem_type"])
         return [w for w in own if not mine or w in mine] or mine
 
+    tried: list[dict[str, Any]] = []
     if trigger:
-        # The rate depends on the skill that sets it off, so that one is chosen first, with a plain payload in place.
+        # Energy comes from the skill that sets it off, and the payload decides how much is needed. So the payloads are compared with
+        # the source that gives most, and then the sources with the payload that won.
         skill["link"] = [skill["gem"], asked or names[0]]
-        _choose_source(client, conn, build_id, skill, level, weapon_type, limits)
-        source_hold = skill.get("source_weapon")
+        tried = _try_sources(client, conn, build_id, skill, level, _source_rows(client, conn, build_id, skill, level, weapon_type, limits), _TRIED)
+        if tried:
+            most = max(tried, key=lambda t: (t["energy"], t["rate"], t["together"]))
+            skill["source"], source_hold = drafting._read_skill(conn, most["row"]["skill"], level), most["weapon"]
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
     best: tuple[float, str, list[str]] | None = None
     measured: list[tuple[float, str]] = []
     legal = False
     try:
+        if trigger:
+            _finished_power(client, work, level)
         if skill.get("source"):
             after = drafting._set_skill(client, work, None, skill["source"]["link"], level, main=False)
             client.call("set_skill_group", build_id=work, group_index=int(after["group_index"]), only_full_dps=True)
@@ -649,6 +710,15 @@ def _choose_payload(client: Any, conn: sqlite3.Connection, build_id: str, skill:
     if best is None:
         why = f"PoB2 finds that {skill['gem']} does not work on {asked}" if asked and not legal else f"No skill fits both {skill['gem']} and the weapon"
         raise ValueError(f"{why}. Skills that fit: {', '.join(r['name'] for r in rows[:10])}.")
+    if tried and best:
+        # The Energy a source gives does not depend on the payload, so this ranks them well enough to measure only the best few again.
+        most = max(tried, key=lambda t: (t["energy"], t["rate"], t["together"]))
+        per_energy = best[0] / (most["energy"] or most["rate"] or 1.0)
+        fits = held_for(best[1])
+        usable = [t for t in tried if t["row"]["skill"] != best[1] and (not fits or not t["weapon"] or t["weapon"] in fits)]
+        few = sorted(usable, key=lambda t: -((t["own"] or t["together"]) + per_energy * (t["energy"] or t["rate"])))[:5]
+        skill["link"] = [skill["gem"], best[1]]
+        _take_source(conn, skill, _try_sources(client, conn, build_id, skill, level, [t["row"] for t in few], len(few)), level)
     if skill.get("source") and skill["source"]["name"] == best[1]:
         raise ValueError(f"{best[1]} cannot be both the skill that sets {skill['gem']} off and the one socketed in it. Name another payload.")
     skill["payload"], skill["link"] = best[1], [skill["gem"], best[1]]
@@ -803,16 +873,24 @@ def rank_alone(client: Any, conn: sqlite3.Connection, class_name: str, level: in
         if skill.get("several"):
             more_copies(client, build, drafting._index_of(client, build, skill["name"]), skill, [], level, None)
         stats = client.call("get_stats", build_id=build)["stats"]
+        rate = None
+        if stats["offense"].get("trigger") and not stats["offense"]["trigger"].get("estimated"):
+            _finished_power(client, build, level)
+            rate = trigger_text(client.call("get_stats", build_id=build)["stats"]["offense"]["trigger"], str(stats["offense"].get("main_skill_name")))
     finally:
         client.call("delete_session", build_id=build)
     label, _gems, assumptions = shown(skill, stats["offense"])
+    if rate:
+        assumptions = [a for a in skill["assumptions"]]
     tags = _all_tags(conn, skill["gem"]) | (_all_tags(conn, skill["payload"]) if skill.get("payload") and skill["kind"] == "carrier" else set())
     minion = bool(stats["offense"].get("minion"))
     told = report(conn, skill, stats)
     if trigger := told.get("trigger"):
-        told["trigger"] = {k: trigger[k] for k in ("how_often", "set_off_by") if trigger.get(k)}
+        told["trigger"] = {"set_off_by": trigger.get("set_off_by"), "how_often": rate or trigger["how_often"],
+                           **({"note": "The rate is for a character with typical finished power, because Energy grows with critical hits and damage. `damage` is bare like every other row, "
+                                       "so it is almost only the skill that sets it off. draft_stage measures both for the real build."} if rate else {})}
     return {
-        "skill": label, "usable_from_level": progression_validation.usable_from_level(BOUND_MINIONS.get(skill["gem"], skill["gem"])) or (ASCENDANCY_FROM_LEVEL if (skill.get("grant") or {}).get("ascendancy") else 1),
+        "skill": label, **({"usable_from_level": first} if (first := progression_validation.usable_from_level(BOUND_MINIONS.get(row["name"], row["name"])) or (ASCENDANCY_FROM_LEVEL if (skill.get("grant") or {}).get("ascendancy") else None)) else {}),
         "damage": round(float(stats["offense"].get("combined_dps") or 0), 1), "weapon": held or "any", "tags": sorted(t for t in tags if t in drafting._STYLE_TAGS),
         "what_it_does": drafting._clip(str(row["description"]), 240), **({"minions": True} if minion else {}), **told,
         **({"assumes": assumptions} if assumptions else {}),

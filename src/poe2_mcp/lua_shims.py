@@ -2211,6 +2211,15 @@ function tc_minion_options(payload_json)
 	local list = kind == "Companion" and build.beastList or build.spectreList
 	local wanted = tostring(args.name or ""):lower()
 	local ids = {}
+	-- A unique monster has no spawn area of its own: the areas list it as their boss.
+	local boss_of = {}
+	for _, area in pairs(kind and build.data.worldAreas or {}) do
+		for _, boss in ipairs(area.bossVarieties or {}) do
+			boss_of[boss] = boss_of[boss] or {}
+			table.insert(boss_of[boss], area.name)
+		end
+	end
+	for _, areas in pairs(boss_of) do table.sort(areas) end
 	for id, m in pairs(kind and build.data.spectres or {}) do
 		local flags = m.extraFlags or {}
 		local found = #(m.spawnLocation or {}) > 0
@@ -2233,7 +2242,8 @@ function tc_minion_options(payload_json)
 			table.insert(list, id)
 			gem.skillMinion, gem.skillMinionCalcs = id, id
 		end
-		local row = { id = id or nil, name = data_.name, areas = data_.spawnLocation, skills = {},
+		local bosses = #(data_.spawnLocation or {}) == 0 and boss_of[data_.name or ""] or nil
+		local row = { id = id or nil, name = data_.name, areas = bosses or data_.spawnLocation, unique = bosses and true or nil, skills = {},
 			reservation = kind == "Companion" and data_.companionReservation or data_.spectreReservation }
 		local i, n = 1, 1
 		while i <= n and i <= (args.all_skills and 12 or 1) do
