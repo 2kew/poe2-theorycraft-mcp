@@ -239,7 +239,11 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     if "Parried" in best["text"] and (brings or any(g.get("name") == "Parry" for group in stats["skills"] for g in group.get("gems") or [])):
         boss = f"Hold Parry as the boss strikes. The moment you have parried a hit, use {best['name']} for {best['charge']} Charges, then {main}."
     skill["partner"] = {"skill": best["name"], "why": why, "packs": packs, "boss": boss, "first": need["kind"] not in ("limited", "detonate", "filler"),
-                        "damage": bool(best.get("damage"))}
+                        "damage": bool(best.get("damage")), "kind": need["kind"]}
+    if need["kind"] == "charges" and best["named"]:
+        skill["partner"]["main_step"] = f"Use it as soon as {best['name']} has given you {best['charge']} Charges, and again each time you have built them up."
+    elif need["kind"] == "filler":
+        skill["partner"]["main_step"] = f"Use it every time its cooldown is over, with {best['name']} in between."
     if need["kind"] == "detonate":
         skill.setdefault("assumptions", []).append(f"Every {main} goes off as fast as it is cast. In a fight only one at a time does, after {best['name']} has dealt enough damage: see boss_damage")
     if others := [o["name"] for o in options[1:4]]:
@@ -497,14 +501,19 @@ def _corpses(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[s
              "toughness_pct": 0.0, "note": why} for name, gem_level, spirit in added]
 
 
-def fix_rotation(steps: dict[str, list[dict[str, Any]]], skill: dict[str, Any], where: list[str]) -> None:
+def fix_rotation(steps: dict[str, list[dict[str, Any]]], skill: dict[str, Any], where: list[str], boss: dict[str, Any] | None = None) -> None:
     """The partner is a step of its own: before the skill that needs it, or after one that waits for it or has reached its limit."""
     if not (partner := skill.get("partner")):
         return
+    if partner.get("kind") == "whirlwind" and boss and partner["skill"] not in str(boss.get("what_you_do")):
+        partner["boss"] = f"Optional on a boss: {skill['gem']} alone deals more to one enemy at this point, so keep {partner['skill']} for packs."
     for phase, text in (("mapping", partner["packs"]), ("bossing", partner["boss"])):
         rest = [s for s in steps[phase] if s.get("skill") != partner["skill"]]
         at = 0 if partner["first"] else 1 + next((i for i, s in enumerate(rest) if s.get("skill") in (skill["gem"], skill["name"])), -1)
         steps[phase][:] = [*rest[:at], {"skill": partner["skill"], "detail": text, "stages": where, **({"optional": True} if text.startswith("Optional") else {})}, *rest[at:]]
+    for step in steps["bossing"]:
+        if step.get("skill") in (skill["gem"], skill["name"]) and partner.get("main_step"):
+            step["detail"] = partner["main_step"]
     if own := partner.get("on_a_boss"):
         for phase, text in (("mapping", f"Use it on what {skill['gem']} leaves alive."), ("bossing", f"Keep using it on the boss: {skill['gem']} only helps while you still have charges.")):
             rest = [s for s in steps[phase] if s.get("skill") != own]

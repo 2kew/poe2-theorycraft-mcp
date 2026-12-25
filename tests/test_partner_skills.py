@@ -55,7 +55,9 @@ def test_a_draft_brings_the_partner_and_puts_it_before_the_main_skill():
             assert order.index("Whirling Slash") < order.index("Twister")
         groups = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["skills"]
         partner = next(g for g in groups if g["gems"] and g["gems"][0]["name"] == "Whirling Slash")
-        assert d["boss_damage"]["skill"] == "Twister" and "Whirlwind" in " ".join([d["boss_damage"]["what_you_do"], *d["boss_damage"]["what_limits_it"]])
+        assert d["boss_damage"]["skill"] == "Twister" and "whirlwind" in " ".join([d["boss_damage"]["what_you_do"], *d["boss_damage"]["what_limits_it"]]).lower()
+        step = next(s for s in d["how_to_play"]["bossing"] if s["skill"] == "Whirling Slash")
+        assert step["detail"].startswith("Optional") == ("Whirling Slash" not in d["boss_damage"]["what_you_do"])  # the steps say what the number rests on
         assert d["measured"]["damage"] == d["boss_damage"]["dps"] == d["damage_budget"]["graded_value"]
         assert not partner.get("include_in_full_dps") and d["guide_stage"]["damage_profiles"]["ordinary"]["skill"].startswith("Twister")
     finally:
@@ -110,7 +112,7 @@ def test_a_trigger_that_needs_dying_minions_brings_them_and_goes_off_no_faster_t
     d = server.draft_stage("Cast on Minion Death", 88, "Witch", ascendancy="Lich", payload="Firestorm")
     try:
         assert d["partner"]["skill"].startswith("Skeletal") and d["measured"]["spirit_free"] >= 0
-        assert d["trigger"]["estimated"] and "times per second" in d["trigger"]["how_often"]
+        assert d["trigger"]["estimated"] and "once every" in d["trigger"]["how_often"]
         stats = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]
         assert 0 < stats["offense"]["trigger"]["triggers_per_s"] < 0.5
         for g in stats["skills"]:  # without them it never fires

@@ -171,6 +171,9 @@ def sustained_dps_estimate(
     if totem:
         mana_spend = life_spend = 0.0
         notes.append("A totem pays when it is placed, not for each of its hits, so mana and life do not limit its damage.")
+    elif (offense.get("trigger") or {}).get("estimated"):
+        mana_spend = life_spend = 0.0  # PoB2 has no rate here and charges for casting it back to back, which nobody does
+        notes.append("Triggered, not cast: PoB2's cost for casting it back to back is left out.")
     mana_leech = float(defense.get("mana_leech_rate", 0) or 0)
     mana_in = float(defense.get("mana_regen", 0) or 0) + mana_leech
     life_leech = float(defense.get("life_leech_rate", 0) or 0)

@@ -1655,7 +1655,7 @@ def draft_stage(
             guide_stage["skills"].append({"label": f"{before} (until level {need - 1})", "gems": [before], "role": "Leveling", "weapon_set": "Both"})
     how_to_play, upkeep = _rotation(conn, guide_stage, bool(skill.get("minion")))
     skill_sources.fix_rotation(conn, how_to_play, skill, stats, [guide_stage["stage_id"]], reach)
-    partners.fix_rotation(how_to_play, skill, [guide_stage["stage_id"]])
+    partners.fix_rotation(how_to_play, skill, [guide_stage["stage_id"]], boss)
     partners.fill_the_time(how_to_play, stats, boss, [guide_stage["stage_id"]])
     if source:
         for phase in ("mapping", "bossing"):

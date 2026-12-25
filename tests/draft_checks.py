@@ -41,6 +41,8 @@ def problems_of(draft: dict[str, Any], requested: str) -> list[str]:
         # 5. Whatever the loop uses up has a source, or the draft says that it has none.
         if boss and boss.get("missing") and not any(boss["missing"] in m for m in draft["not_good_yet"]):
             out.append(f"needs {boss['missing']}, and the draft does not say so")
+        if boss and not boss["dps"] and not boss.get("missing"):
+            out.append("no damage on a lone boss, and nothing says what is missing")
         if boss and boss.get("whole_build") and 2 * boss["dps"] < boss["whole_build"]["dps"] and not any(boss["skill"] in m and "of the" in m for m in draft["not_good_yet"]):
             out.append("another skill carries the damage, and the draft does not say so")
         # 6. Upgrade advice understands the player's name for the skill.

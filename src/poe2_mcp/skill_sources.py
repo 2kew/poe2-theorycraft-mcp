@@ -1125,7 +1125,12 @@ def _helps_only(offence: dict[str, Any]) -> bool:
 
 def _how_often(reach: dict[str, Any] | None) -> str:
     """The rate the damage number rests on, so that no other rate stands next to it."""
-    return next((str(x["arithmetic"]) for x in (reach or {}).get("limits") or [] if x["factor"] in ("triggers per second", "dodge rolls")), "")
+    found = next((x for x in (reach or {}).get("limits") or [] if x["factor"] in ("triggers per second", "dodge rolls")), None)
+    if not found:
+        return ""
+    rate = float(found["value"] or 0)
+    often = f"About {rate:.1f} times a second" if rate >= 1 else f"About once every {1 / rate:.1f} s" if rate else "Never"
+    return f"{often} on a lone boss. {found['arithmetic']}"
 
 
 def report(conn: sqlite3.Connection, skill: dict[str, Any], stats: dict[str, Any], reach: dict[str, Any] | None = None) -> dict[str, Any]:

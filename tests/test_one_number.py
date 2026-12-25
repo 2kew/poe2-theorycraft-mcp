@@ -2,7 +2,7 @@
 import pytest
 
 from draft_checks import problems_of
-from poe2_mcp import db, drafting, headline, legality, server, skill_sources, upgrades
+from poe2_mcp import db, drafting, feel_audit, headline, legality, server, skill_sources, upgrades
 from poe2_mcp.pob_client import get_pob_client
 
 
@@ -143,3 +143,10 @@ def test_a_review_reports_a_second_companion():
     server.set_skill_setup(build, [{"name": "Lightning Spear", "level": 5}], group_index=None, set_as_main=True)
     codes = {f["code"] for f in server.review_build(build)["errors"]}
     assert "review_no_fire_spell" in codes and "review_weapon" not in codes
+
+
+def test_a_trigger_the_player_never_casts_is_not_charged_for_casting_it_back_to_back():
+    offense = {"combined_dps": 1000, "speed": 0.7, "life_cost": 18, "mana_cost": 0}
+    cast = feel_audit.sustained_dps_estimate(offense, {"net_life_regen": 0}, 1000, "combined_dps", 88)
+    triggered = feel_audit.sustained_dps_estimate({**offense, "trigger": {"estimated": True, "triggers_per_s": 0.07}}, {"net_life_regen": 0}, 1000, "combined_dps", 88)
+    assert cast["sustained_dps"] == 0 and triggered["sustained_dps"] == 1000
