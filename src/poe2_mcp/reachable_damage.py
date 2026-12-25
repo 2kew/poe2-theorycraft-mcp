@@ -4,6 +4,9 @@ PoB2's `combined_dps` is a snapshot: the selected part of the skill, used back t
 needs something the player must first earn (a charge, a corpse, Glory, Combo, an Infusion, a Freeze), or when only one
 bomb, storm or totem fits. It is too low when the build's own second hit, stage, shock or enhanced part is left out.
 
+Whose damage it is stays visible: `reachable_boss_dps` is a loop that uses the main skill, `split` divides it by skill, and a
+skill that would do better alone is only named beside it (`better_without`).
+
 `reachable_damage(client, build_id, stats)` measures the parts of the main skill and at most two other skills of the
 build, then works out one button loop against a lone boss that starts with no charges, corpses or stacks. The arithmetic
 (`model`) is plain Python on the measured numbers, so every limit can be tested without PoB2.
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import math
 import re
+from functools import lru_cache
 from typing import Any, Callable
 
 SCENARIOS = ("low", "value", "high")
@@ -61,6 +65,7 @@ ASSUMED: dict[str, tuple[float, float, float, str]] = {
     "fire_casts_per_s": (0.5, 1.0, 1.5, "Fire Spells cast per second to keep Raging Spirits coming"),
     "monster_skill": (0.0, 0.0, 1.0, "share of the time the monster uses its special attack instead of its basic attack, which the game data gives no rate for"),
     "dodges_per_s": (0.1, 0.2, 0.4, "dodge rolls per second in a boss fight"),
+    "perfect_timing": (0.6, 0.8, 1.0, "share of the releases that are perfectly timed and hit"),
     "fight_s": (120.0, 60.0, 30.0, "length of the boss fight in seconds, which decides how far a full flask goes"),
     "mana_per_s": (60.0, 120.0, 200.0, "mana spent per second on other skills while refuelling"),
     "overlap": (1.0, 2.0, 3.0, "number of the skill's ground effects lying under the boss at once"),
@@ -167,7 +172,47 @@ _LABELS: tuple[tuple[str, str], ...] = (
 _GLORY_EVENTS = ("heavy_stun", "attack_hit", "elemental_hit", "chaos_hit", "freeze", "ignite")
 
 
+class _Dealt(float):
+    """Damage that knows which skill deals how much of it. Adding, subtracting and scaling keep the books, so the split of a
+    loop comes out of the same arithmetic as its total. Dividing damage by damage gives a plain number."""
+
+    __slots__ = ("by",)
+    by: dict[str, float]
+
+    def __new__(cls, by: dict[str, float]) -> _Dealt:
+        self = super().__new__(cls, sum(by.values()))
+        self.by = by
+        return self
+
+    def _join(self, other: Any, sign: int) -> _Dealt:
+        by = dict(self.by)
+        for name, dps in (other.by if isinstance(other, _Dealt) else {"": float(other)} if other else {}).items():
+            by[name] = by.get(name, 0.0) + sign * dps
+        return _Dealt(by)
+
+    def __add__(self, other: Any) -> _Dealt:
+        return self._join(other, 1)
+
+    __radd__ = __add__
+
+    def __sub__(self, other: Any) -> _Dealt:
+        return self._join(other, -1)
+
+    def __mul__(self, other: Any) -> Any:
+        return float(self) * float(other) if isinstance(other, _Dealt) else _Dealt({name: dps * other for name, dps in self.by.items()})
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other: Any) -> Any:
+        return float(self) / float(other) if isinstance(other, _Dealt) else _Dealt({name: dps / other for name, dps in self.by.items()})
+
+
+_DAMAGE = ("combined_dps", "average_damage", "ignite_dps", "bleed_dps")  # the fields of a measured row that are damage
+
+
 def _num(value: Any) -> float:
+    if isinstance(value, _Dealt):
+        return value if math.isfinite(value) else 0.0
     try:
         out = float(value or 0)
     except (TypeError, ValueError):
@@ -219,6 +264,20 @@ def _support_stats(fact: dict) -> dict[str, tuple[float, str]]:
     return out
 
 
+@lru_cache(maxsize=256)
+def _next_chance(every: float, spread: float, again: float) -> float:
+    """How many impacts fall, on average, until one can hit the enemy again: `every` seconds apart, give or take `spread`, and
+    none counts within `again` seconds of the last hit."""
+    if not spread:
+        return float(max(1, math.ceil(again / every - 1e-9)))
+    step = 0.001
+    gaps = range(round((every - spread) / step) + 1, round((every + spread) / step), 2)  # the middle of each 2 ms
+    need: list[float] = [0.0]  # impacts still to come when `t` steps of the block are left
+    for t in range(1, max(1, round(again / step)) + 1):
+        need.append(1 + sum(need[t - gap] for gap in gaps if 0 < gap < t) / len(gaps))
+    return need[-1]
+
+
 def _landing(row: dict, stats: dict[str, float], boss: float) -> tuple[float, str] | None:
     """Share of PoB2's hits per second that find a boss of `boss` metres radius, for skills whose impacts are scattered
     over an area. The game data names both radii, the time between two impacts and how soon one enemy can be hit again."""
@@ -228,15 +287,17 @@ def _landing(row: dict, stats: dict[str, float], boss: float) -> tuple[float, st
     if not (first and second and again and shown):
         return None
     every = next((_num(stats[k]) for k in ("rain_of_arrows_delay_per_arrow", "fire_storm_fireball_delay_ms", "lightning_storm_hit_frequency_ms") if _num(stats.get(k))), 0.0)
-    falling = 1000 / every if every else shown
+    pace = falling = 1000 / every if every else shown
     if stats.get("rain_of_arrows_delay_per_arrow") and _num(row.get("projectiles")) and _num(row.get("cast_rate")):
         falling = min(falling, _num(row["projectiles"]) * _num(row["cast_rate"]))
     metres = (_num(row.get("radius_m")) or first / 10) / first  # PoB2 gives the first radius with this build's area of effect
     impact, area = min(first, second) * metres, max(first, second) * metres
     share = min(1.0, ((impact + boss) / area) ** 2)
-    landed = min(shown, falling * share)
-    return landed / shown, (f"{falling:.1f} impacts/s over {area:.1f} m, each {impact:.1f} m wide, on a boss of {boss:.1f} m: "
-                            f"(({impact:.1f} + {boss:.1f}) / {area:.1f})^2 = {share:.0%} hit = {landed:.2f} of the {shown:.2f} hits/s PoB2 counts")
+    # "can hit each enemy only once every x seconds": the impacts right after a hit are lost, then each has its share again.
+    waits = _next_chance(1 / pace, _num(stats.get("lightning_storm_hit_frequency_variance_ms")) / 1000, again / 1000)
+    landed = min(shown, falling / (waits + 1 / share - 1))
+    return landed / shown, (f"{falling:.1f} impacts/s over {area:.1f} m, each {impact:.1f} m wide, on a boss of {boss:.1f} m: (({impact:.1f} + {boss:.1f}) / {area:.1f})^2 = {share:.0%} find it, "
+                            f"and one enemy is hit at most once every {again / 1000:g} s: {landed:.2f} of the {shown:.2f} hits/s PoB2 counts")
 
 
 def rate_known(skill: dict, every: list[dict]) -> bool:
@@ -289,6 +350,7 @@ def _is_button(fact: dict) -> bool:
         and not fact.get("cooldown") and not str(fact["name"]).startswith("Load ")
         and not any(k.startswith("corpse_explosion_monster_life") for k in stats)
         and not str(fact.get("source") or "").startswith("Tree")
+        and fact.get("base_name") != "Snap"  # "Consume the elemental energy from a Frozen, Shocked or Ignited enemy"
     )
 
 
@@ -308,7 +370,8 @@ def filler_candidates(data: dict) -> list[dict]:
     same_group = [f for f in data.get("facts") or [] if main and f["group"] == main["group"] and not f.get("is_main")
                   and "Damage" in (f.get("types") or []) and not f.get("minion")]
     sockets = same_group if main and set(main.get("types") or []) & {"Meta", "SummonsTotem", "UsedByTotem"} else []
-    buttons = [f for f in data.get("facts") or [] if _is_button(f) and _own_button(f, data)]
+    # A second skill of the main skill's own gem (the dash of Shadow Assault's Shades) is not another button.
+    buttons = [f for f in data.get("facts") or [] if _is_button(f) and _own_button(f, data) and f["group"] != (main or {}).get("group")]
     buttons.sort(key=lambda f: (len(f.get("supports") or []) == 0, f["group"]))
     # A default attack has no supports: keep one place for it, it is what every weapon can do.
     if len(buttons) > 2:
@@ -331,13 +394,21 @@ class _Case:
         self.types = set(self.main.get("types") or [])
         self.enemy = data.get("enemy") or {}
         self.charges = data.get("charges") or {}
+        self.owner = str(self.main.get("name") or self.name)  # whose damage is "the main skill's" in the split
+        self.sheet = _Dealt({self.owner: self.sheet})
         key = (self.main.get("group"), self.main.get("skill"))
-        rows = [r for r in data.get("rows") or [] if r.get("matches", True)]
+
+        def signed(row: dict) -> dict:
+            name = str(row.get("name") or "another skill")
+            name = self.owner if (row["group"], row["skill"]) == key else f"{name} (other)" if name == self.owner else name
+            return {**row, "name": name, **{k: _Dealt({name: _num(row[k])}) for k in _DAMAGE if row.get(k)}}
+
+        rows = [signed(r) for r in data.get("rows") or [] if r.get("matches", True)]
         self.changed = [r for r in rows if r.get("changed")]  # the same skills measured in another state
         rows = [r for r in rows if not r.get("changed")]
         self.rows = {int(r["stat_set"]): r for r in rows if (r["group"], r["skill"]) == key and not r.get("stages")}
         self.staged = {(int(r["stat_set"]), int(r["stages"])): r for r in rows if (r["group"], r["skill"]) == key and r.get("stages")}
-        self.others = [r for r in rows + (data.get("others") or []) if (r["group"], r["skill"]) != key]
+        self.others = [r for r in rows + [signed(r) for r in data.get("others") or []] if (r["group"], r["skill"]) != key]
         self.buttons = [f for f in data.get("facts") or [] if _own_button(f, data)]
         self.limits: list[dict] = []
         self.boosts: list[dict] = []
@@ -349,18 +420,16 @@ class _Case:
         self.rate = 0.0  # uses of the main skill per second in the loop
         self.parried = False  # the parried hits are already spent on charges
         self.pressed: dict[tuple, tuple[float, str, float]] = {}  # setup button -> (share of the time it takes, name, presses per second), each button once
-        self.optional = False  # the main skill is only used when it is ready, so the build never does worse than the other skill alone
-        self.unknown = False  # nothing to measure: reachable only from the other skill
+        self.feeder: dict | None = None  # the skill used all the time to feed a trigger gem
         self.no_answer = ""  # the game data cannot settle how often the main skill is ready
         self.needs = ""  # what a lone boss does not give and without which the main skill deals nothing
-        self.with_it: dict[str, float] = {}  # skills the player uses next to minions that PoB2 does not add up with them
-        self.own: float | None = None  # what the main skill deals by itself, where the loop says so (minions)
         by_id = {(f["group"], f["skill"]): f for f in data.get("facts") or []}
         self.form = 1.0  # what is left of the damage of Spells once a timed form is not always on
         self._out_of_form(by_id)
         self._scatter(by_id)
         self._bomb_as_filler(by_id)
-        plain = [r for r in self.others if (f := by_id.get((r["group"], r["skill"]))) and _is_button(f) and _own_button(f, data) and _num(r.get("speed")) > 0]
+        plain = [r for r in self.others if (f := by_id.get((r["group"], r["skill"]))) and _is_button(f) and _own_button(f, data) and r["group"] != self.main.get("group") and _num(r.get("speed")) > 0]
+        self.rivals = plain
         self.fill = max(plain, key=lambda r: _num(r.get("combined_dps")), default=None)
         if self.fill and "scatter" in self.fill:
             self.guess("boss_radius_m")
@@ -474,9 +543,9 @@ class _Case:
         share = rate / speed
         return (full - burning) * share + (sum(dps * min(1.0, rate * life) if share < 1 else dps for dps, life in burns) if burning else 0.0)
 
-    def extra(self, row: dict, rate: float) -> float:
+    def extra(self, row: dict, rate: float, base: dict | None = None) -> float:
         """Like `at`, for a part that lands on top of the base part: an Ignite or Bleeding both cause counts once."""
-        base = self.base_row()
+        base = base or self.base_row()
         shared = sum(min(new * min(1.0, rate * life), old) for (new, life), (old, _) in zip(self._burns(row), self._burns(base))) if base and base is not row else 0.0
         return max(0.0, self.at(row, rate) - shared)
 
@@ -498,15 +567,18 @@ class _Case:
     def fill_dps(self) -> float:
         return _num((self.fill or {}).get("combined_dps"))
 
-    @staticmethod
-    def pace(row: dict | None) -> float:
-        """The damage of a row where it only sets the pace of something else. `by_skill` raises the damage of one skill to
-        see what it adds, and that must not make a bomb go off sooner."""
-        return _num((row or {}).get("combined_dps")) / (_num((row or {}).get("louder")) or 1)
-
     @property
     def fill_name(self) -> str:
         return str((self.fill or {}).get("name") or "another skill (this build has none that PoB2 can measure)")
+
+    @property
+    def own(self) -> float:
+        """The main skill's part of the damage worked out so far."""
+        return self.split.get(self.owner, 0.0)
+
+    @property
+    def split(self) -> dict[str, float]:
+        return self.dps.by if isinstance(self.dps, _Dealt) else {self.owner: float(self.dps)}
 
     def fact_with(self, stat: str) -> tuple[dict, float] | None:
         for fact in self.buttons:
@@ -644,6 +716,10 @@ class _Case:
                 if life := _num(stats.get("skill_leylines_lifetime_ms")):
                     cycle = (life + _num(stats.get("skill_leylines_respawn_time_ms"))) / 1000
                     found.append((self.guess("leylines") / cycle, f"{name} (stand on one for {life / 1000:g} s, it is back after {cycle - life / 1000:g} s)", None, 0))
+            if (share := _num(stats.get(f"chance_to_gain_{kind}_charge_on_perfect_timing_hit_%"))) and (takes := self.use_time(fact) if not fact.get("is_main") else 1 / (self.speed(self.base_row() or {}) or 1)):
+                per_s, filling = self.guess("perfect_timing") / takes, bool(self.fill) and (self.fill["group"], self.fill["skill"]) == (fact["group"], fact["skill"])
+                # Used all the time between two casts anyway, it costs no time of its own.
+                found.append((share / 100 * per_s, f"{name} released with Perfect Timing, {takes:.1f} s each", None if filling else fact, 0 if filling else per_s))
             if kind == "endurance":
                 if n := _num(stats.get("skill_grant_X_endurance_charges_against_unique_monsters")):
                     found.append((n * self.stuns(), f"{name} on a Heavy Stun", None, 0))
@@ -768,7 +844,7 @@ class _Case:
         if self.k == "clear":
             need *= PACK_LIFE
         cast = 1 / (_num((self.rows.get(1) or {}).get("cast_rate")) or 1.5) if fact.get("is_main") else _num(fact.get("cast_time")) or 0.6
-        dealing = self.pace(self.fill if fact.get("is_main") else self.base_row())
+        dealing = float(self.fill_dps if fact.get("is_main") else _num((self.base_row() or {}).get("combined_dps")))
         life = self.seconds(fact) or 15.0
         return cast + (min(life, need / dealing) if dealing > 0 else life), need, dealing
 
@@ -791,20 +867,21 @@ class _Case:
         return fact, per_s, f"{fact['name']} enters {which} Stance when it spends a Frenzy Charge or " + ("hits a Parried enemy" if which == "Blood" else "Heavy Stuns") + f" ({source})"
 
     # -- parts ---------------------------------------------------------------------------------------------------
-    def kind(self, index: int) -> tuple[str, str]:
-        label = next((str(p.get("label") or "") for p in self.main.get("sets") or [] if p["index"] == index), "")
-        if row := PARTS.get((self.name, label)):
+    def kind(self, index: int, fact: dict | None = None) -> tuple[str, str]:
+        fact = fact or self.main
+        label = next((str(p.get("label") or "") for p in fact.get("sets") or [] if p["index"] == index), "")
+        if row := PARTS.get((str(fact.get("base_name") or fact.get("name")), label)):
             return row
         for pattern, kind in _LABELS:
             if m := re.search(pattern, label):
                 line = f"Consumes a {m.group(1)} Infusion if possible" if kind == "infusion" else "Consumes a Frenzy Charge if possible" if kind == "frenzy" else f'the skill part "{label}"'
                 return (f"{kind}:{m.group(1)}" if kind in ("infusion", "stance") else kind), line
-        if index > 1 and label == "Explosion" and any(p.get("label") == "Gas Cloud" for p in self.main.get("sets") or []):
+        if index > 1 and label == "Explosion" and any(p.get("label") == "Gas Cloud" for p in fact.get("sets") or []):
             return "detonator", "The cloud will explode if hit by a Detonator Skill"
         return ("base" if index == 1 else "unknown"), f'the skill part "{label}"'
 
-    def label(self, index: int) -> str:
-        return next((str(p.get("label") or "") for p in self.main.get("sets") or [] if p["index"] == index), "") or self.name
+    def label(self, index: int, fact: dict | None = None) -> str:
+        return next((str(p.get("label") or "") for p in (fact or self.main).get("sets") or [] if p["index"] == index), "") or self.name
 
     def _part_stats(self, index: int) -> dict[str, float]:
         return _set_stats(self.main, index)
@@ -822,23 +899,31 @@ def _fact_of(c: _Case, row: dict) -> dict:
     return next((f for f in c.data.get("facts") or [] if (f["group"], f["skill"]) == (row["group"], row["skill"])), {})
 
 
-def _others_dps(c: _Case, rest: float) -> float:
-    """What the rest of a summoner's build deals: other minions as long as they stand next to the boss, the player's own skills in full."""
+def _army(c: _Case, dps: float) -> _Dealt:
+    """The rest of a summoner's build, by the names in PoB2's Full DPS list: other minions for as long as they stand next to the
+    boss, the player's own skills in full."""
+    if dps < 0.5:
+        return _Dealt({})
+    up, sizes = c.guess("minions_hitting"), {}
     mine = {str(f.get("name")): f for f in c.data.get("facts") or [] if not f.get("minion")}
-    shown = [(mine.get(str(e.get("name"))), _num(e.get("dps")) * (_num(e.get("count")) or 1)) for e in c.off.get("full_dps_breakdown") or []]
-    total = sum(dps for _, dps in shown)
-    if not rest or not total:
-        return rest * c.guess("minions_hitting")
-    up = c.guess("minions_hitting")
-    return rest * sum(dps * ((c.form if "Spell" in (fact.get("types") or []) else 1.0) if fact else up) for fact, dps in shown) / total
+    shares: dict[str, float] = {}
+    for entry in c.off.get("full_dps_breakdown") or []:
+        name = re.sub(r"^Best (.+) DPS$", r"\1", re.sub(r" Minion$", "", str(entry.get("name"))))
+        if name in (c.owner, c.name):
+            continue
+        sizes[name] = sizes.get(name, 0.0) + _num(entry.get("dps")) * (_num(entry.get("count")) or 1)
+        fact = mine.get(name)
+        shares[name] = (c.form if "Spell" in (fact.get("types") or []) else 1.0) if fact else up
+    total = sum(sizes.values())
+    return _Dealt({name: dps * size / total * shares[name] for name, size in sizes.items()} if total else {"the other minions": dps * up})
 
 
-def _raging_or_djinn(c: _Case, own: float, rest: float) -> bool | None:
+def _raging_or_djinn(c: _Case, own: float, rest: _Dealt) -> bool | None:
     """Minions that only appear or strike when the player uses a skill of their own."""
     row = c.rows.get(1) or {}
     if c.stats.get("active_skill_tracks_number_of_damaging_skills_recently_for_minions") is not None:
         if not c.fill:
-            c.needs, c.own, c.dps = "a damaging Skill you use yourself", 0.0, _others_dps(c, rest)
+            c.needs, c.dps = "a damaging Skill you use yourself", rest
             c.loop = f"{c.name} only strikes when you use a damaging Skill, and this build has none."
             return True
         pace, presses = _num(row.get("minion_speed")), _num(c.fill.get("cast_rate")) or c.speed(c.fill)
@@ -846,14 +931,11 @@ def _raging_or_djinn(c: _Case, own: float, rest: float) -> bool | None:
         up = c.guess("minions_hitting")
         c.note("limit", "strikes only when you use a damaging Skill", share, f"{c.name} emerges to strike whenever you use a damaging Skill",
                f"min(1, {presses:.2f} uses of {c.fill['name']} per second / {pace:.2f} strikes per second) = {share:.2f}; {own:,.0f} x {share:.2f} x {up:.2f}")
-        c.own = own * share * up
-        ticked = _fact_of(c, c.fill).get("in_full_dps")
-        c.with_it = {} if ticked else {c.fill_name: c.fill_dps}
-        c.dps = c.own + _others_dps(c, rest) + sum(c.with_it.values())
+        c.dps = own * share * up + rest + (0.0 if _fact_of(c, c.fill).get("in_full_dps") else c.fill_dps)
         c.loop = f"Keep using {c.fill_name}: {c.name} strikes each time you do."
         return True
     if c.stats.get("base_number_of_raging_spirits_allowed") and not any({"Fire", "Spell"} <= set(f.get("types") or []) and not f.get("is_main") and "Damage" in (f.get("types") or []) for f in c.buttons):
-        c.needs, c.own, c.dps = "a Fire Spell you cast yourself", 0.0, _others_dps(c, rest)
+        c.needs, c.dps = "a Fire Spell you cast yourself", rest
         c.loop = f"{c.name} are only summoned by Fire Spells you cast, and this build has none."
         return True
     return None
@@ -865,7 +947,9 @@ def _minions(c: _Case) -> bool:
         return False
     one = _num((c.off.get("minion") or {}).get("dps_each")) or _num(row.get("minion_dps"))
     count = _num((c.off.get("minion") or {}).get("count")) or 1
-    rest = max(0.0, c.sheet - one * count)
+    mine = min(one * count, float(c.sheet)) if one else float(c.sheet)
+    rest = _army(c, float(c.sheet) - mine)
+    one = one or mine / count
     if _unknown_monster_skill(c.main):
         basic = next((_num(r.get("minion_dps")) for r in c.changed if "minion_skill" in (r.get("changed") or {})), None)
         used = next((m for m in c.main.get("minion_skills") or [] if m["index"] == int(_num(c.main.get("minion_skill")) or 1)), {})
@@ -875,6 +959,7 @@ def _minions(c: _Case) -> bool:
         c.note("limit", f"{used.get('name')} has no known rate", real / one if one else 0.0, "the game data gives this monster skill neither a cooldown nor a cast time of its own",
                f"{one:,.0f} each if it is used every time, {basic:,.0f} each with the basic attack, which has a known rate")
         one = real
+    one = _Dealt({c.owner: one})
     fed = _raging_or_djinn(c, one * count, rest)
     if fed is not None:
         return fed
@@ -886,8 +971,7 @@ def _minions(c: _Case) -> bool:
         alive = min(limit, each * rate * life)
         c.note("boost" if alive > count else "limit", "spirits alive at once", alive, f"{c.name}: {limit:g} allowed, {each:g} per Fire Spell, {life:.1f} s",
                f"min({limit:g}, {each:g} x {rate:g} casts/s x {life:.1f} s) = {alive:.1f} spirits x {one:,.0f} each")
-        c.own = one * alive * c.guess("minions_hitting")
-        c.dps = c.own + _others_dps(c, rest)
+        c.dps = one * alive * c.guess("minions_hitting") + rest + (spell["combined_dps"] if spell and spell.get("combined_dps") and not _fact_of(c, spell).get("in_full_dps") else 0.0)
         c.loop = f"Keep casting {spell['name'] if spell else 'a Fire Spell about once a second'}. The spirits fight for you."
         return True
     if limit := _num(c.stats.get("base_number_of_zombies_allowed")):
@@ -902,8 +986,7 @@ def _minions(c: _Case) -> bool:
         if empowered:
             c.note("boost", "Empowered zombies", 1 + more / 100, f"Zombies created from Power Charges are Empowered: {more:g}% more Hit damage",
                    f"{empowered:.1f} zombies x {1 + more / 100:.2f}, {alive - empowered:.1f} x 1, at {one:,.0f} each")
-        c.own = one * (alive + empowered * more / 100) * c.guess("minions_hitting")
-        c.dps = _others_dps(c, rest) + c.own
+        c.dps = one * (alive + empowered * more / 100) * c.guess("minions_hitting") + rest
         c.loop = "Raise a Zombie with every corpse and Power Charge you get. The rest of the army fights by itself."
         if not alive:
             c.needs = "corpses or Power Charges"
@@ -911,8 +994,7 @@ def _minions(c: _Case) -> bool:
         return True
     up = c.guess("minions_hitting")
     c.note("limit", "time minions really hit", up, "minions walk, die and revive", f"{one * count:,.0f} x {up:.2f}")
-    c.own = one * count * up
-    c.dps = c.own + _others_dps(c, rest)
+    c.dps = one * count * up + rest
     c.loop = "The minions fight by themselves. Keep curses and offerings up."
     return True
 
@@ -967,9 +1049,8 @@ def _finisher(c: _Case) -> bool:
     period = ready + use
     if math.isinf(period):
         c.needs = need if c.fill else f"{need} from another attack"
-        c.note("limit", need, 0.0, source, f"{how_text}: never ready, so only {c.fill_name} counts")
-        c.dps = c.fill_dps
-        c.loop = f"{c.fill_name}. {c.name} is never ready on this boss."
+        c.note("limit", need, 0.0, source, f"{how_text}: never ready")
+        c.loop = f"{c.name} is never ready on this boss." + (f" Use {c.fill_name}." if c.fill else "")
         return True
     hit, shockwaves = c.at(impact, 1 / period), 0.0
     if waves := next((r for i, r in c.rows.items() if c.kind(i)[0] == "bell"), None):
@@ -1000,14 +1081,14 @@ def _bomb(c: _Case) -> bool:
     c.note("limit", f"{allowed:g} bomb per enemy", period, f"{c.name}: one bomb per enemy, and it explodes only after enough damage from other hits",
            f"{need:,.0f} damage sets it off: {need:,.0f} / {dealing:,.0f} DPS from {c.fill_name} + {cast:.2f} s cast = {period:.1f} s; {hit:,.0f} / {period:.1f} s"
            if dealing else f"no other damage skill sets it off, so one bomb per {period:.1f} s; {hit:,.0f} / {period:.1f} s")
-    c.loop = f"Plant the bomb, {c.meanwhile()} until it explodes, plant the next one."
+    c.loop = f"Plant {c.name}, {c.meanwhile()} until it explodes, then plant the next one."
     return True
 
 
 def _corpse(c: _Case) -> bool:
     share = next((k for k in c.stats if k.startswith("corpse_explosion_monster_life")), None)
     row = c.base_row()
-    if not share or not row or c.kind(c.base_index())[0] != "base":
+    if not share or not row or not c.speed(row) or c.kind(c.base_index())[0] != "base":
         return False
     if c.skill("Sacrifice"):
         dead = [f for f in c.data.get("facts") or [] if f.get("minion") and "CreatesUndeadMinion" in (f.get("types") or [])]
@@ -1021,7 +1102,7 @@ def _corpse(c: _Case) -> bool:
         per_s = max(per_s, PACK_CORPSES)
     speed = c.speed(row)
     c.rate = min(speed, per_s)
-    c.dps = c.at(row, c.rate) + c.fill_dps * (1 - c.rate / speed)
+    c.dps = c.at(row, c.rate) + c.fill_dps * (1 - c.rate / speed) if c.rate else 0.0
     c.note("limit", "one corpse per use", c.rate, source, f"min({speed:.2f} casts/s, {per_s:.2f} corpses/s) = {c.rate:.2f} x {c.per_use(row):,.0f}")
     if c.rate:
         c.loop = f"{c.name} whenever a corpse is there, {c.meanwhile()} in between."
@@ -1050,11 +1131,9 @@ def _totem(c: _Case) -> bool:
     else:
         socket = next((r for r in c.others if r["group"] == c.main.get("group")), None)
         if not socket:
-            c.unknown = True
-            c.assumptions.append(f"No attack or spell is socketed in {name}, so there is nothing to measure.")
-            c.dps = c.fill_dps
-            return True
+            return c.none(f"No attack or spell is socketed in {name}, so there is nothing to measure.")
         one, skill = _num(socket.get("combined_dps")), socket["name"]
+        c.owner = skill
     c.loop = ""
     kinds = ("power", "endurance") if any("power_or_endurance" in k for k in stats) else ("endurance",)
     income, source = max((c.charge_income(kind, need * allowed / life) for kind in kinds), key=lambda got: got[0])
@@ -1063,7 +1142,7 @@ def _totem(c: _Case) -> bool:
            f"min({allowed:g}, {income:.2f} charges/s / {need:g} x {life:.0f} s) = {up:.2f} totems on average ({source})")
     if not up:
         c.needs = " or ".join(kind.title() for kind in kinds) + " Charges"
-        c.dps = c.fill_dps
+        c.dps = 0.0
         c.loop = f"{name} cannot be placed: it needs {need:g} {c.needs}." + (f" Use {c.fill_name}." if c.fill else "")
         return True
     pause = _num(stats.get("ancestral_warrior_totem_total_use_time_%_as_idle_after_animation")) / 100
@@ -1073,13 +1152,49 @@ def _totem(c: _Case) -> bool:
     if per_charge := _num(stats.get("spell_totem_damage_+%_final_per_power_charge_consumed")):
         c.assumptions.append(f"{per_charge:g}% more damage per Power Charge spent on the totem is not added.")
     c.rate = c.speed(c.base_row()) * up if c.base_row() else 0.0
-    c.loop = f"Place {name} (with {skill}) whenever you have {need:g} charges. Use {c.fill_name} yourself."
+    c.loop = f"Place {name} (with {skill}) whenever you have {need:g} charges." + (f" Use {c.fill_name} yourself." if c.fill else "")
     return True
 
 
 def _source_row(c: _Case, row: dict) -> dict | None:
     """The measured skill whose hits give a trigger gem its Energy, by the name PoB2 gives."""
     return next((r for r in c.others if row.get("trigger_source") and r.get("name") == row["trigger_source"]), None)
+
+
+def _fired(c: _Case, fact: dict, row: dict, parts: list[dict], rate: float) -> float:
+    """Damage of a spell a trigger gem casts `rate` times a second: the plain part and what comes with every cast."""
+    total, left = c.fired(row, rate / _num(row.get("trigger_rate")) if _num(row.get("trigger_rate")) else 1.0), []
+    for part in parts:
+        kind, line = c.kind(part["stat_set"], fact)
+        label, full = c.label(part["stat_set"], fact), _num(part.get("combined_dps"))
+        if not full or kind in ("nothing", "terrain"):
+            continue
+        if kind == "with":
+            land = c.guess("second_part_lands")
+            add = c.extra(part, rate, row) * land
+            c.note("boost", label, add, line, f"{c.times(part, rate, 'triggers/s')}, x {land:.2f} that reach the boss = {add:,.0f}, on the same cast")
+            total += add
+        elif kind == "own":
+            life = _num(part.get("duration"))
+            up = min(1.0, rate * (life or 1 / (c.speed(part) or 1)))
+            c.note("boost", label, full * up, line, f"{full:,.0f} DPS, kept up {up:.0%} of the time by {rate:.2f} triggers/s")
+            total += full * up
+        elif kind == "clear":
+            total += c.at(part, rate) if c.k == "clear" else 0.0
+        else:
+            left.append(f'"{label}"' + (f" (needs a {kind.split(':')[1]} Infusion)" if kind.startswith("infusion:") else ""))
+    if left:
+        c.assumptions.append(f"Not counted for {fact.get('name')}: {', '.join(left)}. Nothing says whether a triggered cast gets it.")
+    return total
+
+
+def _feed(c: _Case, gem: dict, spell: str, source: dict | None, by: str) -> None:
+    """What the numbers of a trigger gem rest on: the skill that feeds it, and PoB2's way of counting Energy."""
+    c.fill, c.feeder = source or c.fill, source
+    if source and _num(source.get("shock_chance")) and any(re.search(r"centienergy_per_monster_power_on_shock", k) for k in _set_stats(gem)):
+        c.guessed.add("shock_energy")
+        c.assumptions.append(f"Assumed, as PoB2 does: every Shock from {by} gives {gem['name']} Energy, also on a boss that is already Shocked. "
+                             f"If only the first Shock counted, {spell} would go off far less often. Check it in game.")
 
 
 def _triggered(c: _Case) -> bool:
@@ -1098,10 +1213,10 @@ def _triggered(c: _Case) -> bool:
         used = c.guess("invocation_used") if invocation else 1.0
         if roll := _num(row.get("roll_time")):
             return _dodged(c, row, gem, rate, roll)
-        c.fill = source or c.fill
+        _feed(c, gem, c.name, source, by)
         own = _num((source or {}).get("combined_dps"))
         c.rate = rate * used
-        c.dps = c.fired(row, used) + own
+        c.dps = _fired(c, c.main, row, [r for i, r in sorted(c.rows.items()) if i != c.base_index()], c.rate) + own
         c.note("limit", "triggers per second", c.rate, f"{gem['name']}: PoB2 works out the Energy {by} brings in and what one {c.name} costs",
                f"{c.name} goes off {c.rate:.3g} times per second (once every {1 / c.rate if c.rate else 0:.1f} s) = {c.fired(row, used):,.0f} DPS" + (f" ({rate:.2f} x {used:.2f} used in time)" if used < 1 else ""))
         if source:
@@ -1144,7 +1259,7 @@ def _estimated_trigger(c: _Case) -> bool:
         rate = 0.0
     if not rate:
         c.needs = "kills" if row.get("trigger_needs_kills") else f"something that sets {by} off"
-        c.dps = c.fill_dps
+        c.dps = 0.0
         c.loop = f"{by} never triggers {c.name} on a lone boss: {why}." + (f" Use {c.fill_name}." if c.fill else "")
         return True
     used = c.guess("invocation_used") if "Invocation" in by or by == "Spellslinger" else 1.0
@@ -1165,17 +1280,20 @@ def _trigger(c: _Case) -> bool:
     socket = next((r for r in c.others if r["group"] == c.main.get("group")), None)
     rate = _num((socket or {}).get("trigger_rate"))
     if not socket or not rate:
-        c.unknown = True
-        c.assumptions.append(f"{c.name} deals no damage itself. " + (f"PoB2 finds nothing in this build that gives it Energy for {socket['name']}." if socket else "No spell is socketed in it, so there is nothing to measure."))
-        c.dps = c.fill_dps
-        return True
+        return c.none(f"{c.name} deals no damage itself. " + (f"PoB2 finds nothing in this build that gives it Energy for {socket['name']}." if socket else "No spell is socketed in it, so there is nothing to measure."))
     source, by = _source_row(c, socket), socket.get("trigger_source") or c.fill_name
-    c.fill = source or c.fill
+    c.owner = socket["name"]
+    _feed(c, c.main, c.owner, source, by)
     used = c.guess("invocation_used") if "Invocation" in c.types else 1.0
     c.rate = rate * used
-    c.dps = c.fired(socket, used) + _num((source or {}).get("combined_dps"))
+    spell = next(f for f in c.data["facts"] if (f["group"], f["skill"]) == (socket["group"], socket["skill"]))
+    parts = [r for r in c.others if (r["group"], r["skill"]) == (socket["group"], socket["skill"]) and r["stat_set"] != socket["stat_set"]]
+    c.dps = _fired(c, spell, socket, parts, c.rate) + _num((source or {}).get("combined_dps"))
     c.note("limit", "triggers per second", c.rate, f"{c.name}: PoB2 works out the Energy {by} brings in and what one {socket['name']} costs",
            f"{c.rate:.3g} triggers/s = {c.fired(socket, used):,.0f} + {_num((source or {}).get('combined_dps')):,.0f} DPS from {by} = {c.dps:,.0f}")
+    if not source:
+        c.assumptions.append(f"{by} brings in the Energy. Its own damage was not measured and is not added.")
+        c.guessed.add("source")
     c.loop = f"{by} all the time. {c.name} triggers {socket['name']}."
     return True
 
@@ -1216,16 +1334,16 @@ def _fuel(c: _Case) -> bool:
 
 def _hex(c: _Case) -> bool:
     more, row = _num(c.stats.get("hexblast_damage_+%_final_while_curse_is_50%_expired")), c.base_row()
-    if not more or not row:
+    if not more or not row or not c.speed(row):
         return False
     # A curse from Blasphemy is an aura around the player: Hexblast needs one that was cast on the enemy.
     curse = next((f for f in c.buttons if "AppliesCurse" in (f.get("types") or []) and not set(f.get("types") or []) & {"Persistent", "Aura", "Meta"}), None)
     cast = 1 / c.speed(row)
     if not curse:
-        c.needs, c.dps = "a Curse you cast yourself", c.fill_dps
+        c.needs = "a Curse you cast yourself"
         c.note("limit", "no Curse to detonate", 0.0, "Detonate a Curse on every enemy, removing the Curse", "could not find a Curse that is cast on the enemy in this build")
         if c.k == "high":
-            c.dps = max(c.dps, c.at(row, 1 / (cast + 0.7)))
+            c.dps = c.at(row, 1 / (cast + 0.7))
         c.guessed.add("curse")
         c.loop = f"{c.name} needs a Curse on the enemy, and this build has none it can cast." + (f" Use {c.fill_name}." if c.fill else "")
         return True
@@ -1238,19 +1356,20 @@ def _hex(c: _Case) -> bool:
     ripe_s = recast + max(cast, delay + life / 2 + react)
     spam = c.at(row, 1 / spam_s)
     ripe = 0.0 if short and c.k == "low" else c.at(row, 1 / ripe_s) * (1 + more / 100)
-    ripe += c.fill_dps * max(0.0, ripe_s - recast - cast) / ripe_s if ripe else 0.0
+    start = max(0.0, ripe_s - recast - cast)
+    start = start if start > 0.05 else 0.0
+    ripe += c.fill_dps * start / ripe_s if ripe else 0.0
     c.dps = max(spam, ripe)
     c.rate = 1 / (spam_s if spam >= ripe else ripe_s)
     c.guessed.add("timing")
     c.note("limit", "one curse per cast", spam_s, "Detonate a Curse on every enemy, removing the Curse",
            f"{c.per_use(row):,.0f} per ({recast:.2f} s to curse + the longer of {delay:.2f} s until it lands and {cast:.2f} s to cast) = {spam:,.0f}")
     c.note("boost", "curse at least half expired", 1 + more / 100, f"{c.name} deals {more:g}% more damage when the Curse is at least half expired; PoB2 leaves it out",
-           f"{c.per_use(row):,.0f} x {1 + more / 100:g} once per {ripe_s:.2f} s ({recast:.2f} s + {delay:.2f} s + half of the {life:.2f} s it lasts), {f'with {c.fill_name} while waiting ' if c.fill else ''}= {ripe:,.0f}")
-    start = max(0.0, ripe_s - recast - cast)
+           f"{c.per_use(row):,.0f} x {1 + more / 100:g} once per {ripe_s:.2f} s ({recast:.2f} s + {delay:.2f} s + half of the {life:.2f} s it lasts), {f'with {c.fill_name} while waiting ' if c.fill and start else ''}= {ripe:,.0f}")
     if spam >= ripe:
         c.loop = f"Cast {name}, then {c.name} so that it goes off as the Curse lands {delay:.1f} s later, and repeat."
     else:
-        c.loop = (f"Cast {name}, " + (f"{c.meanwhile()} for {start:.1f} s, " if start > 0.05 else "") + f"then start {c.name} so that it goes off {delay + life / 2:.1f} s after the {name} cast: "
+        c.loop = (f"Cast {name}, " + (f"{c.meanwhile()} for {start:.1f} s, " if start else "") + f"then start {c.name} so that it goes off {delay + life / 2:.1f} s after the {name} cast: "
                   f"the Curse lands after {delay:.1f} s and lasts {life:.1f} s, and the bonus needs its second half.")
     if short:
         c.assumptions.append(f"The bonus only counts in the last {life / 2:.2f} s of each Curse. That is a very short moment to hit every time; the low end counts no bonus.")
@@ -1260,7 +1379,7 @@ def _hex(c: _Case) -> bool:
 def _charge_eater(c: _Case) -> bool:
     """Skills that spend every charge at once for more strikes."""
     row = c.base_row()
-    if not row:
+    if not row or not c.speed(row):
         return False
     if per := _num(c.stats.get("flicker_strike_additional_flickers_from_power_charges")):
         kind, most, fast = "power", _num(c.charges.get("power_max")) or 3, 2.85
@@ -1282,22 +1401,23 @@ def _charge_eater(c: _Case) -> bool:
         line = f"{per:g} strikes per Frenzy Charge with {fast - 1:.0%} more Attack Speed, 5% more damage per strike, at least one charge needed"
     else:
         return False
-    rest = max(plain, c.fill_dps)
     income, source = c.charge_income(kind, most / burst_s)
     rate = min(1 / burst_s, income / most)
+    rest = max(plain, c.fill_dps) if rate else plain
     c.fixed = burst * rate
     c.dps = rest * max(0.0, 1 - rate * burst_s)
     c.rate = rate
     c.note("limit", f"{most:g} {kind.title()} Charges per full use", income, f"{c.name}: {line}",
            f"{income:.2f} charges/s / {most:g} = one full use of {burst:,.0f} in {burst_s:.2f} s per {1 / rate:.1f} s ({source}); {rest:,.0f} DPS in between" if rate else f"{source}; {rest:,.0f} DPS without charges")
-    if rate and kind == "power" and _num(c.charges.get("power")) == 0:
+    if rate and one and kind == "power" and _num(c.charges.get("power")) == 0:
         c.note("boost", "extra strikes from charges", burst / one, "PoB2 shows this skill without Power Charges", f"{1 + per * most:g} strikes in {burst_s:.2f} s")
     if not rate:
         if not plain:
             if "seen but not counted" in source:
                 return c.none(f"{c.name} needs a {kind.title()} Charge for every use. This build has sources, but the game data gives no rate for them on a lone boss, so no number is given ({source}).")
-            c.needs = f"{kind.title()} Charges"
-        c.loop = f"{c.fill_name if rest > plain else c.name} back to back. Could not find anything in this build that gives the {kind.title()} Charges {c.name} spends."
+        c.needs = f"{kind.title()} Charges"
+        c.loop = (f"{c.name} back to back, without the extra strikes." if plain else f"{c.name} cannot be used." + (f" Use {c.fill_name}." if c.fill else "")) + (
+            f" Could not find anything in this build that gives the {kind.title()} Charges {c.name} spends.")
         return True
     c.loop = f"Build {most:g} {kind.title()} Charges, spend them with {c.name}, " + (f"{c.meanwhile()} in between." if rest > plain else "and keep using it without charges in between.")
     return True
@@ -1307,7 +1427,7 @@ def _paid(c: _Case) -> bool:
     """Any other skill that cannot be used at all without charges."""
     row = c.base_row()
     need = next(((k, m.group(1), _num(v)) for k, v in c.stats.items() if (m := re.fullmatch(r"active_skill_requires_X_(power|frenzy|endurance)_charges", k)) and _num(v)), None)
-    if not need or not row:
+    if not need or not row or not c.speed(row):
         return False
     _, kind, cost = need
     income, source = c.charge_income(kind, cost * c.speed(row))
@@ -1315,10 +1435,12 @@ def _paid(c: _Case) -> bool:
     if not c.rate and "seen but not counted" in source:
         return c.none(f"{c.name} needs {cost:g} {kind.title()} Charges for every use, and the game data gives no rate for this build's sources on a lone boss ({source}).")
     c.fixed = c.at(row, c.rate)
-    c.dps = c.fill_dps * (1 - c.rate / c.speed(row))
+    c.dps = c.fill_dps * (1 - c.rate / c.speed(row)) if c.rate else 0.0
     c.note("limit", f"{cost:g} {kind.title()} Charges per use", c.rate, f"{c.name} cannot be used without them", f"{income:.2f} charges/s / {cost:g} = {c.rate:.2f} uses/s ({source})")
     if not c.rate:
         c.needs = f"{kind.title()} Charges"
+        c.loop = f"{c.name} needs {cost:g} {c.needs} for every use, and this build has no way to get them on a lone boss." + (f" Use {c.fill_name}." if c.fill else "")
+        return True
     c.loop = f"{c.name} whenever you have {cost:g} {kind.title()} Charges, {c.meanwhile()} in between."
     return True
 
@@ -1341,6 +1463,9 @@ def _normal(c: _Case) -> bool:
     cast = _num(row.get("cast_rate")) or uses
     stats, total = c.stats, base
     c.rate = uses
+    if not uses:  # damage that is simply there, such as an aura that burns
+        c.dps, c.loop = total, f"{c.name} works by itself."
+        return True
     others: list[str] = []
     life = _num(row.get("duration"))
     single = any(k in stats for k in ("lightning_storm_max_number_of_storms", "firestorm_max_number_of_storms"))
@@ -1370,7 +1495,7 @@ def _normal(c: _Case) -> bool:
         if any(re.search(r"volcano.*(damage|hit).*final_per_(additional_)?stage", k) for k in stats):
             c.assumptions.append("Holding the cast longer makes only the first eruption stronger; quick casts are assumed.")
         c.rate = recast
-        others.append(f"keep {n:g} volcanoes under the boss")
+        others.append(f"keep {n:g} volcanoes under the boss" + (f" and {c.meanwhile()} in between" if c.fill_dps else ""))
 
     if "winter_fusillade_maximum_number_of_stages" in stats:
         cast_s, lasts = 1 / cast, life or 1.3
@@ -1548,7 +1673,7 @@ def _normal(c: _Case) -> bool:
             total += max(0.0, c.at(part, rate) - c.at(row, rate))
             c.note("limit" if rate < uses else "boost", label, rate, f"{line}: 10 Rage each", f"{gain:.1f} Rage/s / 10 = {rate:.2f} of {uses:.2f} slams per second" if gain else "could not find a source of Rage on Hit on this skill")
         elif kind == "third":
-            third = part
+            third = part if c.speed(part) else None
         elif kind == "vines":
             # A vine stays for its duration and at most `n` are attached: the pace is theirs, not the cast speed's.
             n = _num(c._part_stats(i).get("entangle_vines_maximum_number_of_vines_allowed")) or 1
@@ -1613,11 +1738,10 @@ def _normal(c: _Case) -> bool:
         total = (base + blades) * up
         c.note("limit", "Impales to extract", up, "Channel to periodically Extract Impales from targets", f"{source['name']} first, then ({base:,.0f} + {blades:,.0f}) for {up:.0%} of the time" if source else "could not find a skill in this build that Impales, so there are no blades")
         if source:
-            c.optional = True
             total += c.fill_dps * (1 - up)
-            others.append(f"start each round with {source['name']} to Impale")
+            others.append(f"start each round with {source['name']} to Impale" + (f", and {c.meanwhile()} while no blades are up" if c.fill_dps else ""))
         else:
-            c.needs, total = "Impales on the enemy", c.fill_dps
+            c.needs, total = "Impales on the enemy", 0.0
     if c.name == "Shield Wall":
         walls = _num(stats.get("base_number_of_shield_walls_allowed")) or 2
         helper = next((f for f in c.buttons if not f.get("is_main") and (set(f.get("types") or []) & {"Slam", "Warcry"} or f.get("base_name") == "Shield Charge")), None)
@@ -1627,14 +1751,13 @@ def _normal(c: _Case) -> bool:
         period = walls / uses + step
         shattered = c.at(row, walls / period) * slam
         if helper:
-            c.optional = True
             total = shattered
             c.note("limit", "walls need a second button", period, "Slams, Warcries, and Shield Charge will instantly shatter them all; 2 walls allowed", f"{walls:g} walls x {c.per_use(row):,.0f} x {slam:g} / ({walls:g} x {1 / uses:.2f} s + {step:.2f} s) = {total:,.0f}")
             if slam > 1:
                 c.note("boost", "slammed walls", slam, "A wall that a Slam shatters explodes for 100% more damage; not in PoB2's number", f"x{slam:g}")
             others.append(f"two walls, then {helper['name']}")
         else:
-            total = max(c.fill_dps, shattered) if c.k == "high" else c.fill_dps
+            total = shattered if c.k == "high" else 0.0
             c.needs = "a Slam, a Warcry or Shield Charge"
             c.guessed.add("walls")
             c.note("limit", "nothing shatters the walls", 0.0, "Slams, Warcries, and Shield Charge will instantly shatter them all. The segments explode when shattered", f"could not find any of them in this build. With one: about {shattered:,.0f} DPS")
@@ -1652,9 +1775,10 @@ def _normal(c: _Case) -> bool:
         gained *= 1 + more_gained
         fight = c.guess("fight_s")
         rate = min(uses, (FLASK_CHARGES / fight + gained) / used)
-        c.optional = True
         total = total * rate / uses + c.fill_dps * (1 - rate / uses)
         c.rate = rate
+        if rate < uses and c.fill_dps:
+            others.append(f"as long as the flask has charges, and {c.meanwhile()} the rest of the time")
         c.note("limit", f"{used:g} flask charges per throw", rate, "Consume charges from your Mana Flask to throw a flask" + (f" ({', '.join(dict.fromkeys(sources))})" if sources else " (could not find anything in this build that gives Flask Charges on a lone boss)"),
                f"({FLASK_CHARGES:g} charges / {fight:g} s + {gained:.2f}/s) / {used:g} = {rate:.2f} throws/s of {uses:.2f}")
 
@@ -1667,7 +1791,7 @@ def _normal(c: _Case) -> bool:
     limit = _num(row.get("totem_limit"))
     # A skill with a long cooldown leaves most of the time to another one.
     wait, use = _num(c.main.get("cooldown")), min(_num(c.main.get("cast_time")) or 0.5, 1.0)
-    if wait >= LONG_COOLDOWN and not limit and not c.optional and not single and (spare := 1 - (c.rate or uses) * use) > 0.5:
+    if wait >= LONG_COOLDOWN and not limit and not c.needs and not single and (spare := 1 - (c.rate or uses) * use) > 0.5:
         total += c.fill_dps * spare
         c.note("boost" if c.fill else "limit", "waits for its cooldown", spare, f"{c.name} has a cooldown of {wait:.1f} s",
                f"{c.fill_name}: {c.fill_dps:,.0f} x {spare:.2f} of the time" if c.fill else "no other skill of this build deals damage in the meantime")
@@ -1678,7 +1802,7 @@ def _normal(c: _Case) -> bool:
         if waits := next((str(x) for x in c.data.get("lines") or [] if "Totems only use Skills when" in str(x)), ""):
             shots = [r for r in c.others if (f := _fact_of(c, r)) and {"Attack", "Projectile"} <= set(f.get("types") or []) and _own_button(f, c.data) and c.speed(r)]
             if not shots:
-                c.needs, c.dps = "an Attack of your own that fires a Projectile", c.fill_dps
+                c.needs, c.dps = "an Attack of your own that fires a Projectile", 0.0
                 c.note("limit", "totems wait for your shots", 0.0, waits, "no Projectile Attack of the player was found in this build")
                 c.loop = f"{c.name} only fires when you fire an Attack Projectile, and this build has no such Attack."
                 return True
@@ -1688,6 +1812,8 @@ def _normal(c: _Case) -> bool:
             c.note("limit", "totems wait for your shots", pace, waits, f"min(1, {c.speed(c.fill):.2f} {c.fill_name} per second / {uses:.2f} totem attacks per second)")
             others.append(f"keep firing {c.fill_name}, because the totems only fire when you do")
         shown, total = total, total * limit * up + c.fill_dps
+        if c.fill_dps:
+            others.append(f"keep attacking with {c.fill_name} yourself")
         c.note("boost", "totems and your own attack", limit * up, f"PoB2 shows one totem; {limit:g} can stand at once" + (f" while you keep attacking with {c.fill_name}" if c.fill else ""), f"{shown:,.0f} x {limit:g} x {up:.2f} + {c.fill_dps:,.0f}")
     c.dps = total
     ready = [o for o in others if o.startswith("use it whenever")]
@@ -1759,7 +1885,7 @@ def _shared(c: _Case) -> None:
                " + ".join(f"{name} {share:.0%}" for share, name, _ in c.pressed.values()) + f": x {1 - c.busy:.2f}")
         c.dps *= 1 - c.busy
     c.dps += c.fixed
-    if not row or c.needs:
+    if not row or not c.own:
         return
     blood = _num(c.stats.get("inflict_%_of_damage_as_corrupted_blood_on_hit"))
     if blood:
@@ -1767,11 +1893,12 @@ def _shared(c: _Case) -> None:
         if other:
             o, m, used = _num(other["combined_dps"]), c.dps, c.guess("blood_used")
             share = o / (o + blood / 100 * m)  # just enough time on the main skill that every other hit can be doubled
-            mixed = share * m + (1 + used) * (1 - share) * o
+            # The doubled Life Loss is the Corrupted Blood the main skill stacked, so it is the main skill's damage.
+            mixed = share * m + (1 - share) * o + used * blood / 100 * share * m
             if mixed > m:
                 c.note("boost", "Corrupted Blood", mixed / m, "Corrupted Blood doubles later Life Loss until used up; hits that inflict it cannot use it", f"{share:.0%} of the time {c.name}, then {other['name']} at {1 + used:.2f} x {o:,.0f}: {mixed:,.0f}")
                 c.dps = mixed
-                c.loop = f"{c.name} to stack Corrupted Blood, then {other['name']} to use it up."
+                c.loop += f" Best: {c.name} to stack Corrupted Blood, then {other['name']} to use it up."
         else:
             c.note("limit", "Corrupted Blood has no use", 0.0, "Hits that inflict Corrupted Blood cannot use it", "no other damage skill was measured in this build")
     if times := _num(c.stats.get("inflict_impale_X_times_on_hit")):
@@ -1786,27 +1913,30 @@ def _shared(c: _Case) -> None:
                    f"one {c.name}, then {n} x {c.fill_name} at {extract:,.0f} + {stored:,.0f} extracted = {mixed:,.0f}, against {c.dps:,.0f} without")
             if mixed > c.dps:
                 c.dps = mixed
-                c.loop = f"{c.name} to Impale, then {c.fill_name} {n if n > 1 else 'once'}{' times' if n > 1 else ''} to extract the Impales, and repeat."
+                c.loop += f" Best: {c.name} to Impale, then {c.fill_name} {n if n > 1 else 'once'}{' times' if n > 1 else ''} to extract the Impales, and repeat."
         else:
             c.note("limit", "Impales are never extracted", 0.0, "A hit that can inflict Impale cannot extract it", "this build has no other Attack to extract them, so they add nothing")
     taken = _num(c.enemy.get("taken_inc"))
+    # A trigger gem is fed by a skill that is used all the time: its Shocks are there for the triggered spell too.
+    fed = shock_uptime(_num(c.feeder.get("shock_chance")), c.speed(c.feeder)) if c.feeder else 0.0
+    helped = f", with {c.feeder['name']} at {_num(c.feeder.get('shock_chance')):.1f}% x {c.speed(c.feeder):.2f} hits/s" if c.feeder and fed > 0.01 else ""
     if "Shocked" not in (c.enemy.get("conditions") or []):
         chance, hits = _num(row.get("shock_chance")), min(c.rate, c.speed(row)) or c.speed(row)
-        effect = SHOCK_PERCENT * (_num(row.get("shock_mod")) or 1)
-        up = shock_uptime(chance, hits)
+        effect = SHOCK_PERCENT * max(_num(row.get("shock_mod")) or 1, _num(c.feeder.get("shock_mod")) if c.feeder and helped else 0.0)
+        up = 1 - (1 - shock_uptime(chance, hits)) * (1 - fed)
         if up > 0.01:
             factor = (1 + (taken + effect * up) / 100) / (1 + taken / 100)
-            c.note("boost", "the build's own Shock", factor, "PoB2 counts Shock only when 'Is the enemy Shocked?' is on", f"{chance:.1f}% per hit x {hits:.2f} hits/s over {SHOCK_SECONDS:g} s = {up:.0%} uptime x {effect:.0f}% more damage taken")
+            c.note("boost", "the build's own Shock", factor, "PoB2 counts Shock only when 'Is the enemy Shocked?' is on", f"{chance:.1f}% per hit x {hits:.2f} hits/s{helped} over {SHOCK_SECONDS:g} s = {up:.0%} uptime x {effect:.0f}% more damage taken")
             c.dps *= factor
     elif _num(c.enemy.get("shock")):
         chance = _num(row.get("shock_chance"))
-        up = shock_uptime(chance, c.rate or c.speed(row))
+        up = 1 - (1 - shock_uptime(chance, c.rate or c.speed(row))) * (1 - fed)
         if up < 0.99:
             on = _num(c.enemy.get("shock"))
             # Below that the main skill is not what the setting means: some other skill has to keep the Shock up.
             if c.k == "low" or up > 0.05:
                 factor = (1 + (taken - on * (1 - up)) / 100) / (1 + taken / 100)
-                c.note("limit", "Shock is not up all the time", up, "The configuration says the enemy is always Shocked", f"{chance:.1f}% per hit gives {up:.0%} uptime: x {factor:.2f}")
+                c.note("limit", "Shock is not up all the time", up, "The configuration says the enemy is always Shocked", f"{chance:.1f}% per hit{helped} gives {up:.0%} uptime: x {factor:.2f}")
                 c.dps *= factor
             else:
                 c.assumptions.append("The enemy is set as Shocked but the main skill (almost) never Shocks it. Something else in the build must.")
@@ -1815,58 +1945,35 @@ def _shared(c: _Case) -> None:
 _LOOPS: tuple[Callable[[_Case], bool], ...] = (_minions, _triggered, _finisher, _bomb, _totem, _trigger, _corpse, _channel_window, _fuel, _hex, _charge_eater, _paid, _normal)
 
 
-_WAITING = (_finisher, _corpse, _hex, _charge_eater, _paid)  # the main skill is used when it is ready, another skill in between
-
-
 def _solve(data: dict, stats: dict, scenario: str, moved: dict[str, str] | None = None) -> _Case:
     case = _Case(data, stats, scenario, moved)
+    row = case.base_row()
+    if row and "Attack" in case.types and not case.off.get("minion") and not any(_num(row.get(k)) for k in ("speed", "hit_speed", "cast_rate", *_DAMAGE)):
+        case.none(f"{case.name} deals nothing here: this weapon cannot use the skill. Equip a weapon it works with.")
+        return case
     for loop in _LOOPS:
         if loop(case):
-            case.optional = case.optional or loop in _WAITING
             break
-    if case.no_answer:
-        return case
-    _shared(case)
-    if case.optional and not case.needs and case.fill_dps > case.dps:
-        case.note("limit", f"{case.name} is not worth using", case.dps, "using the other skill all the time deals more", f"{case.dps:,.0f} with {case.name}, {case.fill_dps:,.0f} with {case.fill_name} alone")
-        case.dps = case.fill_dps
-        case.loop = f"{case.fill_name} back to back. On a lone boss it deals more than mixing in {case.name}."
+    if not case.no_answer:
+        _shared(case)
     return case
 
 
-def by_skill(data: dict, stats: dict, case: _Case, scenario: str = "value") -> dict[str, float]:
-    """The damage of a solved loop, split by the skill that deals it: the main skill first, then the others by size.
-
-    A little more damage on one skill adds as much as that skill's share, so this holds for every loop without each having
-    to keep books."""
-    if case.dps <= 0:
-        return {str(case.main.get("name") or case.name): 0.0}
-    label = str(case.main.get("name") or case.name)
-    key = (case.main.get("group"), case.main.get("skill"))
-    if case.own is not None:
-        out = {label: case.own}
-        rest = [(re.sub(r" Minion$", "", str(e.get("name"))), _num(e.get("dps")) * (_num(e.get("count")) or 1)) for e in (stats.get("offense") or {}).get("full_dps_breakdown") or []]
-        shown = sum(dps for _, dps in rest)
-        left = case.dps - case.own - sum(case.with_it.values())
-        for name, dps in [*((n, d / shown * left) for n, d in rest if shown and left > 0.5), *case.with_it.items()]:
-            name = f"{name} (other)" if name == label else name
-            out[name] = out.get(name, 0.0) + dps
-    else:
-        fields = ("combined_dps", "average_damage", "ignite_dps", "bleed_dps")
-        rows, step = data.get("rows") or [], 1e-5
-        adds: dict[tuple, float] = {}
-        names = {(r["group"], r["skill"]): str(r.get("name")) for r in rows}
-        for one in names:
-            louder = [{**r, **({"louder": 1 + step, **{k: _num(r.get(k)) * (1 + step) for k in fields}} if (r["group"], r["skill"]) == one else {})} for r in rows]
-            adds[one] = max(0.0, (_solve({**data, "rows": louder}, stats, scenario).dps - case.dps) / step)
-        total = sum(adds.values())
-        out = {label: case.dps * adds.get(key, 0.0) / total if total else case.dps}
-        for one, share in adds.items():
-            if one != key and total and share / total > 1e-3:
-                name = names[one] if names[one] != label else f"{names[one]} (other)"
-                out[name] = out.get(name, 0.0) + case.dps * share / total
-    first = {label: out.pop(label)}
-    return {**first, **dict(sorted(out.items(), key=lambda kv: -kv[1]))}
+def _better(case: _Case) -> dict[str, Any] | None:
+    """The best other skill used all the time, when that deals more than the best loop with the main skill in it. It has to
+    pass the same limits as a main skill. The minions of an army fight on their own whatever the player does, so they have no
+    such rival."""
+    if case.no_answer or case.off.get("minion"):
+        return None
+    best: dict[str, Any] | None = None
+    for row in case.rivals:
+        key = (row["group"], row["skill"])
+        facts = [{**f, "is_main": (f["group"], f["skill"]) == key} for f in case.data.get("facts") or []]
+        rows = [r for r in [*(case.data.get("rows") or []), *(case.data.get("others") or [])] if (r["group"], r["skill"]) == key]
+        alone = _solve({**case.data, "facts": facts, "rows": rows, "others": []}, {"offense": {"combined_dps": float(rows[0].get("combined_dps") or 0)}}, case.k)
+        if alone.dps > max(case.dps, best["dps"] if best else 0.0):
+            best = {"skill": row["name"], "dps": round(float(alone.dps), 1)}
+    return best
 
 
 def _decided_by(data: dict, stats: dict, names: set[str]) -> str:
@@ -1887,22 +1994,24 @@ def model(data: dict, stats: dict) -> dict[str, Any]:
     cases = {k: _solve(data, stats, k) for k in SCENARIOS}
     mid = cases["value"]
     values = [cases[k].dps for k in SCENARIOS]
-    if mid.no_answer or mid.dps <= 0 and (mid.unknown or sheet <= 0):
+    if mid.no_answer or mid.dps <= 0 and sheet <= 0:
+        why = mid.no_answer or f"PoB2 shows no damage for {mid.name}, so there is nothing to work out. If it carries another skill, make that one the main skill."
         return {"sheet_dps": round(sheet, 1), "reachable_boss_dps": None, "range": None, "factor": None, "limits": mid.limits, "boosts": [],
-                "assumptions": list(dict.fromkeys(mid.assumptions)), "confidence": "none", "loop": mid.loop or mid.no_answer}
+                "assumptions": list(dict.fromkeys([why, *mid.assumptions])), "confidence": "none", "loop": why}
     low, high = min(values), max(values)
-    split = by_skill(data, stats, mid)
-    named = next(iter(split.values()))
-    # The same skill in every scenario, so that a range belongs to the number it stands next to.
-    ends = [next(iter(by_skill(data, stats, cases[k], k).values())) if k != "value" else named for k in SCENARIOS]
     decided = _decided_by(data, stats, set().union(*(cases[k].guessed for k in SCENARIOS))) if high > USELESS_RANGE * max(low, 1.0) else ""
+    others = {name: round(dps, 1) for name, dps in sorted(mid.split.items(), key=lambda e: -e[1]) if name != mid.owner and dps >= 0.05}
+    own = [cases[k].split.get(mid.owner, 0.0) for k in SCENARIOS]
+    if silent := [name for name in others if name not in mid.loop]:
+        mid.loop += f" {', '.join(silent)} {'deals' if len(silent) == 1 else 'deal'} the rest by {'itself' if len(silent) == 1 else 'themselves'}."
     out: dict[str, Any] = {
         "sheet_dps": round(sheet, 1),
         "reachable_boss_dps": round(mid.dps, 1),
         "range": [round(low, 1), round(high, 1)],
-        "main_skill_dps": round(named, 1),
-        "main_skill_range": [round(min(ends), 1), round(max(ends), 1)],
-        "split": {name: round(dps, 1) for name, dps in split.items()},
+        "main_skill": mid.owner,
+        "main_skill_dps": round(mid.own, 1),
+        "main_skill_range": [round(min(own), 1), round(max(own), 1)],
+        "split": {mid.owner: round(mid.own, 1), **others},
         "factor": round(mid.dps / sheet, 4) if sheet > 0 else None,
         "limits": mid.limits,
         "boosts": mid.boosts,
@@ -1911,14 +2020,16 @@ def model(data: dict, stats: dict) -> dict[str, Any]:
             f"One boss ({(data.get('enemy') or {}).get('boss') or 'PoB2 default'}), starting with no charges, corpses or stacks.",
             "Running out of mana, dodging and walking are not included.",
         ],
-        "confidence": "estimated" if mid.guessed or mid.unknown else "derived" if mid.limits or mid.boosts else "measured",
+        "confidence": "estimated" if mid.guessed else "derived" if mid.limits or mid.boosts else "measured",
         "loop": mid.loop,
     }
     if decided:
         out["range_decided_by"] = decided
     if mid.needs:
         out["needs"] = mid.needs
-    if mid.types & {"Area", "Chains", "Projectile"} and not mid.unknown:
+    if better := _better(mid):
+        out["better_without"] = better
+    if mid.types & {"Area", "Chains", "Projectile"}:
         clear = _solve(data, stats, "clear").dps
         if clear > 0:
             out["reachable_clear"] = {"dps_per_enemy": round(clear, 1), "note": "On packs: parts that need other enemies are counted, and kills supply corpses and charges."}
@@ -1951,46 +2062,77 @@ def _wanted(data: dict) -> list[list[int]]:
     rows: list[list[int]] = [[main["group"], main["skill"], index] for index in kept]
     if case.name == "Worldcutter":
         rows.append([main["group"], main["skill"], 1, 3])
-    return rows + [[f["group"], f["skill"], f["stat_set"]] for f in filler_candidates(data)] + again[:MAX_CHANGED]
+    others = filler_candidates(data)
+    if "Triggers" in case.types and others and others[0]["group"] == main["group"] and int(others[0].get("stat_set") or 1) == 1:
+        spell = others[0]  # what a trigger gem casts comes with every part of the cast
+        rows += [[spell["group"], spell["skill"], p["index"]] for p in spell.get("sets") or [] if case.kind(p["index"], spell)[0] in ("with", "own")][:MAX_ROWS - len(rows) - len(others)]
+        rows.insert(1, [spell["group"], spell["skill"], 1])
+        others = others[1:]
+    return rows + [[f["group"], f["skill"], f["stat_set"]] for f in others] + again[:MAX_CHANGED]
+
+
+def _feeder(data: dict) -> list[list[int]]:
+    """The skill whose hits give a trigger gem its Energy, when it was not measured: PoB2 names it only with the numbers."""
+    rows = data.get("rows") or []
+    names = {r.get("trigger_source") for r in rows} - {r["name"] for r in rows}
+    found = next((f for f in data.get("facts") or [] if f.get("name") in names and not f.get("triggered")), None)
+    return [[found["group"], found["skill"], int(found.get("stat_set") or 1)]] if found else []
 
 
 def reach_context(client: Any, build_id: str, stats: dict | None = None) -> dict:
-    """Measure what `model` needs: one free look at the skills, then at most MAX_ROWS PoB2 calculations. The build is not
-    changed. `stats` is accepted for callers that have them at hand and is not needed."""
+    """Measure what `model` needs: one free look at the skills, then at most MAX_ROWS PoB2 calculations, and one more when
+    another skill than those feeds a trigger gem. The build is not changed. `stats` is accepted for callers that have them at
+    hand and is not needed."""
     facts = client.call("reach_facts", build_id=build_id)
     wanted = _wanted(facts)
     data = client.call("reach_facts", build_id=build_id, measure=wanted) if wanted else facts
+    if feeder := _feeder(data):
+        data = {**data, "rows": [*data["rows"], *(client.call("reach_facts", build_id=build_id, measure=feeder).get("rows") or [])]}
     return {k: data.get(k) for k in ("facts", "rows", "lines", "enemy", "charges", "level", "main_group", "dual_wield")}
 
 
 def reachable_damage(client: Any, build_id: str, stats: dict | None = None) -> dict[str, Any]:
     """The entry point: what the main skill of a live build session can keep up on a lone boss.
 
-    `stats` are the build's own stats when the caller already has them. Returns sheet_dps, reachable_boss_dps, range,
-    factor (reachable / sheet), limits, boosts, assumptions, confidence (measured, derived, estimated or none), loop and,
-    where they say something, reachable_clear, needs and range_decided_by. The last one is there when the high end of the
-    range is more than USELESS_RANGE times the low end: show those words instead of the two numbers. With `needs` the main skill deals nothing on a lone boss until the
-    build gets that thing: reachable_boss_dps is then only what the other skill deals (0 without one). With confidence
-    "none" the numbers are None: the game data cannot settle the question."""
+    `stats` are the build's own stats when the caller already has them. The keys:
+
+    - sheet_dps: PoB2's combined_dps.
+    - reachable_boss_dps: the best loop that uses the main skill, everything in it together, with its range. Never the
+      number of another skill used alone.
+    - split: {skill: dps} of that loop, the main skill first. It adds up to reachable_boss_dps. Damage a skill stores for
+      another to release (Impale, Corrupted Blood) belongs to the skill that stored it.
+    - main_skill_dps, main_skill_range: the main skill's own share. main_skill says whose that is: the socketed skill when a
+      trigger or totem gem is selected, because the gem deals nothing itself.
+    - better_without: {skill, dps} when another skill of the build used alone deals more than the whole loop.
+    - needs: what the main skill lacks on a lone boss. Without it the skill deals nothing there (then the numbers are 0, or
+      what an army of other minions deals), or only its plain part (Flicker Strike without Power Charges).
+    - factor (reachable / sheet), limits, boosts, assumptions, loop, confidence (measured, derived, estimated or none).
+    - reachable_clear, and range_decided_by when the high end of the range is more than USELESS_RANGE times the low end: show
+      those words instead of the two numbers.
+
+    With confidence "none" the numbers are None, and main_skill_dps, split and better_without are left out: neither PoB2 nor
+    the game data settles the question, and `loop` says why."""
     stats = stats or client.call("get_stats", build_id=build_id)["stats"]
     return model(reach_context(client, build_id), stats)
 
 
 def _needed(context: dict, stats: dict) -> list[list[int]]:
     """The calculations of a context that its result really rests on. A part or a second filler that changes nothing in any
-    scenario, not even with a quarter more damage, does not have to be measured again."""
+    scenario, not even with a hundred times the damage, does not have to be measured again. A row at 0 DPS is tried as if it
+    dealt what the strongest row deals, because a gem level or a weapon can bring it to life."""
     main, rows = main_fact(context) or {}, list(context.get("rows") or [])
     plain = {1, main.get("stat_set") or 1}
+    top = {k: max([1.0, *(_num(r.get(k)) for r in rows)]) for k in _DAMAGE[:2]}
 
     def answer(some: list[dict]) -> list[Any]:
         cases = [_solve({**context, "rows": some}, stats, k) for k in SCENARIOS]
-        return [(round(c.dps, 3), c.needs, bool(c.no_answer)) for c in cases]
+        return [({name: round(dps, 3) for name, dps in c.split.items() if dps}, c.needs, bool(c.no_answer)) for c in cases]
 
     kept = []
     for row in rows:
         own = (row["group"], row["skill"]) == (main.get("group"), main.get("skill"))
         rest = [r for r in rows if r is not row]
-        more = [{**r, **{k: _num(r.get(k)) * 1.25 for k in ("combined_dps", "average_damage")}} if r is row else r for r in rows]
+        more = [{**r, **{k: (_num(r.get(k)) or top[k]) * 100 for k in top}, **{k: _num(r.get(k)) or 1.0 for k in ("speed", "hit_speed", "cast_rate")}} if r is row else r for r in rows]
         if own and row["stat_set"] in plain and not row.get("changed") or answer(rest) != answer(more):
             kept.append([row["group"], row["skill"], row["stat_set"], *([row["stages"]] if row.get("stages") else [False] if row.get("changed") else []), *([row["changed"]] if row.get("changed") else [])])
     return kept
@@ -2006,9 +2148,11 @@ def remeasure(client: Any, build_id: str, context: dict, stats: dict | None = No
         result = remeasure(client, build_id, context)        # same keys as reachable_damage
 
     `context` is the one of the build before the change; it is not altered and serves any number of calls. `stats` are only
-    looked at for minion builds and are fetched when they are missing. When the change adds or removes a skill, or makes a
-    part count that was left out, everything is measured as in `reachable_damage`, so the damage is the same either way.
-    Parts that were left out are not listed in `limits`, and `reachable_clear` is not worked out."""
+    looked at for minion builds and are fetched when they are missing. When the change adds or removes a skill, everything is
+    measured as in `reachable_damage`. A part or a second filler is left out only when it would change nothing even with a
+    hundred times its damage (a row at 0 DPS: with a hundred times that of the strongest row), so only a change that makes
+    a left-out row stronger than that could give an old number. Parts that were left out are not listed in `limits`.
+    `reachable_clear` and `better_without` are only there when everything had to be measured: do not rely on them here."""
     main = main_fact(context)
     row = next((r for r in context.get("rows") or [] if main and (r["group"], r["skill"], r["stat_set"]) == (main["group"], main["skill"], main.get("stat_set") or 1) and not r.get("stages")), None)
     if not main or not row or main.get("minion") or set(main.get("types") or []) & {"Minion", "CreatesMinion", "Triggers"}:
@@ -2027,13 +2171,14 @@ def remeasure(client: Any, build_id: str, context: dict, stats: dict | None = No
         return r["group"], r["skill"], r["stat_set"], r.get("stages") or None, str(sorted((r.get("changed") or {}).items()))
 
     fresh = {which(r): r for r in data.get("rows") or []}
-    if skills(data) == skills(context) and all(r.get("matches", True) for r in fresh.values()):
+    if skills(data) == skills(context) and not _feeder(data) and all(r.get("matches", True) for r in fresh.values()):
         # The rows that were left out stand in with their old values: when they matter now, measure everything.
         merged = {**data, "rows": [fresh.get(which(r), r) for r in context["rows"]]}
         now = stats or as_stats(merged["rows"])
         if all(w in wanted for w in _needed(merged, now)):
             out = model(data, now)
-            out.pop("reachable_clear", None)
+            for beside in ("reachable_clear", "better_without"):
+                out.pop(beside, None)
             return out
     return model(reach_context(client, build_id), stats or client.call("get_stats", build_id=build_id)["stats"])
 
@@ -2058,8 +2203,9 @@ def effective_factor(stats: dict[str, Any], context: dict | None = None) -> floa
     measured for, when the sheet shows no DPS, when the game data cannot settle how often the skill is ready, and when the
     filler skill or another part of the skill carries more than about 15% of the number: how those react to the swap cannot
     be read off the headline. Measure every candidate of such a build with `remeasure`.
-    0.0 is an answer: the main skill deals nothing on a lone boss because something is missing (a corpse, charges). All
-    swaps then score 0; rank them by what they add for `needs`, not by damage.
+    It is the factor of reachable_boss_dps, the whole loop. 0.0 is an answer: the main skill deals nothing on a lone boss
+    because something is missing (a corpse, charges). All swaps then score 0; rank them by what they add for `needs`, not by
+    damage.
 
     The context holds the skill parts, charge sources and filler of ONE build: its gear, supports and gems. The candidate's
     own attack rate, damage per use and combined_dps replace the measured ones, so a swap that only makes a cooldown,
@@ -2100,7 +2246,7 @@ def effective_factor(stats: dict[str, Any], context: dict | None = None) -> floa
             r = {**r, **{k: _num(r.get(k)) * dps / hits for k in ("combined_dps", "average_damage", *burns)}}
         rows.append(r)
     case = _solve({**context, "rows": rows}, stats, "value")
-    if case.no_answer or case.dps <= 0 and case.unknown:
+    if case.no_answer:
         return None
     if case.dps > 0 and not off.get("minion"):
         # How much of the number moves with the headline: 1 = all of it.

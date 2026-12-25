@@ -1667,7 +1667,7 @@ def draft_stage(
     fixes = upgrades.fix_first(client, conn, build_id, stage_type=stage)
     measured = gearing._shown(gearing._state(client, build_id))
     if boss:
-        measured = {**measured, "damage": boss["dps"], "pob2_damage": measured["damage"]}
+        measured = {**measured, "damage": boss["dps"], "whole_build_damage": boss.get("whole_build", boss)["dps"], "pob2_damage": measured["damage"]}
     out: dict[str, Any] = {
         "build_id": build_id,
         "grade": feel["grade"],

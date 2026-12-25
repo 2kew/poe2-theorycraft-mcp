@@ -28,7 +28,19 @@ def test_the_quote_is_the_main_skill_and_the_rest_of_the_build_stands_next_to_it
 
 def test_the_range_belongs_to_the_number_it_stands_next_to():
     found = headline.boss_damage(STATS, REACH, {"graded_value": 2000.0, "graded_on": "sustained"})
-    assert found["dps"] == 2000 and found["range"] == [1500, 2500] and found["before_mana_and_life_run_out"] == 4000
+    # 2,000 of the 90,000 the loop deals at first are kept up, so the named skill keeps the same share of its own.
+    assert found["dps"] == pytest.approx(4000 / 45, abs=0.1) and found["range"] == pytest.approx([3000 / 45, 5000 / 45], abs=0.1) and found["before_mana_and_life_run_out"] == 4000
+    assert found["whole_build"]["dps"] == 2000 and sum(found["whole_build"]["split"].values()) == pytest.approx(2000, abs=0.2)
+
+
+def test_a_skill_another_one_beats_is_not_called_a_boss_skill():
+    alone = {"main_skill": "Shield Wall", "main_skill_dps": 0.0, "main_skill_range": [0, 9000], "reachable_boss_dps": 0.0, "split": {"Shield Wall": 0.0}, "confidence": "estimated",
+             "loop": "x", "needs": "a Slam, a Warcry or Shield Charge", "better_without": {"skill": "Mace Strike", "dps": 700.0}}
+    found = headline.boss_damage(STATS, alone)
+    assert found["skill"] == "Shield Wall" and found["dps"] == 0 and "Mace Strike used alone deals 700" in found["who_deals_the_damage"]
+    stage = {"damage_profiles": {"ordinary": {"dps": 129_000}}}
+    headline.rotation_profile(stage, headline.boss_damage(STATS, REACH))
+    assert stage["damage_profiles"]["rotation"]["dps"] == 90_000 and "Ember Fusillade 86,000" in stage["damage_profiles"]["rotation"]["method"]
 
 
 def test_damage_nobody_can_work_out_is_not_quoted_as_pob2_shows_it():
@@ -74,6 +86,8 @@ def test_a_player_may_name_the_totem_the_trigger_or_the_monster(conn):
     assert not named(coc, "Bone Cage") and not named(coc, "Comet") and not named(coc, "Cast on Critical + Comet")
     owl = _stats(["Spectre: Vaal Guard"], shown="Spectre: Vaal Guard")
     assert all(named(owl, n) for n in ("Summon Spectre", "Spectre", "Vaal Guard", "Spectre: Vaal Guard")) and not named(owl, "Companion") and not named(owl, "Spectre: Tombshrieker")
+    # One gem whose part has a name of its own.
+    assert named(_stats(["Artillery Ballista"], shown="Ballista Bolt"), "Artillery Ballista")
     # Two skills that merely share a group are still two skills.
     assert not named(_stats(["Fireball", "Frostbolt"], 2, actives=[{"index": 1, "name": "Fireball"}, {"index": 2, "name": "Frostbolt"}]), "Fireball")
     assert not [i for i in upgrades.target_issues(conn, coc, expected_skill="Cast on Critical") if i["kind"] == "skill_mismatch"]
