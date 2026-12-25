@@ -97,3 +97,33 @@ def test_gems_are_fitted_to_the_attributes_together(monkeypatch: pytest.MonkeyPa
     base, fits = drafting._fit_gems(Client(), "b", list(highest), 90, full_dps=True, hit_matters=True)  # type: ignore[arg-type]
     assert base == {"dps": 0} and {n: found for n, (found, _) in fits.items()} == {"easy": 20, "hard": 13, "first": 1, "never": None}
     assert all(row["dps"] == found for found, row in fits.values() if found) and calls[0] == 4 and len(calls) <= 6
+
+
+@pytest.mark.parametrize(
+    ("deals", "spirit", "taken"),
+    [((900.0, 1500.0), 10, True), ((900.0, 1010.0), 10, False), ((400.0, 1500.0), 10, False), ((900.0, 1500.0), -5, False)],
+)
+def test_the_link_is_chosen_again_on_the_finished_build(monkeypatch: pytest.MonkeyPatch, deals: tuple[float, float], spirit: int, taken: bool) -> None:
+    """Fresh Clip ranks 92nd by its keywords and doubled a crossbow's damage: every support is measured once the tree and gear are there.
+    The new link stays only if the named skill loses nothing, the whole fight gains and the Spirit is enough."""
+    calls: list[tuple[str, str]] = []
+
+    class Client:
+        def call(self, action: str, **p: Any) -> dict[str, Any]:
+            calls.append((action, p.get("build_id") or p.get("source_build_id")))
+            return {"build_id": "copy", "stats": {"offense": {"combined_dps": 100.0}}}
+
+    asked: dict[str, Any] = {}
+    changed: list[Any] = []
+    monkeypatch.setattr(drafting, "_link", lambda *a, **k: asked.update(k, on=a[2]) or ["Fresh Clip", "Heft"])
+    monkeypatch.setattr(drafting, "_index_of", lambda *a: 1)
+    monkeypatch.setattr(drafting, "_reselect", lambda *a: None)
+    monkeypatch.setattr(drafting, "_spirit_left", lambda *a: spirit)
+    monkeypatch.setattr(drafting, "_set_skill", lambda _c, bid, _i, names, _l: changed.append((bid, names)))
+    monkeypatch.setattr(
+        drafting.headline, "measure", lambda _c, bid, _s: dict(zip(("main_skill_dps", "reachable_boss_dps"), deals if bid == "copy" else (800.0, 1000.0)))
+    )
+    link = drafting._better_link(Client(), None, "b", {"name": "Rapid Shot", "link": ["Rapid Shot"]}, ["Heft", "Muster"], 88, "endgame", frozenset(), None)  # type: ignore[arg-type]
+    assert asked["finished"] and asked["on"] == "copy" and ("delete_session", "copy") in calls
+    assert link == (["Fresh Clip", "Heft"] if taken else ["Heft", "Muster"])
+    assert changed == ([("b", ["Rapid Shot", "Fresh Clip", "Heft"])] if taken else [])

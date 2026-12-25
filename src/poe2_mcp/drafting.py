@@ -356,7 +356,7 @@ _FLASK_SUPPORTS = frozenset({"Ambrosia I", "Ambrosia II", "Concoct I", "Concoct 
 
 
 def _link(
-    client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: str | list[Any], index: int, level: int, stage: str, *, extra: bool = False, excluded: frozenset[str] = frozenset()
+    client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: str | list[Any], index: int, level: int, stage: str, *, extra: bool = False, excluded: frozenset[str] = frozenset(), finished: bool = False
 ) -> list[str]:
     """The supports that measure best, with a mana saver in the weakest place when the skill runs dry. `skill` is the gem, or the
     totem or trigger gem and the skill socketed in it, which takes the place of one support."""
@@ -365,9 +365,9 @@ def _link(
     _set_skill(client, build_id, index, link, level)
     profile = profiles.campaign_state(level)[0] if level < 65 else None
     # A draft is linked before it has a tree and gear, where a support's own gain says little about the finished build. The cut
-    # by keyword keeps the ones that fit the skill; on a finished build measure them all instead.
+    # by keyword keeps the ones that fit the skill; `finished` measures them all, for a build that has both.
     found = optimizer.optimize_supports(
-        client, conn, build_id, group_index=index, top_n=30, max_candidates=40 if extra else 90, full_dps=False, fill_slots=sockets, progression_profile=profile,
+        client, conn, build_id, group_index=index, top_n=30, max_candidates=None if finished else 40 if extra else 90, full_dps=False, fill_slots=sockets, progression_profile=profile,
         exclude_supports=_FLASK_SUPPORTS | excluded,
     )
     supports = [r["name"] for r in found.get("recommended_added_links") or []]
@@ -425,6 +425,36 @@ def _link(
         best = dps
     _set_skill(client, build_id, index, [*link, *supports], level)
     return supports
+
+
+def _better_link(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], supports: list[str], level: int, stage: str,
+                 excluded: frozenset[str], spirit_limit: float | None) -> list[str]:
+    """The first link was chosen before there was a tree and gear, among the supports that looked best by their keywords. Now every
+    one that fits is measured, and the new link stays only if the build deals more to a lone boss with it over a whole fight."""
+    def worth(bid: str) -> tuple[float, float]:
+        stats = client.call("get_stats", build_id=bid)["stats"]
+        sheet = float(stats["offense"].get("combined_dps") or 0)
+        lasts = float(stats["offense"].get("kept_up_dps", sheet) or 0) / sheet if sheet > 0 else 0.0
+        reach = headline.measure(client, bid, stats)
+        whole = float(reach.get("reachable_boss_dps") or 0)
+        return (float(reach.get("main_skill_dps") or 0) * lasts, whole * lasts) if whole else (sheet * lasts, sheet * lasts)
+
+    work = client.call("clone_build", source_build_id=build_id)["build_id"]
+    try:
+        found = _link(client, conn, work, skill["link"], _index_of(client, work, skill["name"]), level, stage, excluded=excluded, finished=True)
+        _reselect(client, work, _index_of(client, work, skill["name"]))
+        if set(found) == set(supports) or len(found) < len(supports) or _spirit_left(client.call("get_stats", build_id=work)["stats"], spirit_limit) < 0:
+            return supports
+        named, whole = worth(work)
+    finally:
+        client.call("delete_session", build_id=work)
+    named_now, whole_now = worth(build_id)
+    if named < named_now or whole < 1.02 * whole_now:
+        return supports
+    index = _index_of(client, build_id, skill["name"])
+    _set_skill(client, build_id, index, [*skill["link"], *found], level)
+    _reselect(client, build_id, index)
+    return found
 
 
 def _support_usable(name: str, level: int) -> bool:
@@ -1565,6 +1595,8 @@ def draft_stage(
         supports = _link(client, conn, build_id, skill["link"], index, level, stage, excluded=excluded)
         _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
         index = _index_of(client, build_id, skill["name"])
+    if stage in ("early_maps", "endgame", "pinnacle") and not any(f["kind"] == "support" for f in factors):
+        supports = _better_link(client, conn, build_id, skill, supports, level, stage, excluded, spirit_limit)
     if swapped := _save_mana(client, conn, build_id, index, skill["link"], supports, level):
         notes.append(swapped)
     if skill.get("source"):
