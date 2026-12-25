@@ -510,10 +510,10 @@ class _Case:
         elif not found:
             total += self.guess("charges_per_s")
         total *= (1 + extra) / (1 - saved)
-        text = " + ".join(f[1] for f in found) or f"could not find a source of {kind.title()} Charges in this build that works on a lone boss"
+        text = " + ".join(f[1] for f in found) or ("" if seen else f"could not find a source of {kind.title()} Charges in this build that works on a lone boss")
         text += f"; +{extra:.0%} additional charges" if extra and found else ""
         text += f"; {saved:.0%} of uses keep their charges" if saved and found else ""
-        text += f"; {unsure}" if unsure else ""
+        text = "; ".join(x for x in (text, unsure) if x)
         used = min(1.0, need / total) if total else 0.0
         for _, words, fact, presses in found:
             if fact:
@@ -562,8 +562,8 @@ class _Case:
         # Triggered makers and ones without a rate can add more: said, and counted in the high end.
         seen = sorted({str(f.get("base_name")) for f in self.data.get("facts") or [] if "GeneratesInfusion" in (f.get("types") or [])
                        and (f.get("base_name") not in used or not _own_button(f, self.data)) and f.get("base_name") != "Snap"})
-        text = " + ".join(f[2] for f in found) or f"could not find a source of {element} Infusions in this build"
-        text += f"; seen but not counted, the game data gives no rate: {', '.join(seen)}" if seen else ""
+        text = " + ".join(f[2] for f in found) or ("" if seen else f"could not find a source of {element} Infusions in this build")
+        text = "; ".join(x for x in (text, f"seen but not counted, the game data gives no rate: {', '.join(seen)}" if seen else "") if x)
         found.sort(key=lambda f: f[1] is not None)  # free ones first, buttons for the rest
         total = 0.0
         for rate, fact, _ in found:
@@ -666,6 +666,9 @@ def _minions(c: _Case) -> bool:
                    f"{empowered:.1f} zombies x {1 + more / 100:.2f}, {alive - empowered:.1f} x 1, at {one:,.0f} each")
         c.dps = (rest + one * (alive + empowered * more / 100)) * c.guess("minions_hitting")
         c.loop = "Raise a Zombie with every corpse and Power Charge you get. The rest of the army fights by itself."
+        if not alive:
+            c.needs = "corpses or Power Charges"
+            c.loop = f"{c.name} needs corpses or Power Charges, and this build has no way to get them on a lone boss." + (" Only the rest of the army fights." if rest else "")
         return True
     up = c.guess("minions_hitting")
     c.note("limit", "time minions really hit", up, "minions walk, die and revive", f"{c.sheet:,.0f} x {up:.2f}")

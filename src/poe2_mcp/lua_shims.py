@@ -3583,8 +3583,9 @@ function tc_reach_facts(payload_json)
 	for i, grp in ipairs(groups) do
 		saved.groups[i] = grp.mainActiveSkill or false
 		for _, gem in ipairs(grp.gemList or {}) do
-			-- nil must come back as nil: an empty table is saved into the build as statSetIndex="nil".
-			table.insert(saved.gems, { gem = gem, statSet = gem.statSet and copyTable(gem.statSet, true), statSetCalcs = gem.statSetCalcs and copyTable(gem.statSetCalcs, true),
+			-- Measure on copies and put the very same tables back: nil stays nil (an empty table is saved as statSetIndex="nil"),
+			-- and a copied table would be written out in another order.
+			table.insert(saved.gems, { gem = gem, statSet = gem.statSet, statSetCalcs = gem.statSetCalcs,
 				stages = gem.skillStageCount or false, stagesCalcs = gem.skillStageCountCalcs or false })
 		end
 	end
@@ -3600,6 +3601,10 @@ function tc_reach_facts(payload_json)
 	end
 	local rows = {}
 	local function measure()
+		for _, s in ipairs(saved.gems) do
+			s.gem.statSet = s.statSet and copyTable(s.statSet, true)
+			s.gem.statSetCalcs = s.statSetCalcs and copyTable(s.statSetCalcs, true)
+		end
 		for _, t in ipairs(targets) do
 			local grp = groups[t[1]]
 			local act = grp and grp.displaySkillList and grp.displaySkillList[t[2]]

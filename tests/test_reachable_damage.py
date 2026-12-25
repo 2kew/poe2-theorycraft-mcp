@@ -185,6 +185,7 @@ def test_zombies_need_charges_or_corpses():
     data = {"facts": [zombie], "rows": [row(1000, 1, minion_dps=1000)], "lines": [], "enemy": {}, "charges": {}}
     off = {"offense": {"combined_dps": 5000, "minion": {"count": 1, "dps_each": 1000}}}
     assert rd.model(data, off)["reachable_boss_dps"] == pytest.approx(4000 * 0.85)  # the rest of the army
+    assert rd.model(data, off)["needs"] == "corpses or Power Charges"
     data["facts"].append(fact("Offering", ["Persistent"], {"supported_offerings_grant_you_a_powercharge_every_x_ms": 10_000}, group=3))
     # 0.1 charges/s x 20 s: 6 zombies, 2 of them Empowered (x4)
     assert rd.model(data, off)["reachable_boss_dps"] == pytest.approx((4000 + 1000 * (4 + 2 * 4)) * 0.85)
@@ -405,7 +406,7 @@ def test_a_missing_source_is_worded_as_not_found_and_widens_the_range():
     odd = fact("Odd Skill", ["GeneratesCharges"], group=5, charge_text="Gain a Power Charge when something happens.")
     alone, seen = solve([flicker], [row(10_000, 2)]), solve([flicker, odd], [row(10_000, 2)])
     assert "could not find a source of Power Charges" in limit(alone, "Power")["arithmetic"]
-    assert "Odd Skill" in limit(seen, "Power")["arithmetic"] and seen["range"][1] > alone["range"][1] > 10_000
+    assert "Odd Skill" in limit(seen, "Power")["arithmetic"] and "could not find" not in limit(seen, "Power")["arithmetic"] and seen["range"][1] > alone["range"][1] > 10_000
     comet = fact("Comet", ["Spell", "Damage"], main=True, labels=["Comet", "Fire-Infused"])
     got = solve([comet], [row(10_000, 1), row(30_000, 1, stat_set=2)])
     assert "could not find a source of Fire Infusions" in limit(got, "Fire")["source"] and got["range"][1] > 10_000
@@ -549,8 +550,13 @@ def test_feel_audit_leaves_damage_ungraded_when_something_is_missing():
     assert got["overall_score"] == pytest.approx(rest / 0.8, abs=0.051)
     # A rotation the caller brings is graded as before.
     assert feel_audit.audit_build_feel(stats, reachable=missing, guide_dps=(50_000, "Rotation"))["dps"]["graded_value"] == 50_000
+    # Nothing says how often it is ready: PoB2's back-to-back number must not be graded as if it were known.
     unknown = {"reachable_boss_dps": None, "confidence": "none", "loop": "How often it is ready is not known."}
-    assert "always ready" in feel_audit.audit_build_feel(stats, reachable=unknown)["dps"]["note"]
+    got = feel_audit.audit_build_feel(stats, reachable=unknown)
+    assert got["dps"]["graded_on"] == "ungraded" and got["scores"]["bossing"]["score"] is None and "how often Detonate Dead is ready" in got["dps"]["note"]
+    # The check itself failing says nothing about the build: PoB2's number is graded, and the note says so.
+    failed = feel_audit.audit_build_feel(stats, reachable={**unknown, "error": "x"})["dps"]
+    assert failed["graded_value"] == 285_000 and "could not be worked out" in failed["note"]
 
 
 # -- live PoB2 -------------------------------------------------------------------------------------------------------
@@ -609,7 +615,7 @@ def test_measuring_leaves_the_export_unchanged(pob):
     got = rd.reachable_damage(pob, "xml")
     assert got["reachable_boss_dps"] > 0
     after = json.dumps(pob.call("export_build", build_id="xml"), sort_keys=True)
-    assert after == before and "nil" not in after
+    assert after == before
 
 
 def test_item_lines_are_the_chosen_variant_with_its_roll(pob):

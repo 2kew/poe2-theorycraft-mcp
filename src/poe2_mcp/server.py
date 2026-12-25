@@ -985,7 +985,9 @@ def get_build_stats(
 
     `reachable_damage` is what the main skill can keep up on a lone boss from an empty start: charges, corpses, Glory,
     cooldowns and placement limits taken off, the skill's own second hit, stages and Shock added, each with its arithmetic.
-    Compare builds on `reachable_boss_dps`, not on combined_dps, and give its `range` when `confidence` is "estimated"."""
+    Compare builds on `reachable_boss_dps`, not on combined_dps, and give its `range` when `confidence` is "estimated".
+    `needs` names something the skill cannot work without and this build lacks (corpses, charges): fix that first. With
+    `confidence` "none" the game data cannot settle it: say so, and do not present combined_dps as what the build deals."""
     client = get_pob_client()
     if not 0 < active_seconds <= period_seconds < float("inf"):
         raise ValueError("Use a positive active_seconds at most period_seconds.")
@@ -1762,6 +1764,8 @@ def audit_build_feel(
     `active_buttons` is the number of core buttons in the rotation. Leave out optional movement skills.
     `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded. Otherwise the damage
     the main skill can keep up on a lone boss is graded (`reachable_damage` in the reply), not PoB2's back-to-back number.
+    If the skill needs something the build lacks (corpses, charges), or nothing says how often it is ready, damage is
+    left ungraded and the reply says why.
     Sustain covers the selected skill only. Use `estimate_rotation_cost` for the whole rotation.
     """
     try:
