@@ -3444,6 +3444,8 @@ function tc_reach_facts(payload_json)
 			in_full_dps = grp.includeInFullDPS == true, source = grp.source, count = src and src.count or nil,
 			stages = src and src.skillStageCount or nil, weapon_set = not build.skillsTab:IsSocketGroupInAllWeaponSets(grp) and build.skillsTab:GetSocketGroupWeaponSet(grp) or nil,
 			minion = act.minion and act.minion.minionData and act.minion.minionData.name or nil,
+			-- which charge it gives is only in its text
+			charge_text = (act.skillTypes or ge.skillTypes or {})[SkillType.GeneratesCharges] and ge.description or nil,
 		}
 	end
 
@@ -3460,14 +3462,30 @@ function tc_reach_facts(payload_json)
 	local lines = {}
 	local function keep(line)
 		line = tostring(line or "")
-		if line:lower():find("gain") and (line:find("Power Charge") or line:find("Frenzy Charge") or line:find("Endurance Charge")) then table.insert(lines, line) end
+		if (line:lower():find("gain") and (line:find("Power Charge") or line:find("Frenzy Charge") or line:find("Endurance Charge") or line:find("Flask Charges")))
+			or line:lower():find("charges per second") or line:find("Infusion Remnants instead") then table.insert(lines, line) end
+	end
+	-- Only the lines of the chosen variant, with their rolled value: "(1-2) charges per Second" at 0.5 is 1.5.
+	local function keepMod(item, mod)
+		if not mod.line or mod.disabled or not item:CheckModLineVariant(mod) then return end
+		keep(mod.range and mod.line:find("%(") and itemLib.applyRange(mod.line, mod.range, mod.valueScalar) or mod.line)
 	end
 	for _, node in pairs(build.spec.allocNodes or {}) do
 		for _, line in ipairs(node.sd or {}) do keep(line) end
 	end
 	for _, item in pairs((env.player or {}).itemList or {}) do
 		for _, list in ipairs({ item.enchantModLines or {}, item.runeModLines or {}, item.implicitModLines or {}, item.explicitModLines or {} }) do
-			for _, mod in ipairs(list) do keep(mod.line) end
+			for _, mod in ipairs(list) do keepMod(item, mod) end
+		end
+	end
+	-- Flasks are not in itemList. Only a Mana Flask pays for flask skills.
+	for _, slot in ipairs({ "Flask 1", "Flask 2" }) do
+		local used = build.itemsTab and build.itemsTab.slots and build.itemsTab.slots[slot]
+		local item = used and build.itemsTab.items[used.selItemId or 0]
+		if item and tostring(item.baseName or ""):find("Mana") then
+			for _, list in ipairs({ item.implicitModLines or {}, item.explicitModLines or {} }) do
+				for _, mod in ipairs(list) do keepMod(item, mod) end
+			end
 		end
 	end
 	table.sort(lines)
@@ -3497,7 +3515,8 @@ function tc_reach_facts(payload_json)
 	for i, grp in ipairs(groups) do
 		saved.groups[i] = grp.mainActiveSkill or false
 		for _, gem in ipairs(grp.gemList or {}) do
-			table.insert(saved.gems, { gem = gem, statSet = copyTable(gem.statSet or {}, true), statSetCalcs = copyTable(gem.statSetCalcs or {}, true),
+			-- nil must come back as nil: an empty table is saved into the build as statSetIndex="nil".
+			table.insert(saved.gems, { gem = gem, statSet = gem.statSet and copyTable(gem.statSet, true), statSetCalcs = gem.statSetCalcs and copyTable(gem.statSetCalcs, true),
 				stages = gem.skillStageCount or false, stagesCalcs = gem.skillStageCountCalcs or false })
 		end
 	end
@@ -3583,7 +3602,8 @@ function tc_reach_facts(payload_json)
 		_tc_flush()
 	end
 	if not ok then return _tc_err("Measuring the skills failed: " .. tostring(err)) end
-	return _tc_ok({ facts = facts, rows = rows, lines = lines, enemy = enemy, charges = charges, level = build.characterLevel, main_group = main_idx })
+	return _tc_ok({ facts = facts, rows = rows, lines = lines, enemy = enemy, charges = charges, level = build.characterLevel, main_group = main_idx,
+		dual_wield = env.player and env.player.modDB and env.player.modDB.conditions and env.player.modDB.conditions.DualWielding == true or false })
 end
 
 -- Supports with a damage stat PoB2 ignores, so a ranking by measured damage undervalues them.

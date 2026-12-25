@@ -434,6 +434,11 @@ def audit_build_feel(
     reachable = reachable or stats.get("reachable_damage")
     reach = (reachable or {}).get("reachable_boss_dps")
     if conditional or guide_dps or ordinary_dps is not None or boss_stats is not None:
+        reach, reachable = None, None
+    # A skill that only works with something this build does not bring (corpses, charges) has no fair number either way:
+    # 0 would call the build broken and PoB2's figure would call it finished.
+    needs = (reachable or {}).get("needs")
+    if needs:
         reach = None
     if reach is not None:
         eff_dps = float(reach)
@@ -470,6 +475,8 @@ def audit_build_feel(
             f"What this build can keep up on a lone boss: {reachable.get('loop')} PoB2's {metric_label} is {pob_dps:,.0f}. "
             f"Likely range {low:,.0f} to {high:,.0f} ({reachable.get('confidence')})."
         )
+    elif (reachable or {}).get("confidence") == "none":
+        dps_report["note"] = f"Graded on PoB2's {metric_label}, which assumes the skill is always ready. {reachable.get('loop') or 'How often it is ready could not be worked out.'}"
     elif graded_off.get("shows_average_damage") or dps_metric == "hit_plus_dot_dps":
         dps_report["note"] = (
             "PoB2 shows this skill as average damage per use. This per-second figure assumes back-to-back uses at its "
@@ -517,8 +524,14 @@ def audit_build_feel(
         dps_report.update(value=observed, label="Recorded cycle DPS" if observed else "Unverified cycle DPS", graded_value=observed,
                           graded_on="recorded_cycle" if observed else "unverified", full_dps=None, note=note)
         shown = f"Recorded cycle DPS ({observed:,.0f})" if observed else note
+    if needs:
+        note = f"Damage is not graded: {main_name or 'the main skill'} needs {needs}, and this build shows no way to get that on a lone boss."
+        dps_report.update(value=None, graded_value=None, graded_on="ungraded", needs=needs, sustained_dps=None, note=f"{note} PoB2's {metric_label} is {pob_dps:,.0f} with it.")
+        boss_score = None
     if conditional and observed is None:
         gates.append({"status": "FAIL", "category": "DPS", "message": note})
+    elif needs:
+        gates.append({"status": "WARN", "category": "DPS", "message": note})
     elif graded_dps < tgt["dps_floor"]:
         gates.append({"status": "FAIL", "category": "DPS", "message": f"{shown} is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."})
     elif graded_dps < tgt["dps_good"]:
@@ -755,23 +768,24 @@ def audit_build_feel(
         swap_score -= 1.2
     swap_score = _clamp(swap_score)
 
-    overall = round(
+    overall = (
         0.22 * clear_score
-        + 0.20 * boss_score
+        + 0.20 * (boss_score or 0.0)
         + 0.24 * surv_score
         + 0.12 * comfort_score
         + 0.12 * sustain_score
-        + 0.10 * swap_score,
-        1,
+        + 0.10 * swap_score
     )
+    # Without a damage grade the other five axes make up the whole score.
+    overall = round(overall if boss_score is not None else overall / 0.80, 1)
     fail_cnt = sum(1 for g in gates if g["status"] == "FAIL")
     by_name = {
         "clear_speed": clear_score, "bossing": boss_score, "survivability": surv_score,
         "button_comfort": comfort_score, "sustain": sustain_score, "swap_smoothness": swap_score,
     }  # fmt: skip
-    weak = [_SCORE_NAMES[k] for k, v in sorted(by_name.items(), key=lambda kv: kv[1]) if v < 5.0]
-    # One good average must not hide a weak spot, so a build with one is not graded above B.
-    graded = min(overall, 7.3) if weak else overall
+    weak = [_SCORE_NAMES[k] for k, v in sorted(((k, v) for k, v in by_name.items() if v is not None), key=lambda kv: kv[1]) if v < 5.0]
+    # One good average must not hide a weak spot, so a build with one is not graded above B. Nor may unknown damage.
+    graded = min(overall, 7.3) if weak or needs else overall
     if any(g["status"] == "FAIL" and g["category"] in ("Mana Sustain", "Life Sustain", "Fragile") for g in gates):
         # Mana: the damage it is graded on is not what a long fight gets. Fragile: ordinary hits kill it. C at best.
         graded = min(graded, 6.1)
@@ -788,6 +802,10 @@ def audit_build_feel(
                 verdict += f" Other concerns include {_join(broken)}."
         else:
             verdict = f"Risky for {place}. Below the safe minimum: {_join(broken)}."
+    elif needs:
+        verdict = f"Damage in {place} is not graded: {main_name or 'the main skill'} needs {needs}."
+        if weak:
+            verdict += f" It also has a weak spot: {_join(weak)}."
     elif weak:
         verdict = f"Works for {place}, but has a weak spot: {_join(weak)}."
     elif overall >= 8.2:
@@ -812,7 +830,7 @@ def audit_build_feel(
         "clear_tags": inferred_tags,
         "scores": {
             "clear_speed": {"score": clear_score, "note": f"Movement speed {(ms*100):.0f}%, {spd:.2f} uses per second, {', '.join(inferred_tags) or 'single target'}"},
-            "bossing": {"score": boss_score, "note": (shown if conditional else f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "") + (f"; graded on about {graded_dps:,.0f} sustained over a long fight" if graded_dps != eff_dps else ""))},
+            "bossing": {"score": boss_score, "note": (note if needs else shown if conditional else f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "") + (f"; graded on about {graded_dps:,.0f} sustained over a long fight" if graded_dps != eff_dps else ""))},
             "survivability": {"score": surv_score, "note": f"{hits}. Lowest elemental resistance {min_ele_res:.0f}%, chaos {_hit(math.inf) if dfn.get('chaos_inoculation') else f'{chaos_res:.0f}%'}"},
             "button_comfort": {"score": comfort_score, "note": f"{btns} button{'s' * (btns != 1)} to press, {spd:.2f} uses per second"},
             "sustain": {"score": sustain_score, "note": f"{spirit_unres:.0f} Spirit left. Cycle sustain unverified." if conditional else

@@ -4949,7 +4949,7 @@ __EXTRA_CSS__
     if (body) body.innerHTML = '<div class="score-grid"><div class="radar-wrap">' + radarSvg(scores) + '</div><div class="bars-wrap">' +
       SCORE_AXES.filter(([key]) => scores[key]).map(([key, label]) => {
         const val = Number(scores[key].score || 0);
-        return '<div class="bar-row"><div class="bar-head"><span>' + esc(label) + '</span><span>' + val.toFixed(1) + ' / 10</span></div>' +
+        return '<div class="bar-row"><div class="bar-head"><span>' + esc(label) + '</span><span>' + (scores[key].score === null ? "not graded" : val.toFixed(1) + ' / 10') + '</span></div>' +
           '<div class="bar-track"><div class="bar-fill" style="width:' + clamp(val * 10, 0, 100).toFixed(1) + '%"></div></div>' +
           '<div class="bar-note">' + esc(scores[key].note || "") + '</div></div>';
       }).join("") + '</div></div>' +
@@ -6213,7 +6213,8 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     ]
     for key, label in _RADAR_AXES:
         entry = (sc.get("scores") or {}).get(key) or {}
-        lines.append(f"- **{label}:** {entry.get('score', 0)}/10 — {_scorecard_text(entry.get('note'))}")
+        score = "not graded" if entry and entry.get("score", 0) is None else f"{entry.get('score', 0)}/10"
+        lines.append(f"- **{label}:** {score} — {_scorecard_text(entry.get('note'))}")
 
     if spec.mechanic_proof:
         lines.extend(["", "## Why It Works (Mechanic Proof)"])
