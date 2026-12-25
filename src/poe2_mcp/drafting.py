@@ -557,6 +557,22 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
     return added
 
 
+def _drop_unpaid_buffs(client: PoB2Client, build_id: str, main: str, auras: list[dict[str, Any]], spirit_limit: float | None) -> list[str]:
+    """Supports and gem levels chosen after the buffs can raise what a companion reserves. The buff worth least then goes, or the game
+    would switch something off."""
+    dropped = []
+    while _spirit_left(client.call("get_stats", build_id=build_id)["stats"], spirit_limit) < 0:
+        # Buffs are added best first. Entries with a role belong to the main skill or were linked with supports of their own.
+        last = next((a for a in reversed(auras) if not a.get("role") and float(a.get("spirit") or 0) > 0), None)
+        if last is None:
+            break
+        client.call("remove_skill_group", build_id=build_id, group_index=_index_of(client, build_id, last["skill"]))
+        _reselect(client, build_id, _index_of(client, build_id, main))
+        auras.remove(last)
+        dropped.append(f"{last['skill']} was left out again: with the finished gems and gear the Spirit does not cover it.")
+    return dropped
+
+
 _CURSE_GAIN = 8.0  # a curse is one more button, so it has to be worth it
 
 
@@ -1508,6 +1524,7 @@ def draft_stage(
             _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
             auras.append({"skill": "Ethereal Knives", "role": "Setup", "spirit": 0, "gem_level": source,
                           "note": "Apply Impales before channelling. No Stealth or full stacks assumed."})
+    unpaid = _drop_unpaid_buffs(client, build_id, skill["name"], auras, spirit_limit)
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     coverage = damage_coverage.summarize(audit)
     stats = client.call("get_stats", build_id=build_id)["stats"]
@@ -1593,6 +1610,8 @@ def draft_stage(
         out["defensive_swap"] = safer["comparison"]
     if notes:
         out["changed_for_mana"] = notes
+    if unpaid:
+        out["changed_for_spirit"] = unpaid
     if skill.get("asked_as"):
         out["skill_name_resolved"] = f"'{skill['asked_as']}' is not a gem name, so {skill['name']} was drafted. Check that it is the skill the player meant."
     if limits:

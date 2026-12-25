@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from poe2_mcp import db, partners, server, skill_sources
+from poe2_mcp import db, drafting, partners, server, skill_sources
 from poe2_mcp.pob_client import get_pob_client
 
 
@@ -171,3 +171,18 @@ def test_a_companion_build_walks_to_distant_passives_instead_of_leaving_points_u
         assert used > 90 and len(d["guide_stage"]["passive_milestones"]) > 5
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_a_buff_the_finished_build_cannot_pay_for_is_left_out_again():
+    client = get_pob_client()
+    b = client.call("create_build", class_name="Sorceress", level=60)["build_id"]
+    try:
+        for name in ("Spark", "Elemental Conflux", "Wind Dancer", "Herald of Ice", "Herald of Thunder"):
+            client.call("set_skill_group", build_id=b, group_index=None, gems=[{"name": name, "level": 10}], label="", set_as_main=name == "Spark", include_in_full_dps=False, main_active_skill=1)
+        auras = [{"skill": n, "spirit": 30} for n in ("Elemental Conflux", "Wind Dancer", "Herald of Ice", "Herald of Thunder")]
+        notes = drafting._drop_unpaid_buffs(client, b, "Spark", auras, None)
+        stats = client.call("get_stats", build_id=b)["stats"]
+        assert notes and stats["defense"]["spirit_unreserved"] >= 0 and stats["offense"]["main_skill_name"] == "Spark"
+        assert auras[0]["skill"] == "Elemental Conflux" and "Herald of Thunder" not in {g["gems"][0]["name"] for g in stats["skills"] if g["gems"]}
+    finally:
+        client.call("delete_session", build_id=b)
