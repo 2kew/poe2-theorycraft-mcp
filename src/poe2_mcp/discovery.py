@@ -77,7 +77,7 @@ def _support_candidates(conn, skill, level, blocked=frozenset()):
     profile = profiles.campaign_state(level)[0] if level < 65 else None
     cap = optimizer.resolve_support_tier_cap(None, profile)
     pool = optimizer._filter_compatible_supports(conn, [skill], set(), set(), True, None, cap)
-    return [s for s in pool if s not in drafting._FLASK_SUPPORTS and s not in blocked and drafting._support_usable(s, level)]
+    return [s for s in pool if s not in drafting._HIDDEN_COST and s not in blocked and drafting._support_usable(s, level)]
 
 
 def _ranked(client, conn, class_name, level, limits, **kwargs):
@@ -218,7 +218,7 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
     """Measure on a disposable bare character, with the same weapon class as the initial ranking.
 
     `blocked` supports (the player's no_minions / no_totems) are never linked, fitted or used as a comparison."""
-    avoid = drafting._FLASK_SUPPORTS | frozenset(blocked)
+    avoid = drafting._HIDDEN_COST | frozenset(blocked)
     skill = row["skill"]
     bases = drafting._weapon_for(conn, row["weapon"], level)
     build = client.call("create_build", class_name=class_name, ascendancy=ascendancy or None, level=level,
@@ -361,6 +361,47 @@ def _prior(terms):
     return {"results": list(prior.values())[:8], "use": "Check the patch and setup before relying on a match. Retest past failures only if assumptions changed."}
 
 
+def _special(rank: dict, mode: str, constraints: dict, limits: dict, exclusion: dict) -> dict:
+    """The answer for a named skill that is granted, socketed, triggered or bound from a monster. The variations a player can choose
+    between are its payloads or monsters, so those are the candidates instead of support experiments on a bare gem."""
+    level = constraints["level"]
+    row = next(iter(rank["skills"]), None)
+    base = {k: v for k, v in dict(class_name=constraints["class_name"], level=level, main_skill=constraints["main_skill"], weapon_type=constraints["weapon_type"],
+                                  ascendancy=constraints["ascendancy"], price="cheap" if level < 85 else "medium", player_limits=dict(limits) if limits else None).items() if v}
+    if row:
+        base.update(row["draft_with"])
+        constraints = {**constraints, "main_skill": base["main_skill"]}
+    options = [{"payload": o["skill"], "compared_with_the_best": o["compared_with_the_best"]} for o in ((row or {}).get("socketed_skill") or {}).get("compared") or []]
+    options += [{"payload": m["name"], "damage_each": m["damage_each"], "found_in": m["found_in"]} for m in ((row or {}).get("monster") or {}).get("alternatives") or []]
+    others = [{**o, "draft_args": {**base, "payload": o["payload"]}} for o in options if o["payload"] != base.get("payload")]
+    return {
+        "ok": True, "mode": mode, "constraints": constraints, "shortlist": rank["shortlist"], **exclusion, **({"benchmark": row} if row else {}),
+        "finalists": [{"skill": row["skill"] if row else constraints["main_skill"], "draft_args": base}, *[{"skill": f"{base['main_skill']} + {o['payload']}", **o} for o in others[:3]]],
+        **({"not_measurable": rank["not_measurable"]} if rank.get("not_measurable") else {}),
+        "scope": "A bare character with a plain weapon. The tree, supports and gear change the numbers, so draft before choosing.",
+        "next": "Pass draft_args to draft_stage. Draft one alternative too and compare them at the same level and price. Then look for interactions with find_synergies "
+                "and check each one with test_interaction on the drafted build.",
+    }
+
+
+def _unarmed(rank: dict, mode: str, constraints: dict, limits: dict, exclusion: dict) -> dict:
+    """The answer for a player who holds no weapon and named no skill: the strongest skills that work that way. Factor tests compare
+    weapons and links, so the choice here is between the skills."""
+    level = constraints["level"]
+    base = {k: v for k, v in dict(class_name=constraints["class_name"], level=level, weapon_type="Unarmed", ascendancy=constraints["ascendancy"],
+                                  price="cheap" if level < 85 else "medium", player_limits=dict(limits) if limits else None).items() if v}
+    rows = [r for r in rank["skills"] if not any(r.get(k) for k in ("attributes_missing", "needs_resource", "needs_setup"))] or rank["skills"]
+    if not rows:
+        return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank.get("not_measurable", []), **exclusion,
+                "message": "No skill this character can use at this level works with bare hands."}
+    return {
+        "ok": True, "mode": mode, "constraints": {**constraints, "weapon_type": "Unarmed"}, "shortlist": rank["shortlist"], **exclusion, "benchmark": rows[0],
+        "finalists": [{"skill": r["skill"], "draft_args": {**base, **(r.get("draft_with") or {"main_skill": r["skill"]})}} for r in rows[:4]],
+        "scope": "Bare hands with Hollow Palm Technique, or a skill that needs no weapon. No supports, tree or gear yet, so draft before choosing.",
+        "next": "Pass draft_args to draft_stage. Draft two of them and compare at the same level and price.",
+    }
+
+
 def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, *, weapon_type: str = "",
              main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "", no_uniques: bool = False,
              player_limits: dict[str, Any] | None = None) -> dict:
@@ -388,6 +429,12 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
                        weapon_type=rank.get("weapon_type", "" if rank.get("off_hand") == "Shield" else weapon_type), playstyle=rank.get("playstyle", ""))
     exclusion = ({"excluded_by_player_limits": [{"name": k, "reason": v} for k, v in excluded.items()][:20],
                   "excluded_count": len(excluded)} if excluding else {})
+    if resolved := rank.get("skill_name_resolved"):
+        exclusion["skill_name_resolved"] = resolved
+    if rank.get("weapon_type") == "Unarmed" and not rank.get("special"):
+        return _unarmed(rank, mode, constraints, limits, exclusion)
+    if rank.get("special"):
+        return _special(rank, mode, {**constraints, "weapon_type": weapon_type}, limits, exclusion)
     if not rows:
         return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank.get("not_measurable", []), **exclusion,
                 "message": "No measured match. Check the weapon, gem unlock and damage PoB2 omits. Preserve the player's choice."}

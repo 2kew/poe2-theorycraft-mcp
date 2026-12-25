@@ -338,6 +338,7 @@ class PoB2Runtime:
             "unequip_slot",
             "set_config",
             "set_custom_mods",
+            "apply_change",
         }
     )
 
@@ -577,6 +578,10 @@ class PoB2Runtime:
         if action == "skill_hits":
             return {"build_id": build_id, **self._call("tc_skill_hits")}
 
+        if action == "minion_options":
+            # Tries monsters in one companion or spectre gem; the Lua side puts the build back, and nothing is saved.
+            return {"build_id": build_id, **self._call("tc_minion_options", json.dumps(params))}
+
         if action == "skill_windows":
             # Reads timings and alternate stat sets; the Lua side restores the build, and nothing is saved.
             return {"build_id": build_id, **self._call("tc_skill_windows", json.dumps(params))}
@@ -618,6 +623,11 @@ class PoB2Runtime:
 
         if action == "measure_changes":
             return {"build_id": build_id, **self._call("tc_measure_changes", json.dumps(params))}
+
+        if action == "apply_change":
+            stats = self._call("tc_apply_change", json.dumps(params))
+            self._save_active()
+            return {"build_id": build_id, "stats": stats}
 
         if action == "trade_weights":
             res = self._call("tc_trade_weights", json.dumps(params))

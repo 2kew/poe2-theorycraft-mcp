@@ -151,7 +151,11 @@ def test_summoner_draft_uses_free_minion_skills_minion_levels_and_a_curse(builds
     res = server.draft_stage("Skeletal Brute", 90, class_name="Witch", ascendancy="Infernalist", stage_type="endgame")
     builds.append(res["build_id"])
     roles = {a.get("role") for a in res["auras"]}
-    assert {"Minion", "Minion buff", "Curse"} <= roles
+    assert {"Minion buff", "Curse"} <= roles
+    # Free Spirit goes to more minions: other kinds, or more of the same when those add more damage.
+    groups = get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]["skills"]
+    brutes = next(g["gems"][0] for g in groups if g["gems"] and g["gems"][0]["name"] == "Skeletal Brute")
+    assert "Minion" in roles or int(brutes.get("count") or 1) > 1
     assert res["measured"]["spirit_free"] >= 0 and res["measured"]["damage"] > 25_000
     gear = get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]["equipment"]
     for slot in ("Helmet", "Amulet"):
@@ -174,9 +178,10 @@ def test_gems_sharing_a_name_with_a_legacy_row_are_available() -> None:
     assert set(found.values()) == {"craftable"} and len(found) == 3
 
 
-def test_a_bound_monster_minion_explains_itself_instead_of_drafting_nothing() -> None:
-    with pytest.raises(ValueError, match="Bind Spectre on a monster"):
-        server.draft_stage("Summon Spectre", 60, "Witch")
+def test_a_bound_monster_minion_is_drafted_with_a_monster_and_how_to_get_it(builds: list[str]) -> None:
+    d = server.draft_stage("Summon Spectre", 60, "Witch")
+    builds.append(d["build_id"])
+    assert d["measured"]["damage"] > 0 and "Bind Spectre" in d["monster"]["how_to_get"] and d["monster"]["alternatives"]
 
 
 def test_a_finisher_that_needs_glory_is_flagged_and_ranked_after_real_main_skills() -> None:

@@ -161,6 +161,11 @@ def test_spirit_falls_back_to_skill_reservations() -> None:
     assert _codes(check_limits({"spirit": 80}, None, stats)) == ["limit_spirit_unverified"]
 
 
+def test_a_placed_totem_is_a_button_and_a_skill_a_passive_brings_along_is_not() -> None:
+    skills = [_group("Spell Totem", spirit=75, is_main=True), _group("Ember Fusillade", "Ignite III"), {**_group("Temporal Rift"), "granted": True}]
+    assert stats_buttons(_stats(skills=skills)) == ["Spell Totem", "Ember Fusillade"]
+
+
 def test_buttons_from_stats_skip_persistent_minion_triggered_and_default_attacks() -> None:
     skills = [
         _group("Spark", "Pierce", is_main=True),

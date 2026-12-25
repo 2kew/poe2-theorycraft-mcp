@@ -171,12 +171,22 @@ def sustained_dps_estimate(
     if totem:
         mana_spend = life_spend = 0.0
         notes.append("A totem pays when it is placed, not for each of its hits, so mana and life do not limit its damage.")
+    elif (offense.get("trigger") or {}).get("estimated"):
+        mana_spend = life_spend = 0.0  # PoB2 has no rate here and charges for casting it back to back, which nobody does
+        notes.append("Triggered, not cast: PoB2's cost for casting it back to back is left out.")
+    if defense.get("in_timed_form") and life_spend > 0:
+        life_spend = 0.0
+        notes.append("The Life this skill costs shortens the form, which ends at 1 Life and comes back with full Life. That is counted there and not here.")
     mana_leech = float(defense.get("mana_leech_rate", 0) or 0)
     mana_in = float(defense.get("mana_regen", 0) or 0) + mana_leech
     life_leech = float(defense.get("life_leech_rate", 0) or 0)
     life_in = float(defense.get("net_life_regen", defense.get("life_regen")) or 0) + life_leech
     mana_up = _uptime(mana_spend, mana_in - mana_leech, mana_leech)
     life_up = _uptime(life_spend, life_in - life_leech, life_leech)
+    trigger = offense.get("trigger") or {}
+    if (paid := trigger.get("kept_up_share")) is not None and float(paid) < min(mana_up, life_up):
+        mana_up = float(paid)
+        notes.append(f"The player pays for {trigger.get('source_skill') or 'the skill that sets the trigger off'}, so both stop when that runs out of mana.")
     uptime = min(mana_up, life_up)
     out.update(
         sustained_dps=round(dps * uptime, 1), uptime=round(uptime, 3), mana_uptime=round(mana_up, 3), life_uptime=round(life_up, 3),
@@ -620,7 +630,7 @@ def audit_build_feel(
     )
     # Life spent on skills is recovery that does not heal the character.
     life_spend_ps = float(off.get("life_cost", 0) or 0) * max(0, spd) + float(off.get("life_cost_while_channelling", off.get("life_cost_per_s", 0)) or 0)
-    life_rec = float(dfn.get("net_life_regen", dfn.get("life_regen")) or 0) + float(dfn.get("life_leech_rate", 0) or 0)
+    life_rec = float(dfn.get("life_regen" if dfn.get("in_timed_form") else "net_life_regen", dfn.get("life_regen")) or 0) + float(dfn.get("life_leech_rate", 0) or 0)
     if not conditional:
         rec_total -= life_spend_ps
     rec_bonus = 0.7 if rec_total >= 100 else (0.3 if rec_total > 0 else -0.5)

@@ -497,7 +497,7 @@ def _improve_character(class_name: str, weapon: str, playstyle: str, main_skill:
         upgrades_hint["active_seconds"], upgrades_hint["period_seconds"] = window
     # What the measured skill and level must be. Only the fields the player or app set go out; never the concern's words.
     if main_skill.strip():
-        upgrades_hint["expected_skill"] = main_skill.strip()
+        upgrades_hint["expected_skill"] = _request(main_skill)[0]
     if limits.get("level") is not None:
         upgrades_hint["expected_level"] = limits["level"]
     questions = []
@@ -561,6 +561,19 @@ def _improve_character(class_name: str, weapon: str, playstyle: str, main_skill:
     }
 
 
+_MINION_WORDS = {"minions", "minion", "summoner", "minion army"}
+
+
+def _request(main_skill: str) -> tuple[str, str]:
+    """The named skill as draft_stage, rank_main_skills and find_upgrades read it, and what to check with the player."""
+    from poe2_mcp import skill_sources
+
+    if not main_skill.strip() or main_skill.strip().casefold() in _MINION_WORDS:
+        return main_skill.strip(), ""
+    with db.connect_db() as conn:
+        return skill_sources.request_text(conn, main_skill)
+
+
 def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle: str = "", main_skill: str = "", mode: str = "creative",
                player_limits: dict[str, Any] | None = None, ascendancy: str = "", character: str = "", concern: str = "") -> dict[str, Any]:
     key = (task or "").strip().lower().replace("-", "_").replace(" ", "_")
@@ -573,7 +586,7 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
     if mode not in ("standard", "creative", "discovery"):
         raise ValueError("mode must be standard, creative or discovery.")
     playstyle = draft_preferences.resolve_playstyle(playstyle)
-    if draft_preferences.asks_for_shield(weapon_type):
+    if draft_preferences.asks_for_shield(weapon_type) or draft_preferences.asks_unarmed(weapon_type):
         weapon = weapon_type.strip()
     else:
         weapon = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type.strip() else ""
@@ -582,7 +595,8 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
     constraints = {k: v for k, v in (("class_name", class_name.strip()), ("weapon_type", weapon)) if v}
     if ascendancy.strip():
         constraints["ascendancy"] = ascendancy.strip()
-    draft = {**constraints, **({"main_skill": main_skill.strip()} if main_skill.strip() else {})}
+    asked, check_name = _request(main_skill)
+    draft = {**constraints, **({"main_skill": asked} if asked else {})}
     rank = {**constraints, **({"playstyle": playstyle} if playstyle else {})}
     hints = {
         "rank_main_skills": rank, "draft_stage": draft,
@@ -592,6 +606,8 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
             "boss": "Compare sustainable damage against the same boss, setup time, missed hits and recovery while dodging.",
         }.get(playstyle, "Compare damage the character can keep up, survival and coverage at the same cost."),
     }
+    if check_name:
+        hints["check_skill_name"] = check_name
     steps = list(flow["steps"])
     if key in ("leveling_guide", "endgame_guide") and mode != "standard":
         leveling = key == "leveling_guide"
@@ -611,7 +627,7 @@ def start_here(task: str, class_name: str = "", weapon_type: str = "", playstyle
             "Give the player one alternative and why it lost. "
             + ("Start a fresh progression for the winner." if leveling else "Build the winner from first maps.")
         ))
-    if main_skill.strip().casefold() in {"minions", "minion", "summoner", "minion army"}:
+    if main_skill.strip().casefold() in _MINION_WORDS:
         rank["kind"] = "minion"
         draft.pop("main_skill", None)
         steps.insert(0, "Choose a ranked minion gem as the main skill for draft_stage. Minions is a family of skills.")

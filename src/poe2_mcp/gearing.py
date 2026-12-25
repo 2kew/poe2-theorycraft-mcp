@@ -12,7 +12,7 @@ import re
 import sqlite3
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, item_classes, progression_validation, upgrades
+from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, item_classes, progression_validation, skill_sources, upgrades
 from poe2_mcp.pob_client import PoB2Client
 
 # price: (tiers below the best one, useful (prefixes, suffixes))
@@ -97,8 +97,9 @@ def _weights(goal: str, now: dict[str, Any], stage: str) -> tuple[tuple[float, f
     return upgrades.GOALS["balanced"], hit < 1.5
 
 
-def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str, weapon_types: list[str]) -> str | None:
-    """The base of these weapon types that gives the main skill the most damage at the character's level."""
+def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str, weapon_types: list[str], spare: float = 0) -> str | None:
+    """The base of these weapon types that gives the main skill the most damage at the character's level. `spare`: attribute points
+    the tree and gear, still to come, can surely add; without it a base above what the skill gem itself needs is passed over."""
     stats = client.call("get_stats", build_id=build_id)["stats"]
     level = int(stats["character"].get("level") or 1)
     have = {a: float((stats.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int")}
@@ -117,7 +118,7 @@ def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str
     res = client.call("measure_changes", build_id=build_id, drafting=True, changes=[{"slot": "Weapon 1", "raw": _plain(conn, "Weapon 1", b, level)} for b in options])
     # A base the character cannot hold yet is no option; the shortfall the skill gem causes itself is the same for all.
     short = [sum((r.get("unmet") or {}).values()) for r in res["results"]]
-    fits = [i for i in range(len(options)) if short[i] <= min(short)]
+    fits = [i for i in range(len(options)) if short[i] <= min(short) + spare]
     best = max(fits, key=lambda i: res["results"][i]["dps"])
     return options[best] if res["results"][best]["dps"] > 0 else None
 
@@ -391,6 +392,7 @@ def equip_realistic_gear(
     return out
 
 
+_REACH = 8  # steps to a notable; looked for further away only while nothing nearer helps and many points are left
 _LEAST_GAIN = 0.05  # percent per point; less is noise
 
 
@@ -410,7 +412,7 @@ def _focus_words(conn: sqlite3.Connection, skill: str | None) -> set[str]:
     if not skill:
         return set()
     # PoB2 names some minion skills after the minion's base type, e.g. "Skeletal Sniper Minion".
-    plain = re.sub(r"\s+Minion$", "", skill.strip())
+    plain = re.sub(r"\s+Minion$", "", skill_sources.gem_name(skill.strip()))
     row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name IN (?, ?) AND gem_type != 'Support' LIMIT 1", (skill, plain)).fetchone()
     if not row:
         return set()
@@ -431,7 +433,7 @@ def build_kinds(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
         for gem in group.get("gems") or []:
             if gem.get("support") or gem.get("enabled") is False or not gem.get("name"):
                 continue
-            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (gem["name"],)).fetchone()
+            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill_sources.gem_name(gem["name"]),)).fetchone()
             if row:
                 tags = {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
                 kinds |= tags & (set(_FOCUS_TAGS) | {"curse"})
@@ -458,7 +460,7 @@ def skill_tags(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
         for gem in group.get("gems") or []:
             if gem.get("support") or gem.get("enabled") is False or not gem.get("name"):
                 continue
-            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (gem["name"],)).fetchone()
+            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill_sources.gem_name(gem["name"]),)).fetchone()
             if row:
                 tags |= {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
     return tags
@@ -632,7 +634,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         )
     first = client.call("get_stats", build_id=build_id)["stats"]
     char = first["character"]
-    focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name"))
+    focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name")) | skill_sources.carrier_focus(first)
     # A granted skill can work off any skill the build uses, a banner or curse on the side as much as the main one.
     has = focus | build_kinds(conn, first)
     tags = skill_tags(conn, first) | focus
@@ -647,13 +649,14 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     taken: list[dict[str, Any]] = []
     refused: set[int] = set()
     stopped = ""
+    reach = _REACH
     for _ in range(80):
         used, used_asc = int(char.get("passive_points_used") or 0), int(char.get("ascendancy_points_used") or 0)
         left, left_asc = most - used, most_asc - used_asc if has_ascendancy else 0
         if left <= 0 and left_asc <= 0:
             break
         reachable = db.get_reachable_notables_and_keystones(
-            conn, char.get("allocated_node_ids") or [], max_distance=8, class_name=char.get("class_name"), ascendancy_name=char.get("ascendancy_name") if left_asc else None
+            conn, char.get("allocated_node_ids") or [], max_distance=reach, class_name=char.get("class_name"), ascendancy_name=char.get("ascendancy_name") if left_asc else None
         )
         # A keystone changes how the build works, and a jewel socket is empty: both are decisions, not points to fill in.
         options = [
@@ -674,6 +677,10 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         asc_in_reach = [r for r in options if r["ascendancy"]]
         asc_all_dead = bool(asc_in_reach) and all(r["id"] in dead_now for r in asc_in_reach)
         options = [r for r in options if r["id"] not in dead_now]
+        further = left >= 2 * _REACH and reach < 3 * _REACH  # a minion of a Huntress has nothing near her start, but points to walk
+        if not options and further:
+            reach += _REACH
+            continue
         if not options:
             stopped = "no_notable_within_reach"
             break
@@ -688,6 +695,10 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         # A gain under the cutoff never wins a tie with one above it, or the loop would stop with a good passive left.
         # A passive whose granted skill never fires here loses even when PoB2 counts some gain for it.
         best = max(options, key=lambda r: (bool(r["ascendancy"]), not _useless(conn, r, has), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus, has), r["gain"]))
+        if not best["ascendancy"] and best["gain"] < _LEAST_GAIN and further:
+            reach += _REACH
+            continue
+        reach = _REACH
         if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
             stopped = "no_measured_gain"
             break

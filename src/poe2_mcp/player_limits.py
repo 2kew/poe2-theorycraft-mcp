@@ -181,9 +181,15 @@ def _is_triggered(group: dict[str, Any]) -> bool:
 
 
 def _is_default_item_skill(group: dict[str, Any]) -> bool:
-    """An attack an item grants without supports, such as a dagger's own stab: shown always, not a chosen button."""
+    """A skill an item or passive grants without supports, such as a dagger's own stab or Temporal Rift: shown always, not a chosen button."""
     has_support = any(isinstance(g, dict) and g.get("support") for g in group.get("gems") or [])
-    return bool(_text(group.get("slot"))) and not has_support and not group.get("is_main")
+    return bool(_text(group.get("slot")) or group.get("granted")) and not has_support and not group.get("is_main")
+
+
+def _is_placed_totem(group: dict[str, Any]) -> bool:
+    """Spell Totem and the like: the player places them, although their gem works like a trigger and can reserve Spirit."""
+    first = next(iter(_active_gems(group)), {})
+    return bool(re.search(r"Totem", _text(first.get("name")) + _text(first.get("granted_effect_id"))))
 
 
 def _spirit_reserved(stats: dict[str, Any]) -> float | None:
@@ -307,6 +313,10 @@ def stats_buttons(stats: dict[str, Any], stage: Any = None) -> list[str]:
     kinds = _SkillKinds(stage, stats)
     pressed: dict[str, str] = {}
     for group in _enabled_groups(stats):
+        if _is_placed_totem(group) and not _is_default_item_skill(group):
+            name = _active_gems(group)[0]["name"].strip()
+            pressed.setdefault(_norm(name), name)
+            continue
         if _is_triggered(group) or _is_default_item_skill(group):
             continue
         if _is_number(group.get("spirit_reserved")) and float(group["spirit_reserved"]) > 0:

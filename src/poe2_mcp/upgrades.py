@@ -15,7 +15,7 @@ import statistics
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, quest_rewards, support_review, trade_search
+from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, quest_rewards, skill_sources, support_review, trade_search
 from poe2_mcp.pob_client import PoB2Client
 
 GOALS = {"balanced": (1.0, 0.5), "damage": (1.0, 0.15), "survival": (0.3, 1.0)}
@@ -34,7 +34,6 @@ _GEM_FIELDS = ("name", "gem_id", "variant_id", "level", "quality", "count", "ena
 AREAS = ("gear", "anoint", "supports", "passives")
 # Trade league and gaps in the live import. Keep counts and set numbers only for missing equipment.
 BUILD_ORIGIN: dict[str, dict[str, Any]] = {}
-_SUPPORTS_TESTED = 90  # the most fitting ones first; all of them would take half a minute per skill
 _ANOINT_LEVEL = 65  # the oils come from endgame content
 _SUPPORTS_CHECKED = 4  # ranked support changes applied to a copy before they are offered
 # What a player's own words ask about. Only these steer the advice; anything else is answered by the measurements.
@@ -463,7 +462,8 @@ def mana_spend(stats: dict[str, Any]) -> float:
     instead of) a cost per use."""
     cost, rate, _, _ = mana_use(stats)
     offence = stats["offense"]
-    return cost * rate + float(offence.get("mana_cost_while_channelling") or offence.get("mana_cost_per_s") or 0)
+    source = float((offence.get("trigger") or {}).get("source_mana_per_s") or 0)  # the player pays for the skill that sets a trigger off
+    return cost * rate + float(offence.get("mana_cost_while_channelling") or offence.get("mana_cost_per_s") or 0) + source
 
 
 def runs_dry(stats: dict[str, Any]) -> bool:
@@ -664,8 +664,8 @@ def support_upgrades(
     profile = None if level >= 65 else _campaign_profile(level)
     have = sum(1 for g in group.get("gems") or [] if g.get("support") and g.get("name"))
     found = optimizer.optimize_supports(
-        client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED,
-        max_mana_cost=max_mana_cost, support_sockets=support_review.support_sockets(level, have),
+        client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, full_dps=False,
+        max_mana_cost=max_mana_cost, support_sockets=skill_sources.support_room(group, support_review.support_sockets(level, 0), have),
     )
     # The same damage baseline as gear and passives (every skill ticked for Full DPS together, the main one scaled by the
     # share of a fight its mana lasts), so their percentages compare. Each support's gain is scaled the same way.
@@ -1130,9 +1130,12 @@ def target_issues(
     wanted = _skill_key(expected) if expected else ""
     # PoB2 can name the selected gem's summon or totem skill instead of the gem; group membership alone is never a match.
     proxied = bool(shown) and bool(selected) and _skill_key(selected) == wanted and support_review.shows_skill(selected, shown)
-    matches_expected = bool(wanted) and (proxied or wanted == _skill_key(measured))
+    matches_expected = bool(wanted) and (proxied or wanted == _skill_key(measured) or skill_sources.names_the_measured_skill(conn, stats, expected))
 
     if expected and not matches_expected:
+        # What to look for: the skill that deals the damage in "Spell Totem (Comet)", by the name its gem has.
+        expected = next((n for n in reversed(skill_sources.request_names(conn, expected)) if any(_skill_key(n) == _skill_key(a) for g in groups for a in _actives(g))), expected)
+        wanted = _skill_key(expected)
         owners = [g for g in groups if wanted in {_skill_key(n) for n in _actives(g)}]
         if owners:
             g = owners[0]
@@ -1183,6 +1186,8 @@ def target_issues(
     # A persistent minion or a totem deals damage without a use rate of its own: PoB2 gives it 0 uses per second.
     no_rate_needed = _is_minion_shown(conn, groups, measured, selected) or (
         bool(selected) and ((info := support_review.gem_skill(selected))["minion"] or info["totem"]))
+    # A skill used by a totem or trigger has the rate of what uses it, and damage over time needs none.
+    no_rate_needed = no_rate_needed or bool(off.get("trigger")) or any(a.get("carried") for a in (main or {}).get("active_skills") or [])
     if main and measured and (not expected or matches_expected) and (dps <= 0 or (speed <= 0 and not no_rate_needed)):
         weapons = [s.split(":")[0] for s in stats.get("unused_slots") or [] if s.startswith("Weapon")]
         # Damaging skills of the build with the most supports first: those are the links a player actually uses.
@@ -1624,6 +1629,38 @@ def advice(
     }
 
 
+def _paid_by_the_player(client: PoB2Client, work: str, stats: dict[str, Any], nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """PoB2 shows a totem's damage, and a totem pays no mana for its hits. The skill the player uses beside it does, and often feeds it, so
+    a passive that touches mana is measured again on the whole loop. `work` is a copy that is thrown away."""
+    from poe2_mcp import headline
+
+    if not float((stats.get("offense") or {}).get("totems_allowed") or 0):
+        return nodes
+    before, out = None, []
+    for n in nodes:
+        if not re.search(r"\bmana\b", " ".join(map(str, n["stats"])), re.I):
+            out.append(n)
+            continue
+        if before is None:
+            before = float(headline.measure(client, work, client.call("get_stats", build_id=work)["stats"]).get("reachable_boss_dps") or 0)
+        if not before:
+            return nodes
+        copy = client.call("clone_build", source_build_id=work)["build_id"]
+        try:
+            after = client.call("modify_passives", build_id=copy, alloc_ids=[n["node_id"]], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={})["stats"]
+            reach = headline.measure(client, copy, after)
+        except (RuntimeError, ValueError):
+            out.append(n)
+            continue
+        finally:
+            client.call("delete_session", build_id=copy)
+        change = (float(reach.get("reachable_boss_dps") or 0) / before - 1) * 100
+        dry = next((x["factor"] for x in reach.get("limits") or [] if x["factor"].startswith("mana for ")), "")
+        out.append({**n, "pct_dps": round(change, 2)} | ({"warning": " ".join(filter(None, [
+            n.get("warning"), f"There is then too little {dry}, the skill you use beside the totems: {after['defense'].get('mana_regen') or 0:,.0f} mana comes back per second."]))} if dry and change < -1 else {}))
+    return out
+
+
 def mana_cost_unknown(stats: dict[str, Any]) -> str | None:
     """The main skill's name when PoB2 reads its mana cost as the 0 it copies from a crossbow Load skill, else None."""
     from poe2_mcp import rotation_cost
@@ -1920,6 +1957,7 @@ def find_upgrades(
         work, locked = support_review.locked_copy(client, build_id)
         try:
             tree = optimizer.optimize_passives(client, conn, work, max_distance=5, objective=objective, top_n=5, max_candidates=30)
+            passed = _paid_by_the_player(client, work, stats, tree["top_nodes"])
         finally:
             client.call("delete_session", build_id=work)
         passive_note = tree.get("attribute_warning")
@@ -1933,7 +1971,7 @@ def find_upgrades(
                 **({"needs_respec": f"Needs {n['points_cost']} points and about {points_left} are free: take {n['points_cost'] - points_left} from weaker passives (a respec costs gold). Measured at level {level}."}
                    if n["points_cost"] > points_left and not BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") else {}),
             }
-            for n in tree["top_nodes"]
+            for n in passed
             if n["score"] > 0
             # A keystone changes how the build plays: a small measured gain is no reason to take one.
             and _weight({"damage_pct": n["pct_dps"], "toughness_pct": n["pct_ehp"]}, goal) >= (_MIN_GAIN if n.get("node_type") == "Keystone" else 1)

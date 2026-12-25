@@ -608,8 +608,12 @@ def test_the_stats_say_which_damage_number_to_quote():
     server.set_skill_setup(build_id, gems=[{"name": "Frostbolt"}], set_as_main=False, include_in_full_dps=True)
     stats = server.get_build_stats(build_id)
     quote, off = stats["dps_to_quote"], stats["stats"]["offense"]
-    assert quote["main_skill"] == pytest.approx(off["combined_dps"], rel=1e-3)
-    assert off["full_dps"] > 0 and quote["all_skills_together"] == pytest.approx(off["full_dps"] + off["combined_dps"], rel=1e-3)
+    # One number for the skill the build is named after, the same one that is graded. PoB2's own figures stand apart.
+    # This character has no Mana for a whole fight, and the text names both numbers.
+    assert 0 < quote["main_skill"] < stats["reachable_damage"]["main_skill_dps"]
+    assert f"{quote['main_skill']:,.0f}" in quote["note"] and "until the Mana or Life runs out" in quote["note"]
+    assert quote["pob2"]["main_skill"] == pytest.approx(off["combined_dps"], rel=1e-3)
+    assert off["full_dps"] > 0 and quote["pob2"]["all_skills_together"] == pytest.approx(off["full_dps"] + off["combined_dps"], rel=1e-3)
     assert "is not one of them" in quote["note"]
 
 

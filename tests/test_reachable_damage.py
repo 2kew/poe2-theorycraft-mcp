@@ -55,6 +55,66 @@ def test_heavy_stun_period_counts_the_raised_threshold():
     assert rd.buildup_period(0, (500, 16.5)) == float("inf")
 
 
+EMBER_STATS = {"blazing_cluster_maximum_number_of_projectiles_allowed": 10, "ember_fusillade_damage_+%_final_per_ember_fired": 5, "base_skill_effect_duration": 1300}
+
+
+def ember(**kw):
+    return fact("Ember Fusillade", ["Spell", "Damage", "Hit", "Projectile"], EMBER_STATS, labels=["Projectile", "Explosion", "Beam"], **kw)
+
+
+def ember_rows(**kw):
+    return [row(40_000, 4, stat_set=i, name="Ember Fusillade", duration=1.3, projectiles=1, **kw) for i in (1, 2)]
+
+
+def test_an_ember_hits_once_and_waits_for_its_set():
+    got = solve([ember(main=True)], ember_rows())
+    # 10 Embers cast in 2.5 s, 1.3 s until they launch: 10 / 3.8 = 2.63 hits/s instead of 4. Each deals 5% more than the one before: x 1.225.
+    each = 10_000 * (1 + 0.05 * 9 / 2)
+    assert got["reachable_boss_dps"] == pytest.approx(each * 10 / 3.8, rel=1e-3) and got["confidence"] == "estimated"
+    assert got["range"] == [pytest.approx(each * 10 / (2.5 + 1.7 * 1.3), rel=1e-3), pytest.approx(each * 4, rel=1e-3)]
+    assert [part[2] for part in rd._wanted({"facts": [ember(main=True)]})] == [2, 3]  # the projectile is never measured
+
+
+def test_a_loop_deals_the_same_whichever_of_its_skills_is_selected():
+    """The second part of a use was only counted for the main skill: one build read 124,512 with its spell selected and 67,518 with a minion."""
+    slow = {"cooldown": 100.0, "cast_time": 0.0}
+    for button, rows in ((ember, ember_rows), (
+            lambda **kw: fact("Fireball", ["Spell", "Damage", "Hit"], labels=["Projectile", "Explosion", "Firebolts"], **kw),
+            lambda **kw: [row(6000, 2, stat_set=i, name="Fireball", **kw) for i in (1, 2)])):
+        alone = solve([button(main=True)], rows())["reachable_boss_dps"]
+        beside = solve([fact("Pounce", ["Attack", "Damage"], main=True, **slow), button(group=2)], [row(0, 0.01), *rows(group=2)])
+        assert beside["split"].get("Fireball", beside["split"].get("Ember Fusillade")) == pytest.approx(alone, rel=0.02)
+    assert alone == pytest.approx(6000 * 1.85)  # its explosion finds the boss 85% of the time
+    assert rd._wanted({"facts": [fact("Pounce", ["Attack", "Damage"], main=True), button(group=2)]}) == [[1, 1, 1], [2, 1, 1], [2, 1, 2]]
+
+
+SPELL_TOTEM = fact("Spell Totem", ["SummonsTotem"], {"active_skill_requires_X_power_or_endurance_charges": 3, "base_totem_duration": 8000, "base_number_of_totems_allowed": 2,
+                                                       "spell_totem_damage_+%_final_per_power_charge_consumed": 20}, skill=1)
+TOTEM_SPELL = fact("Spark", ["Spell", "Damage", "UsedByTotem"], main=True, skill=2)
+ON_HIT = ["20% chance to gain a Power Charge on Hit", "Lose all Power Charges on reaching maximum Power Charges"]
+
+
+def test_power_charges_for_a_totem_come_from_your_own_hits_below_the_maximum():
+    facts, rows = [TOTEM_SPELL, SPELL_TOTEM, FILLER], [row(1000, 1, skill=2, totem_limit=2), FILLER_ROW]
+    got = solve(facts, rows, lines=ON_HIT, charges={"power_max": 6})
+    # 2 hits/s x 20% = 0.4 charges/s / 3 x 8 s = 1.07 totems at best. Placing them takes time from the hits, and luck and whole charges leave gaps.
+    standing = limit(got, "charges per totem")["value"]
+    assert 0.85 < standing < 1.0 and got["main_skill_dps"] == pytest.approx(1000 * 1.6 * standing * 0.85, rel=2e-3)  # 60% more for its 3 Power Charges, hitting 85% of the time
+    lost = solve(facts, rows, lines=ON_HIT, charges={"power_max": 3})
+    assert lost["main_skill_dps"] == 0 and lost["needs"] == "Power or Endurance Charges"  # at 3 of 3 all of them are lost
+
+
+@pytest.mark.parametrize(("free", "standing"), [(5, 1), (75, 2), (400, 4)])
+def test_ancestral_bond_totems_cost_spirit_and_no_charges(free, standing):
+    data = {"facts": [TOTEM_SPELL, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=4), FILLER_ROW], "charges": {}, "enemy": {},
+            "lines": ["No Charge requirement for placing Totems"]}
+    stats = {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": free}, "skills": [{"index": 1, "spirit_reserved": 75}]}
+    got = rd.model(data, stats)
+    assert got["main_skill_dps"] == pytest.approx(1000 * standing * 0.85) and "needs" not in got
+    stats["skills"][0]["spirit_reserved"], stats["defense"]["spirit_unreserved"] = 75, -10
+    assert rd.model(data, stats)["needs"] == "free Spirit"
+
+
 def test_glory_finisher_waits_for_heavy_stuns():
     hammer = fact("Hammer of the Gods", ["Attack", "Damage", "Slam", "HasUsageCondition"], {"active_skill_requires_X_glory": 20, "active_skill_generates_mp_%_glory_per_heavy_stun": 100}, main=True)
     got = solve([hammer, FILLER], [row(100_000, 1), {**FILLER_ROW, "stun_buildup": 30}])
@@ -81,6 +141,15 @@ def test_one_bomb_per_enemy():
     got = solve([fact("Living Bomb", ["Spell", "Damage"], stats, main=True), FILLER], [row(60_000, 2), {**FILLER_ROW, "combined_dps": 4000}])
     # 20,000 damage at 4,000 DPS = 5 s + 0.5 s cast; the hit is 30,000. The filler has the other 5 s.
     assert got["reachable_boss_dps"] == pytest.approx(30_000 / 5.5 + 4000 * 5 / 5.5, abs=0.1)
+
+
+def test_a_long_cooldown_leaves_the_time_to_another_skill():
+    leap = fact("Pounce", ["Attack", "Damage", "Cooldown"], {}, main=True, cooldown=5.0, cast_time=1.0)
+    alone = solve([leap], [row(8000, 0.2)])
+    assert alone["reachable_boss_dps"] == 8000 and "no other skill" in limit(alone, "waits for its cooldown")["arithmetic"]
+    got = solve([leap, FILLER], [row(8000, 0.2), FILLER_ROW])
+    assert got["reachable_boss_dps"] == pytest.approx(8000 + 1000 * 0.8)  # 0.2 leaps per second of 1 s each
+    assert got["main_skill_dps"] == pytest.approx(8000) and "whenever it is ready" in got["loop"] and "back to back" not in got["loop"]
 
 
 def test_corpse_skill_needs_a_corpse_source():
@@ -117,10 +186,92 @@ def test_charge_totems_are_limited_by_charges():
     totem = fact("Ancestral Warrior Totem", ["SummonsTotem", "RequiresCharges"], {"active_skill_requires_X_endurance_charges": 3, "base_totem_duration": 8000, "non_modifiable_totem_limit": 10,
                                                                                "ancestral_warrior_totem_total_use_time_%_as_idle_after_animation": 50}, skill=1)
     slam = fact("Sunder", ["Attack", "Damage", "Slam", "UsedByTotem", "Totemable"], main=True, skill=2)
-    got = solve([slam, totem], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10)], lines=["75% chance to gain an Endurance Charge on Critical Hit"])
-    # 0.75 charges/s / 3 x 8 s = 2 totems, a third of the time idle, up 85% of the time
-    assert got["reachable_boss_dps"] == pytest.approx(9000 / 1.5 * 2 * 0.85)
+    line, strike = "75% chance to gain an Endurance Charge on Critical Hit", row(0, 1, group=2, name="Mace Strike", crit_chance=100)
+    got = solve([slam, totem, FILLER], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10), strike], lines=[line])
+    # 0.75 charges/s / 3 x 8 s = 2 totems less the time it takes to place them, a third of the time idle, hitting 85% of the time
+    standing = limit(got, "3 charges per totem")["value"]
+    assert 1.5 < standing < 2 and got["reachable_boss_dps"] == pytest.approx(9000 / 1.5 * standing * 0.85, rel=1e-3)
     assert solve([slam, totem], [row(9000, 1, skill=2, totem_limit=10)])["reachable_boss_dps"] == 0
+    alone = solve([slam, totem], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10)], lines=[line])
+    assert alone["range"] == [0, 0]  # the totem's own hits cannot pay for the first totem, whoever gets their charges
+    fed = solve([slam, totem, FILLER], [row(9000, 5, skill=2, crit_chance=100, totem_limit=10), {**strike, "crit_chance": 10}], lines=[line])
+    assert fed["range"][1] > 5 * fed["reachable_boss_dps"] > 0  # once one stands, they may help with the next
+
+
+def play(hits_per_s, chance, together, need, most, lose_all, allowed, life, seconds=200_000):
+    """The same fight rolled out hit by hit."""
+    roll, now, held, left, stood = random.Random(1), 0.0, 0, [], 0.0
+    top = most - 1 if lose_all else most
+
+    def place():
+        nonlocal held, stood
+        held -= need
+        if len(left) == allowed:
+            stood -= left.pop(0) - now
+        left.append(now + life)
+        stood += life
+
+    while now < seconds:
+        ahead = now + roll.expovariate(hits_per_s / together)
+        while held >= need and len(left) == allowed and left[0] <= ahead:
+            now = left.pop(0)
+            place()
+        now, left = ahead, [t for t in left if t > ahead]
+        for _ in range(together):
+            if roll.random() < chance:
+                held = held + 1 if held < top else 0 if lose_all else top
+                if held >= need and (len(left) < allowed or lose_all and held >= top):
+                    place()
+    return stood / seconds
+
+
+@pytest.mark.parametrize("fight", [(3.0, 0.2, 10, 3, 6, True, 2, 9.0), (2.0, 0.2, 10, 3, 6, True, 2, 9.0), (3.0, 0.2, 1, 3, 6, True, 2, 9.0), (3.0, 0.2, 10, 3, 6, True, 1, 9.0),
+                                   (1.0, 0.75, 1, 3, 3, False, 10, 8.0), (1.0, 0.75, 1, 3, 4, False, 2, 8.0), (0.5, 0.5, 1, 3, 6, True, 4, 9.0)])
+def test_standing_totems_match_a_fight_that_is_rolled_out(fight):
+    assert rd.totems_standing(*fight) == pytest.approx(play(*fight), rel=0.08)
+
+
+def test_no_totem_stands_when_the_charges_never_add_up():
+    assert rd.totems_standing(3, 0.2, 1, 3, 3, True, 2, 9.0) == 0 == rd.totems_standing(3, 0.2, 1, 3, 2, False, 2, 9.0) == rd.totems_standing(0, 0.2, 1, 3, 6, True, 2, 9.0)
+    assert rd.totems_standing(500, 0.2, 1, 3, 6, True, 2, 9.0) == pytest.approx(2, abs=0.05)
+
+
+def test_what_the_player_does_beside_a_totem_is_counted_once():
+    """A Firestorm in a totem leaves the caster time for another skill, which was added per totem and then once more."""
+    storm = fact("Firestorm", ["Spell", "Damage", "UsedByTotem"], {"firestorm_max_number_of_storms": 1}, main=True, skill=2)
+    data = {"facts": [storm, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=2, duration=6), FILLER_ROW], "charges": {}, "enemy": {}, "lines": ["No Charge requirement for placing Totems"]}
+    got = rd.model(data, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+    assert got["split"] == {"Firestorm": 1700, "Mace Strike": pytest.approx(1000 * (1 - 2 / 8 * 1.0))}  # placing two totems of 8 s takes 1 s each
+    alone = rd.model({**data, "facts": data["facts"][:2], "rows": data["rows"][:1]}, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+    assert alone["reachable_boss_dps"] == 1700 and not any("other buttons" in x["factor"] for x in alone["limits"])
+
+
+def test_the_strongest_ignite_counts_once_for_all_totems():
+    data = {"facts": [TOTEM_SPELL, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=2, ignite_dps=400, ignite_duration=4), FILLER_ROW], "charges": {}, "enemy": {},
+            "lines": ["No Charge requirement for placing Totems"]}
+    got = rd.model(data, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+    assert got["main_skill_dps"] == pytest.approx((600 * 2 + 400) * 0.85) and limit(got, "one Ignite")["value"] == 0.8
+
+
+@pytest.mark.parametrize("bond", [False, True])
+def test_the_skill_beside_a_totem_is_used_only_as_often_as_mana_allows(bond):
+    lines = ["No Charge requirement for placing Totems"] if bond else ON_HIT
+    data = {"facts": [TOTEM_SPELL, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=2), {**FILLER_ROW, "mana_cost": 50}], "charges": {"power_max": 6}, "enemy": {}, "lines": lines}
+
+    def at(regen):
+        return rd.model(data, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75, "mana_regen": regen}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+
+    rich, poor = at(100), at(50)  # 50 mana x 2 uses a second. Two free totems of 8 s take a quarter of the time to place, and mana comes back meanwhile
+    assert not any("mana for" in x["factor"] for x in rich["limits"]) and limit(poor, "mana for Mace Strike")["value"] == pytest.approx(0.5 / 0.75 if bond else 0.5, abs=1e-3)
+    assert poor["split"]["Mace Strike"] == pytest.approx(500 if bond else rich["split"]["Mace Strike"] / 2, rel=0.1)
+    assert poor["main_skill_dps"] == rich["main_skill_dps"] if bond else poor["main_skill_dps"] < 0.7 * rich["main_skill_dps"]
+
+
+@pytest.mark.parametrize(("lasts", "whole"), [(3000, 0), (8000, 2), (11_900, 2), (12_000, 3)])
+def test_an_offering_gives_whole_charges(lasts, whole):
+    offering = fact("Pain Offering", ["Offering"], {"base_skill_effect_duration": lasts}, group=3, cast_time=1.0, supports=[("Guatelitzi's Ablation", {"supported_offerings_grant_you_a_powercharge_every_x_ms": 4000})])
+    got = solve([TOTEM_SPELL, SPELL_TOTEM, offering], [row(1000, 1, skill=2, totem_limit=2)], charges={"power_max": 6})
+    assert limit(got, "charges per totem")["value"] == pytest.approx(whole / (lasts / 1000 + 1) / 3 * 8, abs=1e-3)
 
 
 def test_infusion_only_counts_with_a_source():
@@ -214,7 +365,7 @@ def test_no_damage_is_reported_as_unknown():
 
 
 def test_every_guess_has_an_ordered_range_and_every_part_a_game_line():
-    fewer_is_better = {"fight_s", "revive_s", "stage_attack_times"}
+    fewer_is_better = {"fight_s", "revive_s", "stage_attack_times", "embers_wait"}
     for name, (low, value, high, why) in rd.ASSUMED.items():
         assert (low >= value >= high) if name in fewer_is_better else (low <= value <= high), name
         assert why
@@ -391,6 +542,31 @@ def test_enduring_impact_is_a_charge_source(extra, charges_per_s, rows):
     assert limit(got, "Endurance")["value"] == pytest.approx(charges_per_s) and "Enduring Impact" in limit(got, "Endurance")["arithmetic"]
 
 
+def test_perfect_timing_with_its_support_earns_a_charge_per_release():
+    totem = fact("Ancestral Warrior Totem", ["SummonsTotem"], {"active_skill_requires_X_endurance_charges": 3, "base_number_of_totems_allowed": 1, "base_totem_duration": 12_000}, main=True)
+    slam = fact("Earthquake", ["Attack", "Damage", "Melee"], group=totem["group"], skill=2)
+    strike = fact("Perfect Strike", ["Attack", "Damage", "Melee", "PerfectTiming"], group=5, supports=[("Perfected Endurance", {"chance_to_gain_endurance_charge_on_perfect_timing_hit_%": 100})])
+    rows = [row(0, 1), row(10_000, 1, group=totem["group"], skill=slam["skill"], name="Earthquake"), row(3000, 0.4, group=5, name="Perfect Strike")]
+    got = solve([totem, slam, strike], rows)
+    charges = 0.8 * 0.4  # 80% of the releases are perfect, one release every 2.5 s
+    assert limit(got, "3 charges per totem")["value"] == pytest.approx(min(1, charges / 3 * 12), abs=0.001) and "Perfect Timing, 2.5 s each" in limit(got, "3 charges per totem")["arithmetic"]
+    assert got["split"]["Perfect Strike"] == pytest.approx(3000)  # it is the skill used in between, so it takes no time from itself
+    assert solve([totem, slam, {**strike, "supports": []}], rows, 10_000)["main_skill_dps"] == 0
+
+
+def test_rage_of_a_skill_that_waits_for_charges_only_comes_while_it_strikes():
+    """Eviscerate with a Rage support was counted as striking 19 times a second for ever, and so paid for itself."""
+    stats = {"active_skill_requires_X_frenzy_charges": 1, "eviscerate_number_of_flickers_per_frenzy_charges_consumed": 3, "eviscerate_attack_speed_+%_final_while_flickering": 480}
+    main = fact("Eviscerate", ["Attack", "Damage", "Melee"], stats, main=True, supports=[("Rage III", {"gain_x_rage_on_melee_hit": 4})])
+    blood = fact("Blood Rage", ["Spell"], {"blood_rage_surpassing_chance_%_to_gain_frenzy_charge_per_rage_consumed": 5}, group=5, cast_time=0.0)
+    rows = [row(10_000, 2), FILLER_ROW]
+    assert solve([main, FILLER, blood], rows)["main_skill_dps"] == 0  # nothing starts it
+    mark = fact("Sniper's Mark", ["Spell"], {"base_skill_effect_duration": 8000}, group=6, cast_time=0.5)
+    crits = [rows[0], {**FILLER_ROW, "crit_chance": 50}]
+    alone, both = solve([main, FILLER, mark], crits)["main_skill_dps"], solve([main, FILLER, mark, blood], crits)["main_skill_dps"]
+    assert 0 < alone < both < 3 * alone
+
+
 def test_power_leylines_siphon_elements_and_blood_rage_are_sources():
     power = fact("Spender", ["Attack", "Damage"], {"active_skill_requires_X_power_charges": 1}, main=True)
     lines = fact("Power Leylines", ["Persistent"], {"skill_leylines_lifetime_ms": 800, "skill_leylines_respawn_time_ms": 6000}, group=5)
@@ -399,9 +575,10 @@ def test_power_leylines_siphon_elements_and_blood_rage_are_sources():
     siphon = fact("Siphon Elements", ["Persistent", "GeneratesInfusion"], {"infusion_remnants_%_chance_to_spawn_lightning_infusion_on_shocking_an_enemy": 5}, group=5)
     got = solve([comet, siphon], [row(10_000, 1, shock_chance=40), row(30_000, 1, stat_set=2)])
     assert limit(got, "Lightning-Infused")["value"] == pytest.approx(1 * 0.4 * 0.05)
-    frenzy = fact("Spender", ["Attack", "Damage", "Melee"], {"active_skill_requires_X_frenzy_charges": 1}, main=True, supports=[("Rage", {"gain_x_rage_on_melee_hit": 2})])
+    frenzy = fact("Spender", ["Attack", "Damage", "Melee"], {"active_skill_requires_X_frenzy_charges": 1}, main=True)
+    angry = fact("Mace Strike", ["Attack", "Damage", "Melee"], group=2, supports=[("Rage", {"gain_x_rage_on_melee_hit": 2})])
     blood = fact("Blood Rage", ["Spell"], {"blood_rage_surpassing_chance_%_to_gain_frenzy_charge_per_rage_consumed": 5}, group=5, cast_time=0.0)
-    assert limit(solve([frenzy, blood], [row(10_000, 2)]), "Frenzy")["value"] == pytest.approx(2 * 2 * 0.05)
+    assert limit(solve([frenzy, angry, blood], [row(10_000, 2), FILLER_ROW]), "Frenzy")["value"] == pytest.approx(2 * 2 * 0.05)
 
 
 def test_a_missing_source_is_worded_as_not_found_and_widens_the_range():
@@ -960,6 +1137,133 @@ def test_no_damage_on_a_boss_is_never_a_good_grade():
 
 
 # -- live PoB2 -------------------------------------------------------------------------------------------------------
+def split(result):
+    return result["split"]
+
+
+def test_the_main_skill_stands_apart_from_what_the_rest_of_the_build_deals():
+    stats = {"living_bomb_base_number_of_bombs_allowed": 1, "living_bomb_damage_threshold_%_of_ailment_threshold": 200, "base_skill_effect_duration": 15_000}
+    got = solve([fact("Living Bomb", ["Spell", "Damage"], stats, main=True), FILLER], [row(60_000, 2, name="Living Bomb"), {**FILLER_ROW, "combined_dps": 4000}])
+    # What sets the bomb off sets its pace; it does not get credit for the bomb's damage, nor the bomb for the filler's.
+    assert split(got) == {"Living Bomb": pytest.approx(30_000 / 5.5, abs=0.1), "Mace Strike": pytest.approx(4000 * 5 / 5.5, abs=0.1)}
+    assert next(iter(split(got))) == "Living Bomb" and got["main_skill_dps"] == split(got)["Living Bomb"]
+    assert sum(split(got).values()) == pytest.approx(got["reachable_boss_dps"], abs=0.2)
+    low, high = got["main_skill_range"]
+    assert low <= got["main_skill_dps"] <= high
+
+
+def test_a_bomb_is_not_a_filler_to_cast_without_a_pause():
+    bomb = fact("Living Bomb", ["Spell", "Damage"], {"living_bomb_base_number_of_bombs_allowed": 1, "living_bomb_damage_threshold_%_of_ailment_threshold": 200}, group=2, cast_time=0.5)
+    flame = fact("Incinerate", ["Spell", "Damage"], {"flame_blast_fuel_gained_ms_per_mana_spent": 1}, main=True)
+    got = solve([flame, bomb], [row(10_000, 2, name="Incinerate"), row(100_000, 2, group=2, name="Living Bomb")])
+    assert split(got).get("Living Bomb", 0) < 50_000 / 2  # 20,000 damage at 10,000 DPS + 0.5 s: one bomb of 50,000 per 2.5 s at most
+
+
+def _demon(life, regen=0, spent=0):
+    form = fact("Demon Form", ["Buff"], {"demon_form_life_loss_per_minute_per_stack": 600, "demon_form_spell_damage_+%_final_per_stack": 10}, group=3, cooldown=15, cast_time=0)
+    fire = fact("Fireball", ["Spell", "Damage"], main=True)
+    human = row(10_000, 2, name="Fireball", changed={"inDemonForm": False}, life=life, life_regen=regen, life_spent=spent)
+    return solve([fire, form], [row(20_000, 2, name="Fireball"), human])
+
+
+def test_a_form_that_burns_life_is_not_always_on():
+    got = _demon(551)
+    # 10 Life a second for each Demonflame: 10 + 20 + ... + 100 = 550 Life last 10 s. Damage ramps from 110% to 200%, so 155 / 200 of what PoB2 shows.
+    up = 10 / 25
+    assert got["main_skill_dps"] == pytest.approx(20_000 * (up * 1.55 / 2 + (1 - up) * 0.5), abs=0.1)
+    assert "runs out" in limit(got, "Demon Form")["factor"]
+    assert _demon(551, regen=1000)["main_skill_dps"] == 20_000  # regeneration that outpaces the loss keeps it on
+    assert _demon(551, spent=40)["main_skill_dps"] < got["main_skill_dps"]  # Life spent on casting comes out of the same pool
+
+
+def test_a_mark_that_needs_critical_hits_gives_charges_only_as_often_as_they_come():
+    mark = fact("Sniper's Mark", ["Mark"], {"base_skill_effect_duration": 8000}, group=3, cooldown=6, cast_time=0.5)
+    strike = fact("Eviscerate", ["Attack", "Damage"], {"active_skill_requires_X_frenzy_charges": 3}, main=True)
+    def rate(crit):
+        got = solve([strike, FILLER, mark], [row(50_000, 1, name="Eviscerate", crit_chance=crit), {**FILLER_ROW, "crit_chance": crit}])
+        return got["main_skill_dps"]
+    assert 0 < rate(5) < rate(50)
+    assert rate(100) <= 50_000 / (3 * 6) * 1.01  # never faster than one Mark per cooldown
+
+
+def test_a_recast_grows_one_shard_that_lands_once():
+    shard = fact("Shard of Winter", ["Spell", "Damage"], {"winter_fusillade_maximum_number_of_stages": 10, "base_skill_effect_duration": 1500}, main=True)
+    got = solve([shard], [row(12_000, 5, name="Shard of Winter", duration=1.5)])
+    assert got["main_skill_dps"] == pytest.approx(2400 / 1.7, abs=0.1)  # 0.2 s cast + 1.5 s until it launches
+
+
+@pytest.mark.parametrize("skill, known", [
+    ({"id": "MeleeAtAnimationSpeed", "name": "Basic Attack", "cast_time": 1}, True),
+    ({"id": "SlamOnCooldown", "name": "Slam", "cast_time": 1, "cooldown": 8}, True),
+    ({"id": "GSSonicImpact", "name": "Sonic Projectile", "cast_time": 2}, False),
+    ({"id": "BeastSlam", "name": "Pillar Slam", "cast_time": 1}, False),
+    ({"id": "FireBolt", "name": "Fire Bolt", "cast_time": 1.4}, True),
+])
+def test_how_often_a_monster_uses_a_skill_is_known_only_from_the_data(skill, known):
+    assert rd.rate_known(skill, [{"id": "MeleeAtAnimationSpeed", "name": "Basic Attack", "cast_time": 1}, skill]) is known
+
+
+def _minion_build(name, main_stats, minion_dps, rest, *others, rows=(), **extra):
+    facts = [fact(name, ["Minion"], main_stats, main=True, minion=name, count=1, **extra), *others]
+    data = {"facts": facts, "rows": [row(minion_dps, 1, name=name, minion_dps=minion_dps, **({"minion_speed": 2.0})), *rows], "lines": [], "enemy": {"boss": "Pinnacle"}, "charges": {}}
+    breakdown = [{"name": "Skeletal Sniper", "dps": rest, "count": 1}] if rest else []
+    return rd.model(data, {"offense": {"combined_dps": minion_dps + rest, "main_skill_name": name, "full_dps": rest, "full_dps_breakdown": breakdown, "minion": {"dps_each": minion_dps, "count": 1}}})
+
+
+def test_a_monster_skill_without_a_known_rate_is_a_range_from_its_basic_attack():
+    every = [{"index": 1, "id": "MeleeAtAnimationSpeed", "name": "Basic Attack", "cast_time": 1}, {"index": 2, "id": "GSBoom", "name": "Boom", "cast_time": 1}]
+    basic = row(4000, 1, name="Spectre: Owl", minion_dps=4000, changed={"minion_skill": 1})
+    got = _minion_build("Spectre: Owl", {}, 10_000, 0, rows=[basic], minion_skills=every, minion_skill=2)
+    assert got["main_skill_dps"] == pytest.approx(4000 * 0.85) and got["main_skill_range"][1] == pytest.approx(10_000, rel=0.2)
+    assert "no known rate" in limit(got, "Boom")["factor"]
+
+
+def test_a_djinn_strikes_only_when_the_player_uses_a_damaging_skill():
+    stats = {"active_skill_tracks_number_of_damaging_skills_recently_for_minions": 1}
+    idle = _minion_build("Ruzhan", stats, 8000, 5000)
+    assert idle["main_skill_dps"] == 0 and "damaging Skill" in idle["needs"] and idle["reachable_boss_dps"] > 0
+    fed = _minion_build("Ruzhan", stats, 8000, 0, FILLER, rows=[FILLER_ROW])
+    assert fed["main_skill_dps"] == pytest.approx(8000 * 0.85) and split(fed)["Mace Strike"] == 1000
+
+
+def test_beside_a_lone_granted_minion_your_own_skill_counts_less_the_time_for_curses():
+    curse = fact("Despair", ["Spell", "AppliesCurse"], {"base_skill_effect_duration": 6000}, group=4, cast_time=0.7)
+    alone = _minion_build("Kelari", {}, 8000, 0, FILLER, rows=[FILLER_ROW], source="Tree:1")
+    assert split(alone) == {"Kelari": pytest.approx(8000 * 0.85), "Mace Strike": 1000}
+    cursed = _minion_build("Kelari", {}, 8000, 0, FILLER, curse, rows=[FILLER_ROW], source="Tree:1")
+    assert split(cursed)["Kelari"] == split(alone)["Kelari"] and 800 < split(cursed)["Mace Strike"] < 990
+    djinn = _minion_build("Ruzhan", {"active_skill_tracks_number_of_damaging_skills_recently_for_minions": 1}, 8000, 0, FILLER, curse, rows=[FILLER_ROW])
+    assert split(djinn)["Mace Strike"] == split(cursed)["Mace Strike"]
+    army = _minion_build("Skeletal Brute", {}, 8000, 0, FILLER, rows=[FILLER_ROW])
+    assert "Mace Strike" not in split(army)
+
+
+def test_totems_that_wait_for_your_shots_need_a_projectile_attack():
+    line = "Totems only use Skills when you fire an Attack Projectile"
+    totem = fact("Ballista Bolt", ["Attack", "Damage", "Projectile", "SummonsTotem"], main=True)
+    alone = solve([totem, FILLER], [row(3000, 2, name="Ballista Bolt", totem_limit=1), FILLER_ROW], lines=[line])
+    assert alone["main_skill_dps"] == 0 and "Projectile" in alone["needs"]
+    shot = fact("Crossbow Shot", ["Attack", "Damage", "Projectile"], group=2)
+    fed = solve([totem, shot], [row(3000, 2, name="Ballista Bolt", totem_limit=1), row(5000, 1, group=2, name="Crossbow Shot")], lines=[line])
+    assert 0 < fed["main_skill_dps"] <= 1500  # one shot a second lets half of the totem's two attacks a second happen
+
+
+def test_dodging_fills_a_trigger_only_while_rolling():
+    storm = fact("Comet", ["Spell", "Damage"], main=True, triggered=True)
+    gem = fact("Cast on Dodge", ["Meta", "Triggers", "GeneratesEnergy"], skill=2)
+    got = solve([storm, gem], [row(10_000, 0.2, name="Comet", trigger_rate=0.2, roll_time=0.5)])
+    assert got["main_skill_dps"] == pytest.approx(10_000 * 0.2 * 0.5) and got["confidence"] == "estimated"
+
+
+def test_a_trigger_pob2_does_not_rate_is_an_estimate_and_never_the_unlimited_number():
+    slam = fact("Furious Slam", ["Attack", "Damage"], main=True, triggered=True)
+    base = dict(name="Furious Slam", trigger_estimated=True, trigger_by="Feral Invocation", trigger_assumes="every hit gives Energy")
+    got = solve([slam, FILLER], [row(500, 0.05, trigger_rate=0.05, **base), FILLER_ROW])
+    assert got["main_skill_dps"] == pytest.approx(500 * 0.9) and got["confidence"] == "estimated" and "press it" in got["loop"]
+    dead = solve([slam, FILLER], [row(500, 0.05, trigger_rate=0.05, trigger_needs_kills=True, **base), FILLER_ROW])
+    assert dead["main_skill_dps"] == 0 and dead["needs"] == "kills"
+
+
 @pytest.fixture(scope="module")
 def pob():
     client = PoB2Client()

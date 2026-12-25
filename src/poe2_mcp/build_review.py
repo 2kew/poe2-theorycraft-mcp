@@ -57,6 +57,8 @@ def _identity(stats: dict) -> tuple:
 def _ordinary(client, work, stats):
     curses = measure_curses(client, work, stats)
     setup = measure_setup(client, work, stats, curses)
+    if not curses.get("unverified") and setup.get("without_setup") is not None:
+        return setup["without_setup"]  # measured, even when one of the removed skills does nothing to this enemy
     if setup.get("unverified") or curses.get("unverified"):
         raise ValueError("Could not isolate the ordinary boss hit")
     return setup.get("without_setup", curses.get("without_curses", stats["offense"].get("combined_dps")))
