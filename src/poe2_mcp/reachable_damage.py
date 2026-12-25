@@ -693,6 +693,19 @@ class _Case:
     def busy(self) -> float:
         return min(0.9, sum(share for share, _, _ in self.pressed.values()))
 
+    def press_setup(self) -> None:
+        """Curses, marks and offerings, each as often as it runs out."""
+        for fact in self.buttons:
+            types = set(fact.get("types") or [])
+            if fact.get("is_main") or types & {"Persistent", "Aura"} or self.stats.get("hexblast_maximum_number_of_explosions") and "AppliesCurse" in types:
+                continue
+            if types & {"AppliesCurse", "Offering", "Mark"} and (life := self.seconds(fact)):
+                self.press(fact, 1 / life)
+
+    def note_busy(self) -> None:
+        self.note("limit", "time spent on other buttons", self.busy, "curses, marks, offerings and charge or infusion skills of this build",
+                  " + ".join(f"{name} {share:.0%}" for share, name, _ in self.pressed.values()) + f": x {1 - self.busy:.2f}")
+
     def none(self, why: str) -> bool:
         """The build may well work, but nothing in the game data says how often: give no number rather than a wrong one."""
         self.no_answer, self.dps = why, 0.0
@@ -998,6 +1011,17 @@ def _army(c: _Case, dps: float) -> _Dealt:
     return _Dealt({name: dps * size / total * shares[name] for name, size in sizes.items()} if total else {"the other minions": dps * up})
 
 
+def _beside(c: _Case) -> _Dealt:
+    """The skill the player uses all the time next to a minion that fights alone, less the time for curses and other buttons. Nothing
+    when the Full DPS list, and with it the rest of the army, has it already."""
+    if not c.fill or _fact_of(c, c.fill).get("in_full_dps"):
+        return _Dealt({})
+    c.press_setup()
+    if c.busy > 0.005:
+        c.note_busy()
+    return _Dealt({}) + c.fill_dps * (1 - c.busy)
+
+
 def _raging_or_djinn(c: _Case, own: float, rest: _Dealt) -> bool | None:
     """Minions that only appear or strike when the player uses a skill of their own."""
     row = c.rows.get(1) or {}
@@ -1011,7 +1035,7 @@ def _raging_or_djinn(c: _Case, own: float, rest: _Dealt) -> bool | None:
         up = c.guess("minions_hitting")
         c.note("limit", "strikes only when you use a damaging Skill", share, f"{c.name} emerges to strike whenever you use a damaging Skill",
                f"min(1, {presses:.2f} uses of {c.fill['name']} per second / {pace:.2f} strikes per second) = {share:.2f}; {own:,.0f} x {share:.2f} x {up:.2f}")
-        c.dps = own * share * up + rest + (0.0 if _fact_of(c, c.fill).get("in_full_dps") else c.fill_dps)
+        c.dps = own * share * up + rest + _beside(c)
         c.loop = f"Keep using {c.fill_name}: {c.name} strikes each time you do."
         return True
     if c.stats.get("base_number_of_raging_spirits_allowed") and not any({"Fire", "Spell"} <= set(f.get("types") or []) and not f.get("is_main") and "Damage" in (f.get("types") or []) for f in c.buttons):
@@ -1076,6 +1100,10 @@ def _minions(c: _Case) -> bool:
     c.note("limit", "time minions really hit", up, "minions walk, die and revive", f"{one * count:,.0f} x {up:.2f}")
     c.dps = one * count * up + rest
     c.loop = "The minions fight by themselves. Keep curses and offerings up."
+    # A passive grants a single minion, never an army: the player's hands are free for a skill of their own all the time.
+    if str(c.main.get("source") or "").startswith("Tree") and c.fill and not _fact_of(c, c.fill).get("source") and (own := _beside(c)):
+        c.dps += own
+        c.loop = f"{c.name} fights by itself. Use {c.fill_name} all the time."
     return True
 
 
@@ -1983,18 +2011,12 @@ def _stances(c: _Case, row: dict, total: float, spin: dict[str, dict], waves: li
 def _shared(c: _Case) -> None:
     """Effects that sit on top of any loop: setup buttons, shock, Corrupted Blood and Impale."""
     row = c.base_row()
-    for fact in c.buttons:
-        types = set(fact.get("types") or [])
-        if fact.get("is_main") or types & {"Persistent", "Aura"} or c.stats.get("hexblast_maximum_number_of_explosions") and "AppliesCurse" in types:
-            continue
-        if types & {"AppliesCurse", "Offering", "Mark"} and (life := c.seconds(fact)):
-            c.press(fact, 1 / life)
+    c.press_setup()
     if c.busy > 0.005 and not c.off.get("minion"):
         also = [f"{name} about every {1 / per_s:.0f} s" if per_s < 0.7 else f"{name} about {per_s:.1f} times per second" for _, name, per_s in c.pressed.values() if name not in c.loop]
         if also:
             c.loop += f" Fit in {', '.join(also[:-1]) + ' and ' + also[-1] if len(also) > 1 else also[0]}."
-        c.note("limit", "time spent on other buttons", c.busy, "curses, marks, offerings and charge or infusion skills of this build",
-               " + ".join(f"{name} {share:.0%}" for share, name, _ in c.pressed.values()) + f": x {1 - c.busy:.2f}")
+        c.note_busy()
         c.dps *= 1 - c.busy
     c.dps += c.fixed
     if not row or not c.own:

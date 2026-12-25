@@ -1146,6 +1146,18 @@ def test_a_djinn_strikes_only_when_the_player_uses_a_damaging_skill():
     assert fed["main_skill_dps"] == pytest.approx(8000 * 0.85) and split(fed)["Mace Strike"] == 1000
 
 
+def test_beside_a_lone_granted_minion_your_own_skill_counts_less_the_time_for_curses():
+    curse = fact("Despair", ["Spell", "AppliesCurse"], {"base_skill_effect_duration": 6000}, group=4, cast_time=0.7)
+    alone = _minion_build("Kelari", {}, 8000, 0, FILLER, rows=[FILLER_ROW], source="Tree:1")
+    assert split(alone) == {"Kelari": pytest.approx(8000 * 0.85), "Mace Strike": 1000}
+    cursed = _minion_build("Kelari", {}, 8000, 0, FILLER, curse, rows=[FILLER_ROW], source="Tree:1")
+    assert split(cursed)["Kelari"] == split(alone)["Kelari"] and 800 < split(cursed)["Mace Strike"] < 990
+    djinn = _minion_build("Ruzhan", {"active_skill_tracks_number_of_damaging_skills_recently_for_minions": 1}, 8000, 0, FILLER, curse, rows=[FILLER_ROW])
+    assert split(djinn)["Mace Strike"] == split(cursed)["Mace Strike"]
+    army = _minion_build("Skeletal Brute", {}, 8000, 0, FILLER, rows=[FILLER_ROW])
+    assert "Mace Strike" not in split(army)
+
+
 def test_totems_that_wait_for_your_shots_need_a_projectile_attack():
     line = "Totems only use Skills when you fire an Attack Projectile"
     totem = fact("Ballista Bolt", ["Attack", "Damage", "Projectile", "SummonsTotem"], main=True)
