@@ -11,10 +11,11 @@ def test_patch_info_reports_freshness_block() -> None:
     info = server.get_patch_info()
     assert "freshness" in info
     fresh = info["freshness"]
-    assert fresh["status"] == "fresh"
+    # "client_updated" only says that the game on this computer is newer than the last snapshot of its files.
+    assert fresh["status"] in ("fresh", "client_updated")
     assert fresh["db_matches_pob2_head"] is True
     assert fresh["datamine_overlay_active"] is True
-    assert fresh["warnings"] == []
+    assert bool(fresh["warnings"]) == (fresh["status"] == "client_updated")
     assert info["counts"].get("anoint_recipes", 0) > 500
     avail = info["counts"].get("gems_by_availability", {})
     assert avail.get("craftable", 0) > 500

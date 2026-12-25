@@ -1035,9 +1035,36 @@ local function _tc_skill_display_name(act)
 	return name
 end
 
+-- An ascendancy passive that offers a choice, in a build that does not say which option was taken.
+local function _tc_choice_open(spec, node)
+	return node.isMultipleChoiceVariant and not node.isQuestReward and not (spec.hashOverrides or {})[node.id]
+end
+
+-- PoB2 reads such a passive from the text it shows, which lists every option, so it would count them all. Only what the
+-- passive gives with any option counts. And a passive can say that the skill it grants has no base Reservation.
+local function _tc_install_choice_fix()
+	local calcs = build and build.calcsTab and build.calcsTab.calcs
+	if not calcs or not calcs.buildModListForNode or calcs.buildModListForNode == calcs._tc_node_wrap then return end
+	local build_node = calcs.buildModListForNode
+	calcs._tc_node_wrap = function(env, node, ...)
+		if _tc_choice_open(build.spec, node) then node.modList = (build.spec.tree.nodes[node.id] or node).modList end
+		local list = build_node(env, node, ...)
+		if node.grantedSkills and node.grantedSkills[1] then
+			for _, line in ipairs(node.sd or {}) do
+				if line:lower():find("no base reservation", 1, true) then
+					for _, skill in ipairs(node.grantedSkills) do skill.noReservation = true end
+				end
+			end
+		end
+		return list
+	end
+	calcs.buildModListForNode = calcs._tc_node_wrap
+end
+
 local function _tc_flush()
 	if not build then return end
 	_tc_install_full_dps_fix()
+	_tc_install_choice_fix()
 	_tc_select_main_weapon_set()
 	build.modFlag = true
 	build.buildFlag = true
@@ -1742,10 +1769,22 @@ local function _tc_collect_stats_table()
 		end
 	end
 
-	if build.tcQuestNote then table.insert(warnings, build.tcQuestNote) end
+	-- What the build itself does not say. These stay until it does (quest_rewards.build_warnings leaves them out).
+	local quest_note, choice_notes = _tc_quest_note(), {}
+	if quest_note then table.insert(warnings, quest_note) end
+	for id, node in pairs(spec.allocNodes or {}) do
+		if _tc_choice_open(spec, node) then
+			local whole = spec.tree.nodes[id]
+			table.insert(choice_notes, string.format("%s (%d) lets the character choose one of: %s. This build does not say which, so none of them is counted. Set the option the character took.",
+				whole.dn, id, table.concat(_tc_choice_labels(whole), ", ")))
+		end
+	end
+	table.sort(choice_notes)
+	for _, note in ipairs(choice_notes) do table.insert(warnings, note) end
 
 	return {
-		quest_note = build.tcQuestNote,
+		quest_note = quest_note,
+		choice_notes = #choice_notes > 0 and choice_notes or nil,
 		character = {
 			name = build.buildName or "Unnamed build",
 			level = build.characterLevel or 1,
@@ -1892,7 +1931,11 @@ local function _tc_forget_failed_load()
 end
 
 local TC_QUEST_BY_KEY = {}
-for _, quest in ipairs(TC_QUEST_REWARDS) do TC_QUEST_BY_KEY[quest.key] = quest end
+TC_QUEST_BY_NODE = {}  -- the fixed ones
+for _, quest in ipairs(TC_QUEST_REWARDS) do
+	TC_QUEST_BY_KEY[quest.key] = quest
+	if quest.node and not quest.options then TC_QUEST_BY_NODE[quest.node] = quest end
+end
 
 -- The rewards a build has when only the old config inputs say so (see quest_rewards.py): the fixed ones unless switched
 -- off, and the options that were picked. `reach` leaves out rewards from areas above that level.
@@ -1914,7 +1957,7 @@ function _tc_set_inputs(config)
 		if quest and quest.node then
 			if v == nil and not quest.options then v = true end
 			if TC_SetQuest(build.spec, quest, v) then
-				if not quest.options then build.tcQuestNote = nil end  -- the fixed rewards are now what the caller says
+				_tc_quest_decided(quest.node)
 			elseif v and v ~= "None" then
 				table.insert(missing, quest.label)
 			end
@@ -1931,6 +1974,64 @@ end
 -- A character is taken to have done the quests of areas at least this many levels below it. When the file's own numbers
 -- count a reward, only areas this many levels above the character rule it out.
 local TC_QUEST_DONE_BELOW, TC_QUEST_REACH_ABOVE = 3, 6
+-- From this level a character has passed every quest, so a file that marks them all as not done is a website's default.
+local TC_QUEST_ALL_DONE = 65
+
+-- How an import counted the fixed rewards. build.tcQuest holds the kind, the Spirit numbers at that time and the nodes
+-- of the rewards someone has set since; the note about it is written from the build as it is now.
+local TC_QUEST_ORIGIN = {
+	none = "The imported file was saved without the campaign quest rewards",
+	all = "The imported file does not list the campaign quest rewards, but its saved numbers count every fixed one",
+	part = "The imported file does not list the campaign quest rewards, but its saved Spirit fits the ones its level can have",
+	unclear = "It is not clear whether the imported file counted the fixed campaign quest rewards. The closer total was kept",
+	unsaid = "The imported file does not say which campaign quest rewards the character has",
+	off = "The imported file marks every fixed campaign quest reward as not done",
+	other = "The imported file has campaign quest rewards in another of its passive trees, but none in this one",
+}
+
+function _tc_quest_decided(id)
+	if build.tcQuest and TC_QUEST_BY_NODE[tonumber(id)] then build.tcQuest.set[tonumber(id)] = true end
+end
+
+function _tc_quest_note()
+	local spec, from = build.spec, build.tcQuest
+	if not (spec.nodes[TC_QUEST_REWARDS[1].node] or {}).isQuestReward then
+		return "This build uses the older passive tree " .. tostring(spec.treeVersion) .. ", where PoB2 has no campaign quest rewards, so their Spirit, resistances and life are not counted."
+	end
+	if not from then return nil end
+	local level = _tc_num(build.characterLevel, 1)
+	local fixed, undecided, on, due, later, early = 0, 0, {}, {}, {}, {}
+	for _, quest in ipairs(TC_QUEST_REWARDS) do
+		if quest.node and not quest.options then
+			fixed = fixed + 1
+			local counted, name = spec.allocNodes[quest.node] and true or false, quest.label .. ": " .. quest.stat
+			if counted then table.insert(on, name) end
+			if not from.set[quest.node] then
+				undecided = undecided + 1
+				if counted and quest.level > level + TC_QUEST_REACH_ABOVE then
+					table.insert(early, name)
+				elseif not counted then
+					table.insert(level >= quest.level + TC_QUEST_DONE_BELOW and due or later, name)
+				end
+			end
+		end
+	end
+	local missing = from.kind == "none" or from.kind == "off" or from.kind == "other"
+	if undecided == 0 or (missing and #due + #early == 0) or (from.kind == "off" and level < TC_QUEST_ALL_DONE) then return nil end
+	local out = { TC_QUEST_ORIGIN[from.kind] }
+	if from.with then
+		out[1] = out[1] .. string.format(": Spirit was %d with them and %d without, and the file was saved with %s", from.with, from.without, from.saved and string.format("%d", from.saved) or "no Spirit value")
+	end
+	table.insert(out, "Counted now: " .. (#on == fixed and "every fixed reward" or #on == 0 and "none of the fixed rewards" or table.concat(on, "; ")))
+	if #due > 0 then
+		table.insert(out, string.format("A level %d character has normally done %s, so its Spirit, life and resistances read low here. If it has, switch the rewards on",
+			level, #due == fixed and "all of these quests" or "these too: " .. table.concat(due, "; ")))
+	end
+	if #later > 0 and not missing then table.insert(out, string.format("Not counted at level %d, because their areas come later: %s", level, table.concat(later, "; "))) end
+	if #early > 0 then table.insert(out, string.format("A level %d character cannot have these yet: %s", level, table.concat(early, "; "))) end
+	if #due == 0 and not missing then table.insert(out, "Compare maximum Spirit with the game") end
+	return table.concat(out, ". ") .. "."
+end
 
 local function _tc_saved_number(xml_text, name)
 	for tag in tostring(xml_text or ""):gmatch("<PlayerStat%s[^>]*>") do
@@ -1949,104 +2050,89 @@ end
 -- Until 0.27 PoB2 held the quest rewards as config inputs. It counted every fixed one at any level and saved only those
 -- switched off; an option was saved when picked. Since 0.28 a reward counts when its node is in the tree, and leftover
 -- inputs do nothing. So a file without such nodes counted either what its inputs say or nothing, and its saved Spirit
--- (or Life) tells which. Allocate the nodes to match. Returns what the player should know, or nil.
-local function _tc_load_quests(xml_text)
+-- (or Life) tells which. Allocate the nodes to match. Returns what _tc_quest_note needs, or nil when the file is clear.
+local function _tc_load_quests(xml_text, pasted)
 	local inputs = build.configTab.input
 	local level = _tc_num(build.characterLevel, 1)
-	local told, picked, any_on = false, false, false
-	local has_nodes, open, active, note = false, {}, false, nil
+	local told, picked, any_on, all_off = false, false, false, true
+	local has_nodes, open, active, from = false, {}, false, nil
 	for _, quest in ipairs(TC_QUEST_REWARDS) do
 		local value = inputs[quest.key]
 		-- Only a fixed reward says something about the others: an option is saved whether or not they count.
 		if value ~= nil and not quest.options then told = true end
+		if value ~= false and not quest.options then all_off = false end
 		if value and value ~= "None" then picked = true end
 		if picked or (value == nil and not quest.options) then any_on = true end  -- a fixed reward the file leaves out was on
 	end
 	for _, spec in ipairs(build.treeTab.specList or {}) do
-		if not (spec.nodes[TC_QUEST_REWARDS[1].node] or {}).isQuestReward then
-			if spec == build.spec then
-				note = "This build uses the older passive tree " .. tostring(spec.treeVersion) .. ", where PoB2 has no campaign quest rewards, so their Spirit, resistances and life are not counted."
+		if (spec.nodes[TC_QUEST_REWARDS[1].node] or {}).isQuestReward then
+			if TC_HasQuestNodes(spec) then
+				has_nodes = true
+			else
+				table.insert(open, spec)
+				active = active or spec == build.spec
 			end
-		elseif TC_HasQuestNodes(spec) then
-			has_nodes = true
-		else
-			table.insert(open, spec)
-			active = active or spec == build.spec
 		end
 	end
-	local function set(from, reach)
+	local function set(values, reach)
 		for _, spec in ipairs(open) do
-			_tc_default_quests(spec, from, reach)
+			_tc_default_quests(spec, values, reach)
 			spec:BuildAllDependsAndPaths()
 		end
 	end
-	local function measure()
+	local function measure(values, reach)
+		set(values, reach)
 		build.configTab:BuildModList()
 		_tc_flush()
 		local out = build.calcsTab and build.calcsTab.mainOutput or {}
 		return { spirit = _tc_num(out.Spirit), life = _tc_num(out.Life) }
 	end
-	local none = function() set({}, 0) end
-	local assumed = function() set(inputs, not told and level - TC_QUEST_DONE_BELOW or nil) end
+	local none, done, reachable = 0, level - TC_QUEST_DONE_BELOW, level + TC_QUEST_REACH_ABOVE
 
 	if has_nodes then
 		-- Saved by 0.28, which counts nothing for these trees.
-		none()
+		set({}, none)
 		if active and any_on then
-			note = "This build has campaign quest rewards in another of its passive trees, but none in this one, so none are counted here, as in the file. Check that this is the tree the character uses."
+			from = { kind = "other" }
 			inputs = {}
 		end
 	elseif #open > 0 and not active then
-		assumed()
+		set(inputs, not told and done or nil)
 	elseif active and any_on then
 		local saved_spirit, saved_life = _tc_saved_number(xml_text, "Spirit"), _tc_saved_number(xml_text, "Life")
-		local with, without, verdict, unsure
+		local with, without, verdict, kind, reach
 		if saved_spirit or saved_life then
-			none()
-			without = measure()
-			set(inputs)
-			with = measure()
+			without, with = measure({}, none), measure(inputs)
 			verdict = _tc_quest_match(saved_spirit, with.spirit, without.spirit, 2)
 				or _tc_quest_match(saved_life, with.life, without.life, math.max(2, 0.004 * _tc_num(saved_life)))
 			if not verdict and not told and saved_spirit and with.spirit ~= without.spirit then
-				unsure = true
-				verdict = math.abs(with.spirit - saved_spirit) <= math.abs(without.spirit - saved_spirit) and "file" or "none"
+				for _, try in ipairs({ reachable, done }) do
+					if kind ~= "part" and math.abs(measure(inputs, try).spirit - saved_spirit) <= 2 then verdict, kind, reach = "file", "part", try end
+				end
+				if not verdict then
+					verdict = math.abs(with.spirit - saved_spirit) <= math.abs(without.spirit - saved_spirit) and "file" or "none"
+					kind = "unclear"
+				end
 			end
 		end
-		local numbers = with and string.format("Spirit is %d with them and %d without, and the file was saved with %s", with.spirit, without.spirit,
-			saved_spirit and string.format("%d", saved_spirit) or "no Spirit value")
 		if verdict == "none" then
-			none()
+			set({}, none)
 			inputs = {}  -- its options were not counted either
-			if unsure then
-				note = "It is not clear whether this file counted the fixed campaign quest rewards: " .. numbers .. ". The closer total is kept, so none are counted here. Compare maximum Spirit with the game."
-			else
-				note = "This file was saved without the campaign quest rewards" .. (picked and ", although it names some" or "") .. ": " .. numbers
-					.. ". None are counted here either. If the character has done those quests, its real Spirit, life and resistances are higher: switch the rewards on."
-			end
+			from = { kind = kind or "none" }
 		elseif told then
 			set(inputs)
 		elseif verdict == "file" then
-			local early = {}
-			for _, quest in ipairs(TC_QUEST_REWARDS) do
-				if quest.node and not quest.options and quest.level > level + TC_QUEST_REACH_ABOVE then table.insert(early, quest.label) end
-			end
-			set(inputs, level + TC_QUEST_REACH_ABOVE)
-			if unsure then
-				note = "It is not clear whether this file counted the fixed campaign quest rewards: " .. numbers .. ". The closer total is kept, so they are counted here. Compare maximum Spirit with the game."
-			else
-				note = "This file does not list the campaign quest rewards, but its saved numbers count every fixed one, so they are counted here: " .. numbers .. "."
-			end
-			if #early > 0 then
-				note = note .. string.format(" Left out, because a level %d character cannot have them yet: %s. The total here is lower than the file's for that reason.", level, table.concat(early, ", "))
-			end
+			set(inputs, reach or reachable)
+			from = { kind = kind or "all" }
 		else
-			assumed()
-			if TC_HasQuestNodes(build.spec) then
-				note = "This build does not say which campaign quest rewards the character has. The fixed ones its level can have are counted; check them."
-			end
+			set(inputs, done)
+			from = { kind = "unsaid" }
 		end
+		if from and with then from.with, from.without, from.saved = with.spirit, without.spirit, saved_spirit end
 	end
+	-- Only a pasted file: in a build of this server, rewards that are off were switched off here.
+	if pasted and active and all_off and not from then from = { kind = "off" } end
+	if from then from.set = {} end
 	if inputs ~= build.configTab.input then
 		for _, quest in ipairs(TC_QUEST_REWARDS) do build.configTab.input[quest.key] = nil end
 	end
@@ -2062,7 +2148,52 @@ local function _tc_load_quests(xml_text)
 		end
 	end
 	build.configTab:BuildModList()
-	return note
+	return from
+end
+
+-- A choice the file leaves open, although it holds the skill of exactly one option: either listed as granted by this
+-- passive, or a skill that only passives grant.
+local function _tc_load_choices(xml_text)
+	local spec, found = build.spec, {}
+	for id, node in pairs(spec.allocNodes) do
+		if _tc_choice_open(spec, node) then
+			local held, granted = {}, {}
+			for group in xml_text:gmatch('<Skill [^>]*source="Tree:' .. id .. '"[^>]*>(.-)</Skill>') do granted[#granted + 1] = group end
+			granted = table.concat(granted)
+			for _, option in ipairs(spec.tree.nodes[id].options) do
+				for _, mod in ipairs(option.modList or {}) do
+					local skill = mod.name == "ExtraSkill" and mod.value.skillId
+					local gem = skill and 'skillId="' .. skill .. '"'
+					if gem and (granted:find(gem, 1, true) or ((data.skills[skill] or {}).fromTree and xml_text:find(gem, 1, true))) then
+						held[#held + 1] = option.effectId
+					end
+				end
+			end
+			if #held == 1 then found[id] = held[1] end
+		end
+	end
+	if next(found) then
+		for id, effect in pairs(found) do spec:SwitchVariantNode(id, effect) end
+		spec:BuildAllDependsAndPaths()
+	end
+end
+
+-- The comment that keeps build.tcQuest: kind, three Spirit numbers ("-" for none) and the nodes that were set.
+local function _tc_quest_comment()
+	local from = build.tcQuest
+	if not from then return "" end
+	local ids = {}
+	for id in pairs(from.set) do ids[#ids + 1] = id end
+	table.sort(ids)
+	return string.format("<!-- tc-quest %s %s %s %s %s -->\n", from.kind, from.with or "-", from.without or "-", from.saved or "-", #ids > 0 and table.concat(ids, ",") or "-")
+end
+
+local function _tc_read_quest_comment(xml_text)
+	local kind, with, without, saved, ids = xml_text:match("<!%-%- tc%-quest (%l+) (%S+) (%S+) (%S+) (%S+) %-%->")
+	if not TC_QUEST_ORIGIN[kind or ""] then return nil end
+	local from = { kind = kind, with = tonumber(with), without = tonumber(without), saved = tonumber(saved), set = {} }
+	for id in ids:gmatch("%d+") do from.set[tonumber(id)] = true end
+	return from
 end
 
 function tc_new_build(payload_json)
@@ -2091,7 +2222,7 @@ function tc_new_build(payload_json)
 	if args.name and args.name ~= "" then
 		build.buildName = tostring(args.name)
 	end
-	build.tcQuestNote = nil
+	build.tcQuest = nil
 	_tc_default_quests(build.spec, {})
 	_tc_set_inputs(type(args.config) == "table" and args.config or {})
 	build.configTab:BuildModList()
@@ -2123,7 +2254,8 @@ local function _tc_keep_game_passives()
 	end
 end
 
-function tc_load_xml(xml_text, name)
+-- `pasted`: the file comes from the player, not from this server's own builds.
+function tc_load_xml(xml_text, name, pasted)
 	_tc_forget_failed_load()
 	local app = __mainObject__
 	_tc_keep_game_passives()
@@ -2172,10 +2304,12 @@ function tc_load_xml(xml_text, name)
 		app.promptMsg = nil
 		return _tc_err("PoB2 could not load this build: " .. msg)
 	end
-	-- The note stays on the build: tc_save_xml writes it into a comment, which the worker strips from pasted builds.
-	build.tcQuestNote = nil
-	local quest_note = _tc_load_quests(xml_text)
-	build.tcQuestNote = tostring(xml_text or ""):match("<!%-%- tc%-quest%-note (.-) %-%->") or quest_note
+	xml_text = tostring(xml_text or "")
+	_tc_load_choices(xml_text)
+	-- tc_save_xml writes what is known about the quest rewards into a comment, which the worker strips from pasted builds.
+	build.tcQuest = nil
+	local from = _tc_load_quests(xml_text, pasted)
+	build.tcQuest = _tc_read_quest_comment(xml_text) or from
 	_tc_flush()
 	return _tc_ok(_tc_collect_stats_table())
 end
@@ -2200,8 +2334,7 @@ function tc_save_xml()
 	if not xml_text then
 		return _tc_err("Failed to serialize build XML")
 	end
-	local keep = _tc_keep_comment()
-	if build.tcQuestNote then keep = keep .. "<!-- tc-quest-note " .. build.tcQuestNote:gsub("%-%-+", "-") .. " -->\n" end
+	local keep = _tc_keep_comment() .. _tc_quest_comment()
 	if keep ~= "" then
 		-- After the XML declaration, which has to come first.
 		local decl = xml_text:match("^<%?xml.-%?>\r?\n?") or ""
@@ -2235,7 +2368,7 @@ function tc_set_class(payload_json)
 end
 
 -- Passives such as Lessons in War or Brew Concoction let the player pick one of several options.
-local function _tc_choice_labels(node)
+function _tc_choice_labels(node)
 	local counts, labels = {}, {}
 	for _, option in ipairs(node.options) do
 		counts[option.dn] = (counts[option.dn] or 0) + 1
@@ -2312,6 +2445,7 @@ function tc_modify_passives(payload_json)
 	for _, id in ipairs(dealloc_ids) do
 		local nid = tonumber(id)
 		local node = nid and spec.nodes[nid]
+		_tc_quest_decided(id)
 		if spec.tcKeep and nid then spec.tcKeep[nid] = nil end  -- taken away on purpose: no longer kept unlinked
 		if node and node.alloc then
 			spec:DeallocNode(node)
@@ -2343,6 +2477,7 @@ function tc_modify_passives(payload_json)
 	for _, id in ipairs(alloc_ids) do
 		local nid = tonumber(id)
 		local node = nid and spec.nodes[nid]
+		_tc_quest_decided(id)
 		if node then
 			if not node.alloc then
 				spec:AllocNode(node)
@@ -3937,7 +4072,9 @@ function tc_skill_windows(payload_json)
 				end
 				local label = ge.statSets and ge.statSets[t.ss] and ge.statSets[t.ss].label
 				-- How the skill is used, so a caller can refuse what one timed use per press cannot describe.
-				local flags = (skill and skill.skillFlags) or {}
+				-- PoB2 keeps the flags on the skill's stat set, not on the skill.
+				local set_used = skill and skill.activeEffect and skill.activeEffect.statSet
+				local flags = (set_used and set_used.skillFlags) or {}
 				local types = (skill and skill.skillTypes) or {}
 				local sdata = (skill and skill.skillData) or {}
 				local bite

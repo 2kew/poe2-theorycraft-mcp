@@ -276,10 +276,10 @@ def plasma(pob: Any) -> Iterator[str]:
     pob.call("delete_session", build_id=bid)
 
 
-def test_live_plasma_round_counts_the_reload_and_claims_no_free_mana(pob: Any, plasma: str) -> None:
+def test_live_plasma_round_counts_the_reload_and_the_mana_of_each_shot(pob: Any, plasma: str) -> None:
     stats = pob.call("get_stats", build_id=plasma)["stats"]
     off = stats["offense"]
-    assert off["main_skill_name"] == "Plasma Blast" and off["mana_cost"] == 0
+    assert off["main_skill_name"] == "Plasma Blast" and off["mana_cost"] == 204  # since PoB2 0.28.1; older versions read 0
     assert off["speed"] < off["cast_rate"]  # PoB2's speed adds the reload, its cast rate does not
     steps = [{"skill": "Elemental Weakness", "uses": 1}, {"skill": "Galvanic Rounds", "uses": 2}, {"skill": "Plasma Blast", "uses": 5}]
     out = rotation_cost.estimate_rotation_cost(pob, plasma, steps, cycle_seconds=12)
@@ -290,11 +290,14 @@ def test_live_plasma_round_counts_the_reload_and_claims_no_free_mana(pob: Any, p
     assert blast["reload_s_per_use"] > 0 and "reload_s_per_use" not in curse
     assert blast["release_time"] == "unknown" and blast["seconds_basis"] == "unverified"
     assert curse["mana_per_use"] > 0 and "cost_unverified" not in curse
-    assert "Load skill" in blast["cost_unverified"] and "Load skill" in galvanic["cost_unverified"]
-    assert out["costs_unverified"] == ["Galvanic Rounds", "Plasma Blast"] and out["limited_by"] is None
-    assert out["burst_from_full_mana"]["one_round_paid"] is None and "not measured" in out["burst_from_full_mana"]["unknown_because"]
-    assert "lowest_mana" not in out["burst_from_full_mana"] and out["at_your_pace"]["mana_left_over"] is None
-    assert "mana positive" in out["warning"] and "lower bound" in out["at_your_pace"]["mana_unverified"]
+    assert blast["mana_per_use"] == 204 and galvanic["mana_per_use"] > 0
+    assert "costs_unverified" not in out and not {"cost_unverified"} & (set(blast) | set(galvanic))
+    assert out["mana_per_round"] == pytest.approx(sum(s["mana_per_use"] * s["uses"] for s in out["steps"]), abs=1)
+    # The mana is measured, but how long a charged shot takes is not, so no burst or limit is claimed.
+    assert out["limited_by"] is None and out["burst_from_full_mana"]["one_round_paid"] is None
+    assert "not verified" in out["burst_from_full_mana"]["unknown_because"] and "lowest_mana" not in out["burst_from_full_mana"]
+    assert out["at_your_pace"]["mana_short_per_round"] == pytest.approx(out["mana_per_round"] - 12 * out["mana_regen_per_s"], abs=1)
+    assert "not confirmed possible" in out["at_your_pace"]["pace_unverified"]
     after = pob.call("get_stats", build_id=plasma)["stats"]["offense"]
     assert (after["main_skill_name"], after["combined_dps"]) == (off["main_skill_name"], off["combined_dps"])
 
@@ -307,12 +310,12 @@ def test_live_crossbow_shot_is_timed_with_its_reload_and_stays_free(pob: Any, pl
     assert out["burst_from_full_mana"]["one_round_paid"] is True and out["at_your_pace"]["mana_left_over"] > 0
 
 
-def test_live_plasma_is_refused_by_the_simulator_for_its_charge_and_its_cost(pob: Any, plasma: str) -> None:
+def test_live_plasma_is_refused_by_the_simulator_for_its_charge_only(pob: Any, plasma: str) -> None:
     with pytest.raises(ValueError) as refused:
         ep.measure_profile(pob, plasma, enemy="Pinnacle")
     said = str(refused.value)
     assert said.startswith("Plasma Blast cannot be profiled as one timed use per press")
-    assert "charge each shot" in said and "Load skill" in said and "paying per second" not in said
+    assert "charge each shot" in said and "Load skill" not in said and "paying per second" not in said
 
 
 def test_live_fragmentation_rounds_pay_the_mana_pob2_measures(pob: Any) -> None:

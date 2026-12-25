@@ -74,7 +74,7 @@ def test_a_reward_pob2_dropped_is_explained() -> None:
 
 
 @pytest.mark.parametrize("words, one", [
-    ("bucklers", "Buckler"), ("Tower Shields", "Tower Shield"), ("quarterstaves", "Quarterstaff"), ("targes", "Targe"), ("crest shields", "Crest Shield"), ("daggers", "Dagger"),
+    ("bucklers", "Buckler"), ("Tower Shields", "Tower Shield"), ("quarterstaves", "Quarterstaff"), ("targes", "Targe"), ("crest shields", "Crest Shield"), ("daggers", "Dagger"), ("foci", "Focus"), ("focuses", "Focus"),
 ])
 def test_plural_words_find_the_items(conn, words: str, one: str) -> None:
     for found in (db.search_uniques(conn, slot=words, limit=50), server.search_uniques(slot=words, limit=50)):
@@ -94,4 +94,5 @@ def test_the_lasting_quest_note_is_no_fault_of_the_build() -> None:
     note = "None are counted here."
     assert quest_rewards.build_warnings({"warnings": [note], "quest_note": note}) == []
     assert quest_rewards.build_warnings({"warnings": ["Unmet Strength: 1 / 2", note], "quest_note": note}) == ["Unmet Strength: 1 / 2"]
+    assert quest_rewards.build_warnings({"warnings": [note, "Open choice."], "choice_notes": ["Open choice."]}) == [note]
     assert quest_rewards.build_warnings({}) == []

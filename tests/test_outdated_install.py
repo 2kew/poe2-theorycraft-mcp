@@ -88,9 +88,20 @@ def test_an_old_index_next_to_the_right_checkout_is_reported(install) -> None:
 def test_a_slightly_older_checkout_is_outdated_unless_someone_chose_it(install) -> None:
     head = install(OLD_TIME)
     assert health.pob2_state(health.POB2_DIR)["state"] == "outdated" and health.setup_problems()
-    _git(health.POB2_DIR, "config", health.CHOSEN_KEY, head)
+    _git(health.POB2_DIR, "config", health.CHOSEN_KEY, health.chosen_value(head))
     assert health.pob2_state(health.POB2_DIR) == {"state": "chosen", "head": head[:7]}
     assert health.setup_problems() == [] and server.get_patch_info()["freshness"]["status"] == "fresh"
+
+
+def test_a_choice_ends_when_the_project_needs_another_pob2(install, monkeypatch: pytest.MonkeyPatch) -> None:
+    head = install(OLD_TIME)
+    _git(health.POB2_DIR, "config", health.CHOSEN_KEY, health.chosen_value(head))
+    assert health.pob2_state(health.POB2_DIR)["state"] == "chosen"
+    monkeypatch.setattr(health, "TESTED_POB2_COMMIT", "f" * 40)  # the project was updated
+    assert health.pob2_state(health.POB2_DIR)["state"] == "outdated" and health.setup_problems()
+    # The form without the tested commit says nothing about this version either.
+    _git(health.POB2_DIR, "config", health.CHOSEN_KEY, head)
+    assert health.pob2_state(health.POB2_DIR)["state"] == "outdated"
 
 
 def test_a_newer_checkout_is_allowed_and_never_replaced_by_the_advice(install) -> None:

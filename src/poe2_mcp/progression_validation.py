@@ -209,7 +209,7 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
         effect = ""
         text = path.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r'^skills\["([^"]+)"\](?:(?!^skills\[).)*?^\tweaponTypes = \{(.*?)^\t\}', text, re.M | re.S):
-            weapons[m.group(1)] = frozenset(re.findall(r'\["([^"]+)"\] = true', m.group(2)))
+            weapons[m.group(1)] = item_classes.usable_with(re.findall(r'\["([^"]+)"\] = true', m.group(2)))
         for line in text.splitlines():
             if line.startswith('skills["'):
                 effect = line.split('"', 2)[1]
@@ -491,7 +491,7 @@ def _snapshot_from_xml(xml: str) -> _Snapshot:
 
     spec = _active_child(root.find("Tree"), "Spec", "activeSpec", by_index=True)
     if spec is not None:
-        snap.nodes = [int(n) for n in re.findall(r"\d+", spec.get("nodes") or "")]
+        snap.nodes = quest_rewards.without_rewards(int(n) for n in re.findall(r"\d+", spec.get("nodes") or ""))
         for n in (1, 2, 3):
             ws = spec.find(f"WeaponSet{n}")
             snap.weapon_nodes.append({int(x) for x in re.findall(r"\d+", ws.get("nodes") or "")} if ws is not None else set())
