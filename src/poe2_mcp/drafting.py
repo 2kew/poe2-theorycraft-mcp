@@ -561,14 +561,23 @@ def _drop_unpaid_buffs(client: PoB2Client, build_id: str, main: str, auras: list
     """Supports and gem levels chosen after the buffs can raise what a companion reserves. The buff worth least then goes, or the game
     would switch something off."""
     dropped = []
-    while _spirit_left(client.call("get_stats", build_id=build_id)["stats"], spirit_limit) < 0:
-        # Buffs are added best first. Entries with a role belong to the main skill or were linked with supports of their own.
-        last = next((a for a in reversed(auras) if not a.get("role") and float(a.get("spirit") or 0) > 0), None)
-        if last is None:
-            break
-        client.call("remove_skill_group", build_id=build_id, group_index=_index_of(client, build_id, last["skill"]))
+
+    def remove(entry: dict[str, Any]) -> None:
+        client.call("remove_skill_group", build_id=build_id, group_index=_index_of(client, build_id, entry["skill"]))
         _reselect(client, build_id, _index_of(client, build_id, main))
-        auras.remove(last)
+        auras.remove(entry)
+
+    while _spirit_left(client.call("get_stats", build_id=build_id)["stats"], spirit_limit) < 0:
+        # Added best first, buffs after further minions. What the main skill needs has a role and no damage of its own: it stays.
+        optional = [a for a in reversed(auras) if float(a.get("spirit") or 0) > 0 and (not a.get("role") or (a["role"] == "Minion" and a["damage_pct"] > 0))]
+        if not optional:
+            break
+        last = next((a for a in optional if not a["skill"].startswith("Skeletal")), optional[0])
+        remove(last)
+        if last["skill"].startswith("Skeletal") and not main.startswith("Skeletal") and not any(a["skill"].startswith("Skeletal") for a in auras):
+            for offering in [a for a in auras if a.get("role") == "Minion buff" and a["skill"].endswith("Offering")]:
+                remove(offering)  # it is made from one of the Skeletons
+                dropped.append(f"{offering['skill']} was left out again: it needs a Skeleton, and {last['skill']} had to go.")
         dropped.append(f"{last['skill']} was left out again: with the finished gems and gear the Spirit does not cover it.")
     return dropped
 

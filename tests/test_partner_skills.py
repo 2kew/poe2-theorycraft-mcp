@@ -186,3 +186,26 @@ def test_a_buff_the_finished_build_cannot_pay_for_is_left_out_again():
         assert auras[0]["skill"] == "Elemental Conflux" and "Herald of Thunder" not in {g["gems"][0]["name"] for g in stats["skills"] if g["gems"]}
     finally:
         client.call("delete_session", build_id=b)
+
+
+def test_a_further_minion_the_finished_build_cannot_pay_for_goes_but_one_the_main_skill_needs_stays():
+    client = get_pob_client()
+    b = client.call("create_build", class_name="Witch", level=60)["build_id"]
+    try:
+        for name, count in (("Raging Spirits", 1), ("Skeletal Cleric", 1), ("Skeletal Brute", 4), ("Pain Offering", 1)):
+            client.call("set_skill_group", build_id=b, group_index=None, gems=[{"name": name, "level": 10, "count": count}], label="", set_as_main=name == "Raging Spirits", include_in_full_dps=False, main_active_skill=1)
+        assert client.call("get_stats", build_id=b)["stats"]["defense"]["spirit_unreserved"] < 0
+        needed = {"skill": "Skeletal Cleric", "role": "Minion", "spirit": 50, "damage_pct": 0.0}
+        extra = {"skill": "Skeletal Brute", "role": "Minion", "spirit": 200, "damage_pct": 9.5}
+        offering = {"skill": "Pain Offering", "role": "Minion buff", "spirit": 0, "damage_pct": 12.0}
+        auras = [needed, extra, offering]
+        notes = drafting._drop_unpaid_buffs(client, b, "Raging Spirits", auras, None)
+        assert [n.split(" was")[0] for n in notes] == ["Skeletal Brute"] and auras == [needed, offering]
+        assert client.call("get_stats", build_id=b)["stats"]["defense"]["spirit_unreserved"] >= 0
+        # Without the Cleric nothing is left for the Offering to be made from.
+        client.call("set_skill_group", build_id=b, group_index=None, gems=[{"name": "Skeletal Brute", "level": 10, "count": 4}], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
+        auras = [extra, offering]
+        drafting._drop_unpaid_buffs(client, b, "Raging Spirits", auras, None)
+        assert auras == []
+    finally:
+        client.call("delete_session", build_id=b)
