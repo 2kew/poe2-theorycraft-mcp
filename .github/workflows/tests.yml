@@ -17,7 +17,11 @@ jobs:
   tests:
     # The Path of Building 2 runtime used here is Windows only.
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,4 +32,9 @@ jobs:
       - name: Run the tests
         env:
           PYTHONUTF8: "1"
-        run: .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests
+        # One sixth of the test files each: the whole suite takes most of an hour in one go.
+        run: |
+          $i = 0
+          $files = Get-ChildItem tests -Filter test_*.py | Sort-Object Name | Where-Object { ($i++ % 6) -eq ${{ matrix.part }} } | ForEach-Object { "tests/$($_.Name)" }
+          .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider $files
+          exit $LASTEXITCODE

@@ -94,9 +94,11 @@ class _ExplainingServer(MCPServer):
                 said += [f"{name} needs {', '.join(missing)}."] if missing else []
                 raise ToolError(" ".join([*said, f"Its options are: {', '.join(options) or 'none'}. Nothing was done."]))
         result = await super().call_tool(name, arguments, context)
-        # An empty list reaches the model as no content at all, which reads like a failed call. Say that nothing matched.
+        # An empty list reaches the model as no content at all (mcp 2.3) or as a bare "[]" (from 2.4), which reads like a failed call.
+        # Say that nothing matched.
         # The structured result stays the same list, so its schema and Python callers are unchanged.
-        if (isinstance(result, CallToolResult) and not result.is_error and not result.content
+        if (isinstance(result, CallToolResult) and not result.is_error
+                and all(getattr(c, "text", None) == "[]" for c in result.content)
                 and isinstance(result.structured_content, dict) and result.structured_content.get("result") == []):
             note = _NO_MATCHES.get(name, "Nothing matched these options. The call worked; try broader options.")
             result = result.model_copy(update={"content": [TextContent(type="text", text=note)]})
