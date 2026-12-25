@@ -381,8 +381,13 @@ def audit_build_feel(
     cycle_profile: dict[str, Any] | None = None,
     ordinary_is_sustained: bool = False,
     resource_base_dps: float | None = None,
+    reachable: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates.
+
+    ``reachable`` is the result of ``reachable_damage.reachable_damage`` (or ``stats["reachable_damage"]``). It is graded
+    instead of PoB2's number unless the caller brings a rotation or ordinary DPS of its own. With confidence "none" the
+    damage is unknown: ``overall_score`` and ``grade`` are then None.
 
     ``stage_type`` accepts ``STAGE_TYPES`` and the aliases in ``resolve_stage_type``; other names raise ValueError.
     ``dps`` in the result names the graded metric, so a guide can print the same number.
@@ -431,6 +436,21 @@ def audit_build_feel(
         eff_dps = float(guide_dps[0])
     elif ordinary_dps is not None:
         eff_dps = ordinary_dps
+    reachable = reachable or stats.get("reachable_damage")
+    reach = (reachable or {}).get("reachable_boss_dps")
+    if conditional or guide_dps or ordinary_dps is not None or boss_stats is not None:
+        reach, reachable = None, None
+    # A main skill that needs something this build does not bring (corpses, charges) deals nothing on a lone boss: what the
+    # other skill deals is graded, 0 without one, so taking away what a build needs never raises its score.
+    # When nothing says how often the skill is ready there is no damage grade, and without it no total either.
+    needs = (reachable or {}).get("needs")
+    unknown = not needs and (reachable or {}).get("confidence") == "none" and not (reachable or {}).get("error") and pob_dps > 0
+    if unknown:
+        reach = None
+    if needs:
+        reach = reach or 0.0
+    if reach is not None:
+        eff_dps = float(reach)
     full_dps = float(graded_off.get("full_dps", 0) or 0)
     boss_raw = _log_curve(eff_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"])
     ramp_penalty = max(0.0, (float(ramp_time_s) - 1.5) * 0.8)
@@ -442,6 +462,8 @@ def audit_build_feel(
         dps_label = guide_dps[1]
     elif ordinary_dps is not None:
         dps_label = "Ordinary DPS"
+    elif reach is not None:
+        dps_label = "Reachable DPS"
     enemy = graded_off.get("enemy")
     against = {"None": " against normal monsters", "Boss": " against a map boss", "Pinnacle": " against a pinnacle boss", "Uber": " against an uber boss"}.get(str(enemy), "")
     dps_report: dict[str, Any] = {
@@ -451,11 +473,20 @@ def audit_build_feel(
         "skill": off.get("main_skill_name") or None,
         "scope": "boss_sustained" if boss_stats is not None else "current_config",
         "enemy": enemy,
-        "input_basis": "sustained" if ordinary_is_sustained and ordinary_dps is not None else "rotation" if guide_dps else "raw",
+        "input_basis": "sustained" if ordinary_is_sustained and ordinary_dps is not None else "rotation" if guide_dps else "reachable" if reach is not None else "raw",
         "full_dps": round(full_dps, 1),
     }
     if guide_dps:
         dps_report["note"] = f"The guide reports a rotation estimate. PoB2's {metric_label} is {pob_dps:,.0f}."
+    elif reach is not None:
+        low, high = reachable.get("range") or (reach, reach)
+        dps_report["note"] = (
+            f"What this build can keep up on a lone boss: {reachable.get('loop')} PoB2's {metric_label} is {pob_dps:,.0f}. "
+            + (f"It could be far more or far less. One thing decides it: {reachable['range_decided_by']}." if reachable.get("range_decided_by")
+               else f"Likely range {low:,.0f} to {high:,.0f} ({reachable.get('confidence')}).")
+        )
+    elif (reachable or {}).get("confidence") == "none":
+        dps_report["note"] = f"Graded on PoB2's {metric_label}. The damage this build can keep up could not be worked out."
     elif graded_off.get("shows_average_damage") or dps_metric == "hit_plus_dot_dps":
         dps_report["note"] = (
             "PoB2 shows this skill as average damage per use. This per-second figure assumes back-to-back uses at its "
@@ -469,7 +500,8 @@ def audit_build_feel(
     # An already limited rate is an absolute claim. Check it against the measured
     # ceiling instead of multiplying the claimed rate by uptime a second time.
     limited = ordinary_is_sustained and ordinary_dps is not None
-    resource_dps = pob_dps if guide_dps else eff_dps
+    # A loop that waits for something also spends less mana, so its limit is the full-rate one unless extra parts raise it.
+    resource_dps = pob_dps if guide_dps else max(pob_dps, eff_dps) if reach is not None else eff_dps
     if limited:
         resource_dps = pob_dps if resource_base_dps is None else resource_base_dps
         dps_label = dps_report["label"] = "Sustained ordinary DPS"
@@ -489,12 +521,12 @@ def audit_build_feel(
     graded_dps = eff_dps
     if (
         sustained_value is not None and char_level_now >= _SUSTAIN_GRADED_FROM_LEVEL
-        and sustained_value < eff_dps * (1.0 if guide_dps or limited else 0.95)
+        and sustained_value < eff_dps * (1.0 if guide_dps or limited or reach is not None else 0.95)
     ):
         graded_dps = sustained_value
         boss_score = _clamp(_log_curve(graded_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"]) - ramp_penalty)
     dps_report["graded_value"] = round(graded_dps, 1)
-    dps_report["graded_on"] = "sustained" if graded_dps != eff_dps else ("guide" if guide_dps else "ordinary" if ordinary_dps is not None else "raw")
+    dps_report["graded_on"] = "sustained" if graded_dps != eff_dps else ("guide" if guide_dps else "ordinary" if ordinary_dps is not None else "reachable" if reach is not None else "raw")
     shown = f"{dps_label} ({eff_dps:,.0f}" + (f", about {graded_dps:,.0f} sustained over a long fight)" if graded_dps != eff_dps else ")")
     if conditional:
         note = ("Recorded damage divided by the observed time window. Repeatability is unverified." if observed else
@@ -502,10 +534,22 @@ def audit_build_feel(
         dps_report.update(value=observed, label="Recorded cycle DPS" if observed else "Unverified cycle DPS", graded_value=observed,
                           graded_on="recorded_cycle" if observed else "unverified", full_dps=None, note=note)
         shown = f"Recorded cycle DPS ({observed:,.0f})" if observed else note
+    if needs:
+        missing = f"{main_name or 'The main skill'} needs {needs}, and this build shows no way to get that on a lone boss."
+        dps_report.update(needs=needs, note=f"{missing} Graded on what the rest of the build deals there: {eff_dps:,.0f}. PoB2's {metric_label} is {pob_dps:,.0f}, as if it were always ready.")
+        shown = f"{missing} What the rest of the build deals ({eff_dps:,.0f})"
+    if unknown:
+        note = f"Damage is not graded: nothing says how often {main_name or 'the main skill'} is ready on a lone boss."
+        dps_report.update(value=None, graded_value=None, graded_on="ungraded", sustained_dps=None, note=f"{note} PoB2's {metric_label} is {pob_dps:,.0f}, as if it were always ready.")
+        boss_score = None
     if conditional and observed is None:
         gates.append({"status": "FAIL", "category": "DPS", "message": note})
+    elif unknown:
+        gates.append({"status": "WARN", "category": "DPS", "message": note})
     elif graded_dps < tgt["dps_floor"]:
         gates.append({"status": "FAIL", "category": "DPS", "message": f"{shown} is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."})
+    elif needs and graded_dps >= tgt["dps_good"]:
+        gates.append({"status": "WARN", "category": "DPS", "message": f"{shown} is comfortable for {place}, but the main skill adds nothing to it."})
     elif graded_dps < tgt["dps_good"]:
         gates.append({"status": "WARN", "category": "DPS", "message": f"{shown} is enough for {place}, but fights are slow below {tgt['dps_good']:,.0f}."})
     else:
@@ -740,27 +784,28 @@ def audit_build_feel(
         swap_score -= 1.2
     swap_score = _clamp(swap_score)
 
-    overall = round(
+    overall = (
         0.22 * clear_score
-        + 0.20 * boss_score
+        + 0.20 * (boss_score or 0.0)
         + 0.24 * surv_score
         + 0.12 * comfort_score
         + 0.12 * sustain_score
-        + 0.10 * swap_score,
-        1,
+        + 0.10 * swap_score
     )
+    overall = round(overall, 1)
     fail_cnt = sum(1 for g in gates if g["status"] == "FAIL")
     by_name = {
         "clear_speed": clear_score, "bossing": boss_score, "survivability": surv_score,
         "button_comfort": comfort_score, "sustain": sustain_score, "swap_smoothness": swap_score,
     }  # fmt: skip
-    weak = [_SCORE_NAMES[k] for k, v in sorted(by_name.items(), key=lambda kv: kv[1]) if v < 5.0]
-    # One good average must not hide a weak spot, so a build with one is not graded above B.
-    graded = min(overall, 7.3) if weak else overall
+    weak = [_SCORE_NAMES[k] for k, v in sorted(((k, v) for k, v in by_name.items() if v is not None), key=lambda kv: kv[1]) if v < 5.0]
+    # One good average must not hide a weak spot, so a build with one is not graded above B. Nor may a main skill that is never ready.
+    graded = min(overall, 7.3) if weak or needs else overall
     if any(g["status"] == "FAIL" and g["category"] in ("Mana Sustain", "Life Sustain", "Fragile") for g in gates):
         # Mana: the damage it is graded on is not what a long fight gets. Fragile: ordinary hits kill it. C at best.
         graded = min(graded, 6.1)
-    grade = _grade_from_score(graded, fail_cnt)
+    # Unknown damage: the other five axes say nothing about the whole, so there is no total and no letter.
+    total, grade = (None, None) if unknown else (overall, _grade_from_score(graded, fail_cnt))
 
     if fail_cnt:
         broken = list(dict.fromkeys(_GATE_NAMES.get(g["category"], g["category"]) for g in gates if g["status"] == "FAIL"))
@@ -772,7 +817,15 @@ def audit_build_feel(
             if broken:
                 verdict += f" Other concerns include {_join(broken)}."
         else:
-            verdict = f"Risky for {place}. Below the safe minimum: {_join(broken)}."
+            verdict = f"Risky for {place}. Below the safe minimum: {_join(broken)}." + (" Its damage is not graded." if unknown else "")
+    elif unknown:
+        verdict = f"No total for {place}: nothing says how often {main_name or 'the main skill'} is ready, so its damage is not graded."
+        if weak:
+            verdict += f" It also has a weak spot: {_join(weak)}."
+    elif needs:
+        verdict = f"Not finished for {place}: {main_name or 'the main skill'} needs {needs}."
+        if weak:
+            verdict += f" Weak spot: {_join(weak)}."
     elif weak:
         verdict = f"Works for {place}, but has a weak spot: {_join(weak)}."
     elif overall >= 8.2:
@@ -790,14 +843,14 @@ def audit_build_feel(
     return {
         "stage_type": st_key,
         "stage_type_input": stage_type,
-        "overall_score": overall,
+        "overall_score": total,
         "grade": grade,
         "verdict": verdict,
         "dps": dps_report,
         "clear_tags": inferred_tags,
         "scores": {
             "clear_speed": {"score": clear_score, "note": f"Movement speed {(ms*100):.0f}%, {spd:.2f} uses per second, {', '.join(inferred_tags) or 'single target'}"},
-            "bossing": {"score": boss_score, "note": (shown if conditional else f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "") + (f"; graded on about {graded_dps:,.0f} sustained over a long fight" if graded_dps != eff_dps else ""))},
+            "bossing": {"score": boss_score, "note": (note if unknown else dps_report["note"] if needs else shown if conditional else f"{eff_dps:,.0f} {dps_label}{against}" + (f", reached after {ramp_time_s:.1f}s" if ramp_time_s > 1.5 else "") + (f"; graded on about {graded_dps:,.0f} sustained over a long fight" if graded_dps != eff_dps else ""))},
             "survivability": {"score": surv_score, "note": f"{hits}. Lowest elemental resistance {min_ele_res:.0f}%, chaos {_hit(math.inf) if dfn.get('chaos_inoculation') else f'{chaos_res:.0f}%'}"},
             "button_comfort": {"score": comfort_score, "note": f"{btns} button{'s' * (btns != 1)} to press, {spd:.2f} uses per second"},
             "sustain": {"score": sustain_score, "note": f"{spirit_unres:.0f} Spirit left. Cycle sustain unverified." if conditional else

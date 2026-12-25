@@ -399,7 +399,7 @@ def _export_showcase_guides(docs_dir: Path) -> list[dict[str, Any]]:
                 "patch": spec.patch,
                 "budget": spec.budget,
                 "grade": sc.get("grade", "A"),
-                "score": round(float(sc.get("overall_score", 0.0) or 0.0), 1),
+                "score": None if sc.get("overall_score", 0.0) is None else round(float(sc.get("overall_score", 0.0)), 1),
                 "stages": len(spec.stages),
             }
         )
@@ -1283,7 +1283,7 @@ def _build_index_html(docs_dir: Path) -> Path:
           '<div class="feat-sub">' + escHtml(g.subtitle) + '</div>' +
           '<div class="badges">' +
             '<span class="badge accent">' + escHtml(g.base_class) + ' &rarr; ' + escHtml(g.ascendancy) + '</span>' +
-            '<span class="badge">Final version: ' + escHtml(g.grade) + ' (' + escHtml(g.score) + '/10)</span>' +
+            '<span class="badge">Final version: ' + (g.score === null ? 'not graded' : escHtml(g.grade) + ' (' + escHtml(g.score) + '/10)') + '</span>' +
             '<span class="badge">Patch ' + escHtml(g.patch) + '</span>' +
           '</div>' +
         '</button>'

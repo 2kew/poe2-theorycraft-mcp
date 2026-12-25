@@ -1049,7 +1049,14 @@ def get_build_stats(
     counts once. `include_item_mods` adds the stats on every equipped item.
 
     `damage_not_counted` lists the damage PoB2 leaves out of the DPS shown, by mechanic. Read it before quoting or
-    comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove."""
+    comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove.
+
+    `reachable_damage` is what the main skill can keep up on a lone boss from an empty start: charges, corpses, Glory,
+    cooldowns and placement limits taken off, the skill's own second hit, stages and Shock added, each with its arithmetic.
+    Compare builds on `reachable_boss_dps`, not on combined_dps, and give its `range` when `confidence` is "estimated",
+    or `range_decided_by` when that is there: then one unknown thing decides the number and the range says little.
+    `needs` names something the skill cannot work without and this build lacks (corpses, charges): fix that first. With
+    `confidence` "none" the game data cannot settle it: say so, and do not present combined_dps as what the build deals."""
     client = get_pob_client()
     if not 0 < active_seconds <= period_seconds < float("inf"):
         raise ValueError("Use a positive active_seconds at most period_seconds.")
@@ -1086,6 +1093,7 @@ def get_build_stats(
                 "Measure setup time, timed extractions and blade uptime before comparing it to ordinary attacks.")
         else:
             quote["note"] = "Duplicity requires incoming hits. Its snapshot cannot establish sustained damage."
+    out["reachable_damage"] = _reachable(client, build_id, res["stats"])
     out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing} if missing else {"note": "Nothing: PoB2 counts every damage line it found on this build."}
     from poe2_mcp.skill_windows import measure_window
     window = measure_window(client, build_id, res["stats"], active_seconds=active_seconds, period_seconds=period_seconds)
@@ -1096,6 +1104,16 @@ def get_build_stats(
         out["dps_to_quote"]["note"] = note
         out["damage_not_counted"]["note"] = note
     return out
+
+
+def _reachable(client: Any, build_id: str, stats: dict[str, Any]) -> dict[str, Any]:
+    """The reachable damage, or why it could not be worked out: PoB2 failing on one odd skill must not hide the stats."""
+    from poe2_mcp.reachable_damage import reachable_damage
+
+    try:
+        return reachable_damage(client, build_id, stats)
+    except Exception as exc:  # reported to the caller, not swallowed
+        return {"sheet_dps": (stats.get("offense") or {}).get("combined_dps"), "reachable_boss_dps": None, "confidence": "none", "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
@@ -1829,7 +1847,10 @@ def audit_build_feel(
     `stage_type` selects the score targets: campaign_early, campaign_late, early_maps, endgame or pinnacle. Names such as
     'act1' or 'maps' are mapped to one of these; anything else is an error.
     `active_buttons` is the number of core buttons in the rotation. Leave out optional movement skills.
-    `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded instead of PoB2's number.
+    `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded. Otherwise the damage
+    the main skill can keep up on a lone boss is graded (`reachable_damage` in the reply), not PoB2's back-to-back number.
+    If the skill needs something the build lacks (corpses, charges), only what the rest of the build deals is graded. If
+    nothing says how often the skill is ready, damage is left ungraded and `overall_score` and `grade` are null: say why.
     Sustain covers the selected skill only. Use `estimate_rotation_cost` for the whole rotation.
     """
     try:
@@ -1842,9 +1863,11 @@ def audit_build_feel(
             "error": "invalid_combat_sim_result",
             "message": "combat_sim_result has no 'bottleneck_diagnosis'. Pass the whole simulate_combat_loop result.",
         }
-    res = get_pob_client().call("get_stats", build_id=build_id)
+    client = get_pob_client()
+    res = client.call("get_stats", build_id=build_id)
+    reachable = None if rotation_dps else _reachable(client, build_id, res["stats"])
     with _conn() as conn:
-        return feel_audit.audit_build_feel(
+        report = feel_audit.audit_build_feel(
             res["stats"],
             stage_type=stage_type,
             active_buttons=active_buttons,
@@ -1854,7 +1877,9 @@ def audit_build_feel(
             combat_sim_result=combat_sim_result,
             mandatory_uniques=mandatory_uniques,
             conn=conn,
+            reachable=reachable,
         )
+    return {**report, "reachable_damage": reachable} if reachable else report
 
 
 @mcp.tool()
