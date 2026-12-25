@@ -338,6 +338,7 @@ class PoB2Runtime:
             "unequip_slot",
             "set_config",
             "set_custom_mods",
+            "apply_change",
         }
     )
 
@@ -622,6 +623,11 @@ class PoB2Runtime:
 
         if action == "measure_changes":
             return {"build_id": build_id, **self._call("tc_measure_changes", json.dumps(params))}
+
+        if action == "apply_change":
+            stats = self._call("tc_apply_change", json.dumps(params))
+            self._save_active()
+            return {"build_id": build_id, "stats": stats}
 
         if action == "trade_weights":
             res = self._call("tc_trade_weights", json.dumps(params))

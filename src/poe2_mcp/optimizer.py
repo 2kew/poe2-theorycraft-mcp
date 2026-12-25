@@ -19,6 +19,9 @@ from poe2_mcp.usage_limits import load_conditional_supports, load_usage_limits
 
 MAX_SUPPORTS_PER_SKILL = 5
 MAX_ASCENDANCY_POINTS = 8
+# How many supports a link is filled from, after each was measured alone. tests/test_support_shortlist.py checks that it
+# gives the same link as measuring all of them at every step.
+FILL_SHORTLIST = 35
 
 
 # The words find_upgrades and players use for the same goals.
@@ -341,6 +344,25 @@ def _filter_compatible_supports(
     return selected
 
 
+def _fill_shortlist(
+    conn: sqlite3.Connection, rows: list[dict[str, Any]], gain: Any, exact_sizes: dict[str, int], size: int | None
+) -> set[str]:
+    """Names worth measuring again while a link is filled: the ``size`` best measured alone, at most two grades of one
+    kind of support. A support that only works at an exact support count is always kept, because alone it shows nothing."""
+    if size is None:
+        return {r["name"] for r in rows}
+    kept: set[str] = set()
+    grades: dict[str, int] = {}
+    for r in sorted(rows, key=gain, reverse=True):
+        families = _families(conn, r["name"].lower())
+        if len(kept) >= size or any(grades.get(f, 0) >= 2 for f in families):
+            continue
+        kept.add(r["name"])
+        for f in families:
+            grades[f] = grades.get(f, 0) + 1
+    return kept | {r["name"] for r in rows if r["name"].lower() in exact_sizes}
+
+
 def optimize_supports(
     client: PoB2Client,
     conn: sqlite3.Connection,
@@ -358,6 +380,8 @@ def optimize_supports(
     exclude_supports: frozenset[str] = frozenset(),
     shock_source: bool | None = None,
     support_sockets: int | None = None,
+    shortlist: int | None = FILL_SHORTLIST,
+    full_dps: bool = True,
 ) -> dict[str, Any]:
     """Evaluate compatible support gems in live PoB2 and optionally build a multi-support link.
 
@@ -372,10 +396,15 @@ def optimize_supports(
     ranking and from ``fill_slots`` picks (``mana_rejected_count`` says how many).
     ``group_index`` None uses the build's main skill. When all support sockets are full, candidates are
     measured in place of the weakest current support instead of as an impossible extra one.
+
+    A fill (``fill_slots``) measures every candidate once and then only the ``shortlist`` best of them again on the
+    growing link (None: all of them each time, several times slower for the same link). ``full_dps`` False leaves
+    PoB2's Full DPS out of the rows, which is much faster on a build with an army; the full_dps objective always has it.
     """
     objective = _checked_objective(
         objective, ("combined_dps", "dps", "total_dps", "full_dps", "bleed_dps", "ignite_dps", "poison_dps", "efficiency")
     )
+    with_full = full_dps or objective == "full_dps"
     tier_cap = resolve_support_tier_cap(max_support_tier, progression_profile)
     st_resp = client.call("get_stats", build_id=build_id)
     stats = st_resp["stats"]
@@ -432,7 +461,7 @@ def optimize_supports(
 
     if socketed:
         measured = client.call(
-            "eval_supports", build_id=build_id, group_index=group_index, candidates=[], measure_removals=True
+            "eval_supports", build_id=build_id, group_index=group_index, candidates=[], measure_removals=True, full=with_full
         )
         # Least harmful removal first; among equal ones a support that does nothing here goes first.
         current_supports = sorted(
@@ -554,6 +583,7 @@ def optimize_supports(
         build_id=build_id,
         group_index=group_index,
         candidates=candidates,
+        full=with_full,
         **swap,
     )
     rows = eval_res.get("results", [])
@@ -693,35 +723,32 @@ def optimize_supports(
             # Links that end with an exact-count support. The main link never takes one: its bonus disappears
             # when the next support is added, so a greedy fill would stop there with slots still empty.
             exact_links: list[list[dict[str, Any]]] = []
-            for _ in range(fill_slots):
-                step_cands = _filter_compatible_supports(
-                    conn,
-                    active_names,
-                    chosen_names,
-                    (all_used | chosen_names) if enforce_unique_supports else chosen_names,
-                    enforce_unique_supports=enforce_unique_supports,
-                    max_candidates=max_candidates,
-                    max_support_tier=tier_cap,
-                    shock_source=shock_source,
-                )
-                # The fill takes candidates of its own, so the ones that work against the skill are left out here too.
-                fill_conflicts = _support_conflicts(
-                    client, conn, build_id, active_names, [n for n in step_cands if n not in conflicts], shock_source=shock_source
-                )
-                step_cands = [n for n in step_cands if n not in conflicts and n not in fill_conflicts and n not in exclude_supports]
-                conflicts.update(fill_conflicts)
-                if not step_cands:
-                    fill_stop_reason = "No compatible support is left."
-                    break
-                step_eval = client.call(
-                    "eval_supports",
-                    build_id=tmp_id,
-                    group_index=group_index,
-                    candidates=step_cands,
-                )
+            # Every candidate was just measured on the link as it stands, which is the first step of the fill. The later
+            # steps measure only the ones that did best alone, so one weak keyword never decides what gets measured.
+            step_rows = eval_res.get("results", [])
+            kept_names = _fill_shortlist(conn, [r for r in rows if _mana_ok(r) and r["name"].lower() not in lineage], _objective_delta, exact_sizes, shortlist)
+            for step in range(fill_slots):
+                if step:
+                    allowed, _ = _rank_compatible_supports(
+                        conn,
+                        active_names,
+                        chosen_names,
+                        (all_used | chosen_names) if enforce_unique_supports else chosen_names,
+                        enforce_unique_supports=enforce_unique_supports,
+                        max_candidates=None,
+                        max_support_tier=tier_cap,
+                        shock_source=shock_source,
+                    )
+                    step_cands = [n for n in allowed if n in kept_names]
+                    if not step_cands:
+                        fill_stop_reason = "No compatible support is left."
+                        break
+                    step_rows = client.call(
+                        "eval_supports", build_id=tmp_id, group_index=group_index, candidates=step_cands, full=with_full
+                    ).get("results", [])
                 # A recommended link has to be something the player can get, so the rare lineage supports stay out of it.
                 step_ranked = sorted(
-                    (r for r in step_eval.get("results", []) if r.get("applied") and r["name"].lower() not in blocked and r["name"].lower() not in lineage),
+                    (r for r in step_rows if r.get("applied") and r["name"].lower() not in blocked and r["name"].lower() not in lineage),
                     key=_objective_delta, reverse=True,
                 )
                 usable = [r for r in step_ranked if _objective_delta(r) > 0 and _mana_ok(r)]
@@ -731,7 +758,7 @@ def optimize_supports(
                     exact_links.append([*picked_steps, exact])
                 best = next((r for r in usable if r["name"].lower() not in exact_sizes), None)
                 if not best:
-                    over_budget = any(_objective_delta(r) > 0 and not _mana_ok(r) for r in step_ranked)
+                    over_budget = any(_objective_delta(r) > 0 and not _mana_ok(r) for r in [*step_ranked, *(r for r in rows if r["name"] not in kept_names)])
                     fill_stop_reason = (
                         f"Every remaining support that raises {objective} exceeds max_mana_cost."
                         if over_budget
@@ -748,6 +775,8 @@ def optimize_supports(
                 chosen_names.add(best["name"].lower())
                 chosen_gems.append({"name": best["name"], "level": lvl})
                 picked_steps.append(best)
+                if step == fill_slots - 1:
+                    break
                 client.call(
                     "set_skill_group",
                     build_id=tmp_id,
