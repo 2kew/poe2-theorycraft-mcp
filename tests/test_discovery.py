@@ -110,7 +110,7 @@ def test_only_reproducible_setups_advance():
 
 @pytest.mark.parametrize("label, expected", [("Two Hand Mace", "Two Hand Mace"),
                                              ("Wand, or any caster weapon", "Wand"),
-                                             ("Quarterstaff", "Staff")])
+                                             ("Quarterstaff", "Quarterstaff")])
 def test_open_request_drafts_the_specific_measured_weapon(monkeypatch, label, expected):
     from poe2_mcp import discovery_concepts
     row = dict(skill="Measured skill", weapon=label)

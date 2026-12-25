@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from poe2_mcp import item_classes, quest_rewards
 
 LUA_UTF8_SHIM = r'''
 package.preload["lua-utf8"] = function()
@@ -319,7 +320,7 @@ end
     )
 
 
-LUA_HELPERS_SCRIPT = r'''
+LUA_HELPERS_SCRIPT = item_classes.LUA + quest_rewards.LUA + r'''
 local dkjson = require("dkjson")
 
 local function _tc_ok(payload)
@@ -334,21 +335,6 @@ local function _tc_num(v, default)
 	if v == nil then return default or 0 end
 	local n = tonumber(v)
 	return n or (default or 0)
-end
-
--- PoB2 ignores "Targets can be affected by +1 Poisons from this Skill at the same time while you are Dual Wielding"
--- (Viper Strike), so it counts one poison where the game keeps two.
-do
-	local stat = "number_of_additional_poison_stacks_while_dual_wielding"
-	if data and data.skillStatMap and not rawget(data.skillStatMap, stat) then
-		local function while_dual_wielding(name, kind, value)
-			return { name = name, type = kind, value = value, flags = 0, keywordFlags = 0, { type = "Condition", var = "DualWielding" } }
-		end
-		data.skillStatMap[stat] = {
-			while_dual_wielding("PoisonCanStack", "FLAG", true),
-			while_dual_wielding("PoisonStacks", "BASE", nil),
-		}
-	end
 end
 
 -- PoB2 shows some skills (Viper Strike, Charged Slash) as average damage. For those its CombinedDPS is one
@@ -374,7 +360,9 @@ local function _tc_minion_count()
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local skill = env and env.player and env.player.mainSkill
 	local gem = skill and skill.activeEffect and skill.activeEffect.srcInstance
-	return math.max(1, _tc_num(gem and gem.count, 1))
+	-- A skill an item grants (a sceptre's minions) has its count on the group, and PoB2 reads that one first.
+	local group = skill and skill.socketGroup
+	return math.max(1, _tc_num(group and group.groupCount or gem and gem.count, 1))
 end
 
 -- Skills such as Worldcutter: hold the button to add stages, release to hit. PoB2 counts quick uses at its attack speed.
@@ -489,9 +477,9 @@ local function _tc_unused_slots()
 			end
 		end
 	end
-	local belt, charms = item_in("Belt"), 0
-	for i = 1, 3 do if item_in("Charm " .. i) then charms = charms + 1 end end
-	local most = belt and _tc_num(belt.charmLimit) or 0
+	-- The belt's slots and the ones from passives and the Act 2 quest.
+	local charms, most = 0, _tc_num((build.calcsTab.mainOutput or {}).CharmLimit)
+	for i = 1, 6 do if item_in("Charm " .. i) then charms = charms + 1 end end
 	if charms < most then
 		table.insert(found, string.format("Charms: %d of %d used", charms, most))
 	end
@@ -577,9 +565,7 @@ local function _tc_trap_throw(skill)
 		if other ~= skill and other.socketGroup == skill.socketGroup and other.skillTypes and other.skillTypes[SkillType.ThrowsTrap]
 			and (not src or (other.activeEffect and other.activeEffect.srcInstance == src))
 			and other.skillData and _tc_num(other.skillData.cooldown) > 0 then
-			-- PoB2 leaves the trap keyword off the throw, so "cooldown recovery for traps" would not count without it.
-			local cfg = copyTable(other.skillCfg or {}, true)
-			cfg.keywordFlags = (OR64 or bit.bor)(cfg.keywordFlags or 0, KeywordFlag.Trap)
+			local cfg = other.skillCfg
 			local cooldown, extra = _tc_num(other.skillData.cooldown), 0
 			if other.skillModList then
 				extra = other.skillModList:Sum("BASE", cfg, "AdditionalCooldownUses")
@@ -809,10 +795,18 @@ local function _tc_combined_dps(out)
 	return per_second * ((per_use > 0 and raw > 0) and raw / per_use or 1)
 end
 
--- PoB2 only fills <res>LeechGainPerHit for those skills, but it still works out the per-second parts.
+-- Leech per second, without the flat gains on hit. For a skill shown as average damage PoB2 gives the leech of one use:
+-- no instant part per second, and the rest as if a leech were always running. Both follow from how often it hits.
+local function _tc_leech_only(out, res)
+	if tonumber(out[res .. "LeechGainRate"]) then return _tc_num(out[res .. "LeechRateTotal"]) end
+	if _tc_num(out[res .. "LeechAmountTotal"]) <= 0 then return 0 end
+	local hits = _tc_num(out.HitChance, 100) / 100 * _tc_num(out.HitSpeed or out.Speed)
+	return _tc_num(out[res .. "LeechAmountInstant"]) * hits
+		+ _tc_num(out[res .. "LeechRateOverTime"]) * math.min(1, hits * _tc_num(out[res .. "LeechDuration"]))
+end
+
 local function _tc_leech_rate(out, res)
-	local rate = tonumber(out[res .. "LeechGainRate"])
-	return rate or (_tc_num(out[res .. "LeechRateTotal"]) + _tc_num(out[res .. "OnHitRate"]))
+	return tonumber(out[res .. "LeechGainRate"]) or (_tc_leech_only(out, res) + _tc_num(out[res .. "OnHitRate"]))
 end
 
 -- In a long boss fight regeneration continues during pauses, while leech is earned only during attacks.
@@ -976,7 +970,8 @@ local function _tc_hand_stat(out, stat)
 	return math.max(_tc_num(out.MainHand and out.MainHand[stat]), _tc_num(out.OffHand and out.OffHand[stat]))
 end
 
--- PoB2 applies "on targets that are not Poisoned" to every hit, but a build that poisons only gets it on the first.
+-- PoB2 applies "on targets that are not Poisoned" to every hit unless the enemy is set to Poisoned, but a build that
+-- poisons only gets it on the first.
 -- Returns those passives as a node set and their names, or nil when there are none.
 local function _tc_first_hit_passives(out)
 	local env = build.calcsTab and build.calcsTab.mainEnv
@@ -986,12 +981,13 @@ local function _tc_first_hit_passives(out)
 	for _, entry in ipairs(out.SkillDPS or {}) do
 		if entry.name == "Best Poison DPS" and _tc_num(entry.dps) > 0 then poisons = true end
 	end
-	if not poisons then return nil end
+	local enemy = env.enemyDB
+	if not poisons or (enemy and enemy:Flag(nil, "Condition:Poisoned")) then return nil end
 	local nodes, names = {}, {}
 	for _, node in pairs(env.allocNodes or {}) do
 		for _, mod in ipairs(node.modList or {}) do
 			local tag = type(mod[1]) == "table" and mod[1] or {}
-			if tag.type == "MultiplierThreshold" and tag.var == "PoisonStacks" and tag.actor == "enemy" and tag.upper then
+			if tag.type == "ActorCondition" and tag.actor == "enemy" and tag.var == "Poisoned" and tag.neg then
 				nodes[node] = true
 				table.insert(names, node.dn or node.name or "?")
 				break
@@ -1027,7 +1023,8 @@ local function _tc_collect_stats_table()
 	local asc_points = 0
 	local tree_points = 0
 	for nid, node in pairs(spec.allocNodes or {}) do
-		table.insert(alloc_ids, nid)
+		-- Quest rewards are free nodes beside the tree: nobody paths to them or spends points on them.
+		if not node.isQuestReward then table.insert(alloc_ids, nid) end
 		if node.type ~= "ClassStart" and node.type ~= "AscendClassStart" and not node.isFreeAllocate then
 			if node.ascendancyName then
 				asc_points = asc_points + 1
@@ -1118,7 +1115,7 @@ local function _tc_collect_stats_table()
 				level = gem.level or 1,
 				quality = gem.quality or 0,
 				enabled = gem.enabled ~= false,
-				count = gem.count or 1,
+				count = (gem == grp.gemList[1] and grp.groupCount) or gem.count or 1,
 				support = ge and ge.support or false,
 				stat_set_index = cur_ss_idx,
 				stat_set_label = cur_ss_label,
@@ -1220,7 +1217,8 @@ local function _tc_collect_stats_table()
 	local quest_spirit = 0
 	if player and player.modDB then
 		for _, entry in ipairs(player.modDB:Tabulate("BASE", nil, "Spirit")) do
-			if tostring(entry.mod.source or ""):match("^Quest") then
+			local node = spec.nodes[tonumber(tostring(entry.mod.source or ""):match("^Tree:(%d+)")) or 0]
+			if node and node.isQuestReward then
 				quest_spirit = quest_spirit + (tonumber(entry.value) or 0)
 			end
 		end
@@ -1477,6 +1475,73 @@ local function _tc_forget_failed_load()
 	if build and not build.savers then build.abortSave = true end
 end
 
+local TC_QUEST_BY_KEY = {}
+for _, quest in ipairs(TC_QUEST_REWARDS) do TC_QUEST_BY_KEY[quest.key] = quest end
+
+-- The rewards a build has when only the old config inputs say so (see quest_rewards.py): the fixed ones unless switched
+-- off, and the options that were picked. `level` leaves out rewards a character of that level has not reached.
+function _tc_default_quests(spec, inputs, level)
+	for _, quest in ipairs(TC_QUEST_REWARDS) do
+		local value = inputs[quest.key]
+		if value == nil and not quest.options then value = not level or level >= quest.level + 3 end
+		TC_SetQuest(spec, quest, value)
+	end
+end
+
+-- Config inputs, with the quest rewards going to their nodes in the passive tree. null resets an input.
+-- Returns the rewards this build's tree has no node for.
+function _tc_set_inputs(config)
+	local missing, changed = {}, false
+	for k, v in pairs(config) do
+		local quest = TC_QUEST_BY_KEY[k]
+		if v == dkjson.null then v = nil end
+		if quest and quest.node then
+			if v == nil and not quest.options then v = true end
+			if not TC_SetQuest(build.spec, quest, v) and v and v ~= "None" then table.insert(missing, quest.label) end
+			changed = true
+		else
+			build.configTab.input[k] = v
+		end
+	end
+	if changed then build.spec:BuildAllDependsAndPaths() end
+	table.sort(missing)
+	return missing
+end
+
+-- Builds saved before PoB2 put the quest rewards in the tree hold them as config inputs, or hold nothing when they had
+-- every fixed reward. Allocate their nodes. Returns what the player should know, or nil.
+local function _tc_load_quests()
+	local inputs = build.configTab.input
+	local told, note = false, nil
+	for _, quest in ipairs(TC_QUEST_REWARDS) do told = told or inputs[quest.key] ~= nil end
+	for _, spec in ipairs(build.treeTab.specList or {}) do
+		if not (spec.nodes[TC_QUEST_REWARDS[1].node] or {}).isQuestReward then
+			if spec == build.spec then
+				note = "This build uses the older passive tree " .. tostring(spec.treeVersion) .. ", where PoB2 has no campaign quest rewards, so their Spirit, resistances and life are not counted."
+			end
+		elseif not TC_HasQuestNodes(spec) then
+			_tc_default_quests(spec, inputs, not told and _tc_num(build.characterLevel, 1) or nil)
+			spec:BuildAllDependsAndPaths()
+			if not told and spec == build.spec and TC_HasQuestNodes(spec) then
+				note = "This build does not say which campaign quest rewards the character has. The fixed ones its level can have are counted; check them."
+			end
+		end
+	end
+	-- One reward has no node: count a pick saved by an older PoB2 as custom modifiers, as it was counted there.
+	for _, quest in ipairs(TC_QUEST_REWARDS) do
+		local pick = not quest.node and inputs[quest.key]
+		if pick then
+			inputs[quest.key] = nil
+			local set = build.configTab.configSets[build.configTab.activeConfigSetId or 1]
+			if pick ~= "None" and set and set.customModsList then
+				table.insert(set.customModsList, { title = TC_QUEST_MODS_TITLE, enabled = true, text = (tostring(pick):gsub("\t", "")) })
+			end
+		end
+	end
+	build.configTab:BuildModList()
+	return note
+end
+
 function tc_new_build(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local saved_xml = nil
@@ -1503,15 +1568,8 @@ function tc_new_build(payload_json)
 	if args.name and args.name ~= "" then
 		build.buildName = tostring(args.name)
 	end
-	if type(args.config) == "table" then
-		for k, v in pairs(args.config) do
-			if v == dkjson.null then
-				build.configTab.input[k] = nil
-			else
-				build.configTab.input[k] = v
-			end
-		end
-	end
+	_tc_default_quests(build.spec, {})
+	_tc_set_inputs(type(args.config) == "table" and args.config or {})
 	build.configTab:BuildModList()
 	build.spec:BuildAllDependsAndPaths()
 	_tc_flush()
@@ -1590,8 +1648,11 @@ function tc_load_xml(xml_text, name)
 		app.promptMsg = nil
 		return _tc_err("PoB2 could not load this build: " .. msg)
 	end
+	local quest_note = _tc_load_quests()
 	_tc_flush()
-	return _tc_ok(_tc_collect_stats_table())
+	local stats = _tc_collect_stats_table()
+	if quest_note then table.insert(stats.warnings, quest_note) end
+	return _tc_ok(stats)
 end
 
 -- The comment tc_load_xml reads: the live character's passives PoB2's tree cannot link, still allocated.
@@ -1609,6 +1670,7 @@ local function _tc_keep_comment()
 end
 
 function tc_save_xml()
+	TC_NoteQuests(build)
 	local xml_text = build:SaveDB("code")
 	if not xml_text then
 		return _tc_err("Failed to serialize build XML")
@@ -2125,7 +2187,7 @@ function tc_set_skill_group(payload_json)
 		includeInFullDPS = (args.include_in_full_dps == nil and existing and existing.includeInFullDPS == true) or (args.include_in_full_dps == true),
 		slot = args.slot or (existing and not replaces_default and existing.slot) or nil,
 		mainActiveSkill = main_active or (same_first and tonumber(existing.mainActiveSkill)) or 1,
-		groupCount = same_first and existing.groupCount or nil,
+		groupCount = same_first and existing.groupCount and (type(wanted) == "table" and tonumber(wanted.count) or existing.groupCount) or nil,
 		skillPart = tonumber(args.skill_part),
 		gemList = {},
 	}
@@ -2300,6 +2362,7 @@ function tc_set_skill_group(payload_json)
 		for _, key in ipairs({ "label", "enabled", "includeInFullDPS", "mainActiveSkill", "mainActiveSkillCalcs", "skillPart", "gemList", "set1", "set2", "set3" }) do
 			existing[key] = grp[key]
 		end
+		existing.groupCount = grp.groupCount or existing.groupCount
 		grp = existing
 	end
 
@@ -2466,7 +2529,7 @@ function tc_equip_item(payload_json)
 		-- A second ring or charm goes into the next empty slot instead of replacing the first one.
 		local kind = tostring(target_slot):match("^(%a+) 1$")
 		if kind == "Ring" or kind == "Charm" then
-			for n = 1, kind == "Ring" and 2 or 3 do
+			for n = 1, kind == "Ring" and 2 or math.max(3, _tc_num((build.calcsTab.mainOutput or {}).CharmLimit)) do
 				local free = build.itemsTab.slots[kind .. " " .. n]
 				if free and _tc_num(free.selItemId) == 0 and build.itemsTab:IsItemValidForSlot(item, kind .. " " .. n) then
 					target_slot = kind .. " " .. n
@@ -2557,17 +2620,14 @@ end
 
 function tc_set_config(payload_json)
 	local args = dkjson.decode(payload_json or "{}", 1, dkjson.null) or {} -- keep null: it resets an input
-	local cfg = args.config or args
-	for k, v in pairs(cfg) do
-		if v == dkjson.null then
-			build.configTab.input[k] = nil
-		else
-			build.configTab.input[k] = v
-		end
-	end
+	local missing = _tc_set_inputs(args.config or args)
 	build.configTab:BuildModList()
 	_tc_flush()
-	return _tc_ok(_tc_collect_stats_table())
+	local stats = _tc_collect_stats_table()
+	if #missing > 0 then
+		table.insert(stats.warnings, "Not counted, because this build's passive tree has no such quest reward: " .. table.concat(missing, ", ") .. ".")
+	end
+	return _tc_ok(stats)
 end
 
 function tc_config_options()
@@ -2582,6 +2642,16 @@ function tc_config_options()
 				end
 			end
 			table.insert(options, { var = opt.var, type = opt.type, label = opt.label and StripEscapes(opt.label) or "", values = values })
+		end
+	end
+	for _, quest in ipairs(TC_QUEST_REWARDS) do
+		if quest.node then
+			local values
+			if quest.options then
+				values = { "None" }
+				for _, option in ipairs(quest.options) do table.insert(values, option) end
+			end
+			table.insert(options, { var = quest.key, type = values and "list" or "check", label = quest.label, values = values })
 		end
 	end
 	return _tc_ok({ options = options })
@@ -2644,7 +2714,7 @@ function tc_audit_unparsed_mods()
 	local spec = build.spec
 	for nid, node in pairs((spec and spec.allocNodes) or {}) do
 		local n_name = node.dn or node.name or ""
-		if n_name ~= "" then
+		if n_name ~= "" and not node.isQuestReward then
 			table.insert(alloc_node_names, n_name)
 		end
 		local sd = node.sd or {}
@@ -2851,9 +2921,7 @@ function tc_audit_unparsed_mods()
 		custom_mod_blocks = custom_mod_blocks,
 		quest_rewards_on = (function()
 			local on = {}
-			for key, value in pairs((build.configTab and build.configTab.input) or {}) do
-				if tostring(key):match("^quest") and value and value ~= 0 then on[key] = value end
-			end
+			for _, quest in ipairs(TC_QUEST_REWARDS) do on[quest.key] = TC_GetQuest(build.spec, quest) or nil end
 			return on
 		end)(),
 		build_context = {
@@ -2911,7 +2979,7 @@ local function _tc_stab_pass(out, skill, enemyDB)
 	return {
 		hands = hands, duration = out.PoisonDuration, limit = out.PoisonStacksMax,
 		application = out.PoisonUnmitigatedDamage, taken = out.PoisonEffMult,
-		mana_leech = _tc_num(out.ManaLeechRateTotal), life_leech = _tc_num(out.LifeLeechRateTotal),
+		mana_leech = _tc_leech_only(out, "Mana"), life_leech = _tc_leech_only(out, "Life"),
 		magnitude = out.PoisonMagnitudeEffect, base = data.misc.PoisonPercentBase,
 		total = out.TotalDotDPS, poison = out.TotalPoisonDPS or out.PoisonDPS,
 		ground = out.CausticGroundFromPoison or false, rate = out.Speed,
@@ -4082,6 +4150,48 @@ end
 -- PoB2's own weighted search uses an empty item, which hides how weapon rolls multiply each other.
 local _tc_query_mods, _tc_trade_helpers
 
+-- PoB2 0.28.1 renamed the bases of shields and quarterstaves but still looks their modifiers up by the old names, so its table
+-- lacks their life, resistances, damage and more. Its own code adds them once the names are right. Entries it has stay the same.
+local function _tc_load_query_mods()
+	local mods = LoadModule("Data/QueryMods")
+	if not common.classes.TradeQueryGenerator then LoadModule("Classes/TradeQueryGenerator") end
+	local generator = common.classes.TradeQueryGenerator
+	local names, can_spawn
+	for i = 1, 60 do
+		local name, value = debug.getupvalue(generator.ProcessMod, i)
+		if not name then break end
+		if name == "tradeCategoryNames" then names = value end
+		if name == "canModSpawnForItemCategory" then can_spawn = value end
+	end
+	if not names or not can_spawn then return mods end
+	local mask = {}
+	for label, bases in pairs({ Quarterstaff = { "Quarterstaff" }, Buckler = { "Buckler" }, Targe = { "Targe" }, CrestShield = { "Crest Shield" },
+		TowerShield = { "Tower Shield" }, Shield = { "Buckler", "Targe", "Crest Shield", "Tower Shield" } }) do
+		local found = {}
+		for key in pairs(data.itemBaseLists) do
+			for _, base in ipairs(bases) do
+				if key == base or key:sub(1, #base + 1) == base .. ":" then table.insert(found, key) end
+			end
+		end
+		if names[label] and #found > 0 then
+			names[label] = found
+			mask[label] = true
+		end
+	end
+	local holder = setmetatable({ modData = mods }, { __index = generator })
+	for _, list in ipairs({ "Item", "Desecrated", "Bloodmarked", "Corruption" }) do
+		for _, mod in pairsSortByKey(data.itemMods[list] or {}) do
+			for label in pairs(mask) do
+				if can_spawn(mod, label) then
+					generator.ProcessMod(holder, mod, mask)
+					break
+				end
+			end
+		end
+	end
+	return mods
+end
+
 -- Damage and effective HP of one calculator result, as the rankings use them.
 -- With `hit_matters`, toughness also counts the biggest physical hit survived: evasion raises effective HP but not that.
 local function _tc_rank_metric(hit_matters, drafting)
@@ -4185,7 +4295,7 @@ function tc_trade_weights(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
 	local dps_weight, ehp_weight = args.dps_weight or 1, args.ehp_weight or 0.5
 	_tc_trade_helpers = _tc_trade_helpers or LoadModule("Classes/TradeHelpers")
-	_tc_query_mods = _tc_query_mods or LoadModule("Data/QueryMods")
+	_tc_query_mods = _tc_query_mods or _tc_load_query_mods()
 	_tc_flush()
 	local calc_func = build.calcsTab:GetMiscCalculator()
 	-- Passives that only raise the first hit would make some mods look better than they are.
@@ -4240,6 +4350,7 @@ function tc_trade_weights(payload_json)
 	for _, t in ipairs(targets) do
 		local item, slot = t.item, t.slot
 		local query_cat, label = _tc_trade_helpers.getTradeCategory(t.key, item)
+		if label == "Targe" then query_cat = "armour.targe" end -- PoB2 0.28.1 searches for a Focus
 		if label == "Jewel" then label = item.jewelRadiusIndex and "RadiusJewel" or "BaseJewel" end
 		local entry_out = {
 			key = t.key,
@@ -4383,7 +4494,7 @@ function tc_dump_game_data(out_json_path)
 	-- 2. Passive Tree Nodes
 	local passives_out = {}
 	for nid, node in pairs(tree.nodes or {}) do
-		if type(nid) == "number" and node.type ~= "OnlyImage" then
+		if type(nid) == "number" and node.type ~= "OnlyImage" and not node.isQuestReward then
 			local stats_list = {}
 			for _, line in ipairs(node.sd or node.stats or {}) do
 				table.insert(stats_list, tostring(line))
@@ -4490,7 +4601,8 @@ function tc_dump_game_data(out_json_path)
 		local wtypes = {}
 		if ge and ge.weaponTypes then
 			for k, v in pairs(ge.weaponTypes) do
-				if v then table.insert(wtypes, tostring(k)) end
+				-- A shield is not the weapon: skills that need one ask for it with RequiresShield, which skill_types holds.
+				if v and not TC_SHIELD_CLASSES[k] then table.insert(wtypes, tostring(k)) end
 			end
 			table.sort(wtypes)
 		end
@@ -4644,7 +4756,7 @@ function tc_dump_game_data(out_json_path)
 			local slot = base.type or ""
 			if base.weapon or slot == "Wand" or slot == "Sceptre" or slot == "Staff" then
 				slot = "Weapon 1"
-			elseif slot == "Quiver" or slot == "Shield" then
+			elseif slot == "Quiver" or TC_SHIELD_CLASSES[slot] then
 				slot = "Weapon 2"
 			elseif slot == "Ring" then
 				slot = "Ring 1"

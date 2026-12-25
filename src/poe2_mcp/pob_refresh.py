@@ -36,6 +36,7 @@ import time
 from typing import Any, Callable, Iterator
 import uuid
 
+from poe2_mcp import quest_rewards
 from poe2_mcp.config import POB2_DIR
 from poe2_mcp.pob_client import get_pob_client
 
@@ -588,7 +589,7 @@ def _write_launch_lua_with_addon(
         )
 
     base_text = vendor_launch_path.read_text(encoding="utf-8")
-    addon_text = addon_path.read_text(encoding="utf-8")
+    addon_text = quest_rewards.LUA + addon_path.read_text(encoding="utf-8")
     combined_bytes = (
         f"{base_text.rstrip()}\n\n"
         f"{ADDON_BEGIN_MARKER}\n"

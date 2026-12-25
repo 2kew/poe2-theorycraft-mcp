@@ -19,7 +19,7 @@ _WEAPON_ALIASES: dict[str, str] = {
     "1h axe": "One Hand Axe", "knife": "Dagger", "knives": "Dagger", "dagger": "Dagger", "daggers": "Dagger", "dirk": "Dagger",
     "claw": "Claw", "claws": "Claw", "spear": "Spear", "spears": "Spear", "javelin": "Spear",
     "crossbow": "Crossbow", "crossbows": "Crossbow", "xbow": "Crossbow", "bow": "Bow", "bows": "Bow",
-    "quarterstaff": "Staff", "quarterstaves": "Staff", "warstaff": "Staff", "staff": "Staff", "flail": "Flail", "flails": "Flail",
+    "quarterstaff": "Quarterstaff", "quarterstaves": "Quarterstaff", "warstaff": "Quarterstaff", "staff": "Quarterstaff", "flail": "Flail", "flails": "Flail",
     "talisman": "Talisman", "wand": "Wand", "wands": "Wand", "sceptre": "Sceptre", "scepter": "Sceptre", "trap tool": "Trap",
 }  # fmt: skip
 
@@ -52,7 +52,7 @@ def weapon_from_words(text: str | None) -> str | None:
 
 # One-handed weapons a melee character holds with a shield in the other hand. Wands and sceptres cast, so they are left out.
 SHIELD_MAIN_HANDS = ("One Hand Mace", "One Hand Sword", "One Hand Axe", "Flail", "Spear", "Dagger", "Claw")
-_SHIELD_RE = re.compile(r"(?<!energy )\bshields?\b|\bbucklers?\b|\bsword (?:and|&|n) board\b", re.I)
+_SHIELD_RE = re.compile(r"(?<!energy )\bshields?\b|\bbucklers?\b|\btarges?\b|\bsword (?:and|&|n) board\b", re.I)
 _SHIELD_WEAPON_WORDS = (("mace", "One Hand Mace"), ("hammer", "One Hand Mace"), ("sword", "One Hand Sword"), ("axe", "One Hand Axe"))
 
 

@@ -1389,14 +1389,11 @@ def search_datamined_data(
     return results
 
 
-# GGPK ItemClasses names (plural) -> PoB2 `weaponTypes` keys (lower-case). PoB2 labels
-# Quarterstaves as weapon type "Staff" (Data.lua: Staff = { label = "Quarterstaff" }) and
-# unarmed skills as "None".
+# GGPK ItemClasses names (plural) -> PoB2 `weaponTypes` keys (lower-case). PoB2 lists
+# unarmed skills as "None". The game files call a quarterstaff a warstaff.
 _WEAPON_TOKEN_ALIASES = {
-    "quarterstaves": "staff",
-    "quarterstaff": "staff",
-    "staves": "staff",
-    "warstaff": "staff",
+    "warstaff": "quarterstaff",
+    "warstaves": "quarterstaff",
     "unarmed": "none",
 }
 

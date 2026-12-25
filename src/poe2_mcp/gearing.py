@@ -12,7 +12,7 @@ import re
 import sqlite3
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, progression_validation, upgrades
+from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, item_classes, progression_validation, upgrades
 from poe2_mcp.pob_client import PoB2Client
 
 # price: (tiers below the best one, useful (prefixes, suffixes))
@@ -31,7 +31,7 @@ _CLASS_ATTRIBUTES = {
 _RUNE_QUALITY = {"cheap": "", "medium": "Greater ", "expensive": "Perfect "}
 _RUNE_RE = re.compile(r"(Lesser |Greater |Perfect )?\w+ Rune")
 _RUNES_FROM_LEVEL = 30  # sockets have to be added by hand, which is not worth it on gear that lasts an hour
-WEAPON_KINDS = ("Bow", "Crossbow", "Claw", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Spear", "Staff", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Trap")
+WEAPON_KINDS = ("Bow", "Crossbow", "Claw", "Dagger", "Flail", "One Hand Axe", "One Hand Mace", "One Hand Sword", "Quarterstaff", "Spear", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Trap")
 _MANA_REGEN = "#% increased mana regeneration rate"
 _CHAOS = "#% to chaos resistance"
 _MOVEMENT = "#% increased movement speed"
@@ -105,7 +105,7 @@ def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str
     options: list[str] = []
     for kind in weapon_types:
         rows = conn.execute(
-            "SELECT name, req_str, req_dex, req_int FROM bases WHERE item_class = ? AND req_level <= ? AND (item_class != 'Staff' OR sub_type = 'Warstaff') "
+            "SELECT name, req_str, req_dex, req_int FROM bases WHERE item_class = ? AND req_level <= ? "
             "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC",
             (kind, max(level, 1)),
         ).fetchall()
@@ -130,7 +130,7 @@ def equip_best_shield(client: PoB2Client, conn: sqlite3.Connection, build_id: st
     level = int(stats["character"].get("level") or 1)
     have = {a: float((stats.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int")}
     rows = conn.execute(
-        "SELECT name, sub_type, req_str, req_dex, req_int FROM bases WHERE item_class = 'Shield' AND req_level <= ? "
+        f"SELECT name, sub_type, req_str, req_dex, req_int FROM bases WHERE item_class IN {item_classes.SHIELD_SQL} AND req_level <= ? "
         "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name",
         (max(level, 1),),
     ).fetchall()
