@@ -150,7 +150,7 @@ def _factors(monkeypatch: pytest.MonkeyPatch, *factors: float | None) -> list[di
         seen.append(candidate["offense"])
         return factors[len(seen) - 1]
 
-    monkeypatch.setattr(power, "_reachable", SimpleNamespace(effective_factor=factor))
+    monkeypatch.setattr(power, "reachable_damage", SimpleNamespace(effective_factor=factor))
     return seen
 
 
@@ -188,8 +188,12 @@ def test_confirm_measures_reachable_damage_and_applies_the_mana_share(monkeypatc
     client = _Client()
     client.rows["b"] = _row(90.0, raw_dps=120.0, others_dps=30.0)
     found = {"reachable_boss_dps": 80.0, "range": [40.0, 100.0], "confidence": "estimated", "assumptions": ["0.7 of hits land"], "needs": None}
-    module = SimpleNamespace(reach_context=lambda c, b: ("context", b), model=lambda context, stats: found)
-    monkeypatch.setattr(power, "_reachable", module)
+    asked = []
+    module = SimpleNamespace(
+        reach_context=lambda c, b: ("context", b), model=lambda context, stats: found,
+        remeasure=lambda c, b, context: asked.append((b, context)) or found,
+    )  # fmt: skip
+    monkeypatch.setattr(power, "reachable_damage", module)
     ctx = Ctx(client, None, "b", "Spark", 90, "medium", "endgame", {}, frozenset(), Goal("endgame"), 0.0)  # type: ignore[arg-type]
     row, damage = power.confirm(ctx, "b")
     assert row["dps"] == 90 and damage.sheet == 60  # its own damage: reachable damage picks the second skill itself
@@ -197,8 +201,8 @@ def test_confirm_measures_reachable_damage_and_applies_the_mana_share(monkeypatc
     assert damage.assumptions == {"# of hits land"}
     found.update(reachable_boss_dps=None, range=None, confidence="none")
     assert power.confirm(ctx, "b")[1].value is None
-    monkeypatch.setattr(power, "_reachable", None)
-    assert power.confirm(ctx, "b")[1] == Damage(90.0, 90.0, "not_checked", 90.0, 90.0, row=_row(90.0, raw_dps=120.0, others_dps=30.0))
+    # A changed build is measured with the context of the build it came from, and keeps that context.
+    assert not asked and power.confirm(ctx, "b", "old")[1].context == "old" and asked == [("b", "old")]
 
 
 # ---------------------------------------------------------------- measuring and accepting
@@ -241,9 +245,25 @@ def _ctx(client: _Client, **over: Any) -> Ctx:
     return ctx
 
 
+def _reach_module(model: Any, factor: Any = None) -> SimpleNamespace:
+    """A stand-in for reachable_damage: the context is the build id, and `model(build_id)` answers for that build."""
+    return SimpleNamespace(
+        reach_context=lambda c, build_id: (c, build_id), model=lambda context, stats: model(*context),
+        remeasure=lambda c, build_id, context: model(c, build_id), effective_factor=factor or (lambda stats, context: 1.0),
+    )  # fmt: skip
+
+
 @pytest.fixture(autouse=True)
-def _no_reach_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(power, "_reachable", None)
+def _all_reachable(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All of PoB2's damage is reachable, unless a test says otherwise or runs PoB2 itself."""
+    if "end_to_end" in request.node.name:
+        return
+
+    def model(client: Any, build_id: str) -> dict[str, Any]:
+        dps = client.rows[build_id]["dps"]
+        return {"reachable_boss_dps": dps, "range": [dps, dps], "confidence": "measured"}
+
+    monkeypatch.setattr(power, "reachable_damage", _reach_module(model=model))
 
 
 def test_measure_works_in_batches_and_adds_the_setup_reading() -> None:
@@ -267,17 +287,32 @@ def test_rank_keeps_only_better_changes_that_pass_the_gates() -> None:
     assert [c.change["to"]["dps"] for c in power.rank(ctx, changes)] == [120_000, 110_000]
 
 
+def test_an_accepted_build_gets_its_own_context_and_a_failure_there_keeps_the_old_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _Client()
+    ctx = _ctx(client)
+    better = {"to": {"dps": 150_000.0}}
+    assert power.try_change(ctx, better, {"area": "gear", "piece": "Bow"}) and ctx.damage.context == (client, ctx.build_id)
+    kept, row = ctx.build_id, ctx.row
+
+    def broken(c: Any, build_id: str) -> Any:
+        raise RuntimeError("PoB2 stopped")
+
+    monkeypatch.setattr(power.reachable_damage, "reach_context", broken)
+    with pytest.raises(RuntimeError):
+        power.try_change(ctx, {"to": {"dps": 200_000.0}}, {"area": "gear", "piece": "Better bow"})
+    assert ctx.build_id == kept and kept in client.rows and ctx.row == row and len(ctx.receipts) == 1
+
+
 def test_the_shortlist_keeps_unknown_candidates_and_the_confirmation_decides(monkeypatch: pytest.MonkeyPatch) -> None:
     """The guess likes `wrong` best and cannot judge `odd`; the full measurement says the opposite."""
     real = {100_000.0: 50_000.0, 150_000.0: 30_000.0, 90_000.0: 80_000.0}
 
-    def model(context: Any, stats: Any) -> dict[str, Any]:
-        value = real[client.rows[context]["dps"]]
+    def model(client: Any, build_id: str) -> dict[str, Any]:
+        value = real[client.rows[build_id]["dps"]]
         return {"reachable_boss_dps": value, "range": [value, value], "confidence": "derived", "assumptions": []}
 
-    monkeypatch.setattr(power, "_reachable", SimpleNamespace(
-        reach_context=lambda c, build_id: build_id, model=model,
-        effective_factor=lambda stats, context: None if stats["offense"]["cast_rate"] == 9 else 0.5,
+    monkeypatch.setattr(power, "reachable_damage", _reach_module(
+        model=model, factor=lambda stats, context: None if stats["offense"]["cast_rate"] == 9 else 0.5,
     ))  # fmt: skip
     client = _Client()
     client.rows["start"]["raw_dps"] = 100_000.0

@@ -17,7 +17,8 @@ Shortlist, then confirm
 1. ``rank`` measures hundreds of changes at once and orders them by a cheap ``estimate``. It only decides what is worth
    trying. A ``Candidate`` whose ``gain`` is None is *unknown*: it stays in the list, and has to be tried to be judged.
 2. ``commit`` (or ``try_change``) makes the change for real and ``confirm``s it with a full measurement of reachable damage.
-   Only that measurement accepts a step and fills its receipt. Expect it to disagree with the estimate, and try the next one::
+   Only that measurement accepts a step and fills its receipt. Expect it to disagree with the estimate, and try the next one.
+   A try costs about a second, up to three on a heavy build: plan the number of tries around that::
 
     def relink(ctx):
         changes = [{"groups": [{"index": ctx.main_group, "without": ["Heft"], "add": [{"name": "Brutality II", "level": 1}]}]}]
@@ -47,13 +48,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from poe2_mcp import feel_audit, gearing, player_limits
+from poe2_mcp import feel_audit, gearing, player_limits, reachable_damage
 from poe2_mcp.pob_client import PoB2Client
-
-try:  # Arrives with its own branch. Until then nothing is known about reach, and the result says so.
-    from poe2_mcp import reachable_damage as _reachable
-except ImportError:
-    _reachable = None  # type: ignore[assignment]
 
 Row = dict[str, Any]
 Change = dict[str, Any]
@@ -80,8 +76,7 @@ class Damage:
     """The confirmed damage of one real build on a lone boss, from ``confirm``.
 
     ``value`` None means nobody can say (confidence ``none``). It is not zero: zero is an answer, the main skill deals nothing
-    until the build gets what ``needs`` names. ``not_checked`` means the reachable damage module is not there and ``value`` is
-    PoB2's figure for using the skill without a pause."""
+    until the build gets what ``needs`` names."""
 
     value: float | None
     sheet: float  # PoB2's own figure for the same build, limited by mana and life
@@ -104,26 +99,30 @@ def _sheet(row: Row) -> float:
     """PoB2's damage of the counted hits, limited by mana and life. The other ticked skills count only for minions, which fight
     together; for the rest reachable damage decides itself which second skill fills the pauses."""
     total, others = float(row.get("dps") or 0), float(row.get("others_dps") or 0)
-    return total if row.get("minion") or _reachable is None else max(0.0, total - others)
+    return total if row.get("minion") else max(0.0, total - others)
 
 
-def confirm(ctx: Ctx, build_id: str) -> tuple[Row, Damage]:
-    """The full measurement of a real build: its row, and what it can keep up on a boss (one row, one ``get_stats`` and at most
-    six calculations). This decides what is accepted; ``estimate`` never does."""
+def confirm(ctx: Ctx, build_id: str, context: Any = None) -> tuple[Row, Damage]:
+    """The full measurement of a real build: its row, and what it can keep up on a boss. This decides what is accepted;
+    ``estimate`` never does. With the `context` of the build it was changed from, the same number costs about half."""
     row, _ = measure(ctx, [], build_id=build_id)
+    return row, _reach(ctx, build_id, row, context)
+
+
+def _reach(ctx: Ctx, build_id: str, row: Row, context: Any = None) -> Damage:
+    if context is None:
+        context = reachable_damage.reach_context(ctx.client, build_id)
+        found = reachable_damage.model(context, ctx.client.call("get_stats", build_id=build_id)["stats"])
+    else:
+        found = reachable_damage.remeasure(ctx.client, build_id, context)
     sheet = _sheet(row)
-    if _reachable is None:
-        return row, Damage(sheet, sheet, "not_checked", sheet, sheet, row=row)
-    stats = ctx.client.call("get_stats", build_id=build_id)["stats"]
-    context = _reachable.reach_context(ctx.client, build_id)
-    found = _reachable.model(context, stats)
     # Reachable damage leaves mana and life out, so the share of a fight they last is applied to it.
     raw = float(row.get("combined_dps") if row.get("minion") else row.get("raw_dps") or 0)
     share = min(1.0, sheet / raw) if raw > 0 else 1.0
     value, span = found.get("reachable_boss_dps"), found.get("range") or [None, None]
     low, high = (None if x is None else float(x) * share for x in span)
     guessed = frozenset(re.sub(r"[\d.,]+", "#", str(a)) for a in found.get("assumptions") or [])
-    return row, Damage(
+    return Damage(
         None if value is None else float(value) * share, sheet, str(found.get("confidence") or "none"), low, high, guessed,
         found.get("needs"), found.get("limits"), row, context,
     )  # fmt: skip
@@ -134,8 +133,6 @@ def comparable(before: Damage, after: Damage) -> tuple[float, float]:
 
     * Without a number on either side damage cannot be the reason to change: a loss PoB2 shows counts, a gain does not.
     * When `after` is known less well than `before`, or guesses something `before` did not, its low end counts."""
-    if before.confidence == "not_checked" or after.confidence == "not_checked":
-        return before.sheet, after.sheet
     if before.value is None or after.value is None:
         return before.shown, before.shown * min(1.0, after.sheet / before.sheet if before.sheet > 0 else 1.0)
     looser = CONFIDENCE.index(after.confidence) > CONFIDENCE.index(before.confidence) or after.assumptions - before.assumptions
@@ -147,12 +144,10 @@ def estimate(base: Damage, row: Row) -> float | None:
 
     None means unknown: keep the candidate and measure it for real, never read it as 0 or as "no change". The guess scales the
     confirmed damage by the change in PoB2's figure and in ``effective_factor``, which is wrong where a second skill or several hits
-    of the skill carry the damage."""
-    if base.confidence == "not_checked":
-        return _sheet(row)
+    of the skill carry the damage. There it is mostly None, and all candidates have to be tried in the order of PoB2's figure."""
     if base.value is None:
         return comparable(base, Damage(None, _sheet(row), "none"))[1]  # already known: damage cannot be the reason
-    old, new = (_reachable.effective_factor(_candidate(r), base.context) for r in (base.row, row))
+    old, new = (reachable_damage.effective_factor(_candidate(r), base.context) for r in (base.row, row))
     if not old or new is None or base.sheet <= 0:
         return None  # a skill that deals nothing on its own may have just got what it needs
     return base.value * (_sheet(row) / base.sheet) * (new / old)
@@ -400,7 +395,7 @@ def rank(ctx: Ctx, changes: Sequence[Change], *, full: bool = True, min_gain: fl
     base, rows = measure(ctx, changes, full=full)
     anchor = ctx.damage
     if not full:  # the same confirmed build, seen without the other ticked skills
-        anchor = replace(anchor, sheet=_sheet(base), row=base, value=_sheet(base) if anchor.confidence == "not_checked" else anchor.value)
+        anchor = replace(anchor, sheet=_sheet(base), row=base)
     now = ctx.goal.score(base, anchor.shown)
     found = []
     for change, row in zip(changes, rows, strict=True):
@@ -449,7 +444,7 @@ def commit(ctx: Ctx, new_build_id: str, receipt: Receipt, *, min_gain: float = M
     if unknown := receipt.keys() - set(RECEIPT_FIELDS):
         raise ValueError(f"Unknown receipt field(s): {', '.join(sorted(unknown))}.")
     ctx.sessions.add(new_build_id)
-    row, found = confirm(ctx, new_build_id)
+    row, found = confirm(ctx, new_build_id, ctx.damage.context)
     reasons = list(dict.fromkeys([*ctx.goal.gates(ctx.row, row), *ctx.goal.gates(ctx.start, row)]))
     if not reasons:
         reasons = _limit_breaks(ctx, new_build_id)
@@ -462,7 +457,7 @@ def commit(ctx: Ctx, new_build_id: str, receipt: Receipt, *, min_gain: float = M
         ctx.refused.append(f"{receipt['piece']}: {'; '.join(reasons)}")
         discard(ctx, new_build_id)
         return False
-    _accept(ctx, new_build_id, row, found)
+    _accept(ctx, new_build_id, row)
     ctx.receipts.append({
         **dict.fromkeys(RECEIPT_FIELDS), "needs": [], **receipt,
         "damage_pct": _pct(ctx.goal.setup_damage(row, new), ctx.goal.setup_damage(before, old)), "hit_pct": _pct(_hit(row, PHYS), _hit(before, PHYS)),
@@ -517,10 +512,12 @@ def adopt(ctx: Ctx, other: Ctx, receipt: Receipt, *, min_gain: float = MIN_GAIN)
     return True
 
 
-def _accept(ctx: Ctx, build_id: str, row: Row, found: Damage) -> None:
-    if ctx.build_id != ctx.shared.get("start_build"):  # the start is measured again when the goal changes
-        discard(ctx, ctx.build_id)
-    ctx.build_id, ctx.row, ctx.damage = build_id, row, found
+def _accept(ctx: Ctx, build_id: str, row: Row) -> None:
+    # The next comparison needs this build's own context and everything it assumes; ``remeasure`` leaves parts of both out.
+    damage = _reach(ctx, build_id, row)
+    old, ctx.build_id, ctx.row, ctx.damage = ctx.build_id, build_id, row, damage
+    if old != ctx.shared.get("start_build"):  # the start is measured again when the goal changes
+        discard(ctx, old)
 
 
 def _limit_breaks(ctx: Ctx, build_id: str) -> list[str]:
@@ -689,8 +686,10 @@ def push_build(
     Result: ``build_id`` (new), ``given_build_id``, ``skill``, ``level``, ``price``, ``stage``, ``before`` and ``after`` (rows of
     ``measure`` with ``score``, ``damage``, ``damage_range``, ``confidence`` and ``damage_with_setup``), ``conditions``, ``receipts``,
     ``signature``, ``steps`` (what ran, how long, what it gained), ``notes``, ``not_used`` (what was tried and refused, with the reason) and ``seconds``."""
+    started = time.monotonic()
     ctx, named = _open(client, conn, build_id, main_skill, price, stage, player_limits, keep, areas, seconds)
-    started, log, finished = time.monotonic(), [], False
+    log: list[dict[str, Any]] = []
+    finished = False
     first = ctx.damage
     try:
         for round_number in (1, 2):
@@ -711,8 +710,6 @@ def push_build(
             ctx.notes.append("Not every step of the search is built yet: " + ", ".join(e["step"] for e in log if e["result"] == "not built yet") + ".")
         if ctx.damage.confidence == "none":
             ctx.notes.append(f"How often {ctx.skill} can really be used is not known, so no change was made for its damage.")
-        elif ctx.damage.confidence == "not_checked":
-            ctx.notes.append(f"The damage assumes {ctx.skill} is used without a pause. Whether a fight allows that was not checked.")
         elif ctx.damage.needs:
             ctx.notes.append(f"Alone on a boss {ctx.skill} needs something this build does not supply: {ctx.damage.needs}.")
         result = {
