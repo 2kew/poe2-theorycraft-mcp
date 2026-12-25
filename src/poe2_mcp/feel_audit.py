@@ -362,6 +362,14 @@ def _grade_from_score(score: float, fail_count: int) -> str:
     return "D"
 
 
+def _whose(split: dict[str, float]) -> str:
+    """'Blade Vortex 17,603 and Dagger Stab 27,028': whose damage a number is, the main skill first, at most four names."""
+    named = [(name, dps) for name, dps in split.items() if dps or len(split) == 1]
+    if len(named) > 4:
+        named = [*named[:3], (f"{len(named) - 3} others", sum(dps for _, dps in named[3:]))]
+    return _join([f"{name} {dps:,.0f}" for name, dps in named])
+
+
 def audit_build_feel(
     stats: dict[str, Any],
     stage_type: str = "endgame",
@@ -382,8 +390,9 @@ def audit_build_feel(
     """Compute a 6-axis Maxroll-style Feel Good scorecard + playability PASS/WARN/FAIL gates.
 
     ``reachable`` is the result of ``reachable_damage.reachable_damage`` (or ``stats["reachable_damage"]``). It is graded
-    instead of PoB2's number unless the caller brings a rotation or ordinary DPS of its own. With confidence "none" the
-    damage is unknown: ``overall_score`` and ``grade`` are then None.
+    instead of PoB2's number unless the caller brings a rotation or ordinary DPS of its own. What is graded is the whole
+    loop (`reachable_boss_dps`), and ``dps["split"]`` and the note name every skill in it with its share. With confidence
+    "none" the damage is unknown, also when PoB2 shows 0: ``overall_score`` and ``grade`` are then None.
 
     ``stage_type`` accepts ``STAGE_TYPES`` and the aliases in ``resolve_stage_type``; other names raise ValueError.
     ``dps`` in the result names the graded metric, so a guide can print the same number.
@@ -436,11 +445,12 @@ def audit_build_feel(
     reach = (reachable or {}).get("reachable_boss_dps")
     if conditional or guide_dps or ordinary_dps is not None or boss_stats is not None:
         reach, reachable = None, None
-    # A main skill that needs something this build does not bring (corpses, charges) deals nothing on a lone boss: what the
-    # other skill deals is graded, 0 without one, so taking away what a build needs never raises its score.
+    # A main skill that needs something this build does not bring (corpses, charges) deals nothing on a lone boss, or only its
+    # plain part. That is graded, never what another skill deals without it.
     # When nothing says how often the skill is ready there is no damage grade, and without it no total either.
     needs = (reachable or {}).get("needs")
-    unknown = not needs and (reachable or {}).get("confidence") == "none" and not (reachable or {}).get("error") and pob_dps > 0
+    unknown = not needs and (reachable or {}).get("confidence") == "none" and not (reachable or {}).get("error")
+    why_unknown = f"nothing says how often {main_name or 'the main skill'} is ready" if pob_dps > 0 else f"PoB2 shows no damage for {main_name or 'the main skill'}"
     if unknown:
         reach = None
     if needs:
@@ -472,14 +482,23 @@ def audit_build_feel(
         "input_basis": "sustained" if ordinary_is_sustained and ordinary_dps is not None else "rotation" if guide_dps else "reachable" if reach is not None else "raw",
         "full_dps": round(full_dps, 1),
     }
+    whose = beside = ""
     if guide_dps:
         dps_report["note"] = f"The guide reports a rotation estimate. PoB2's {metric_label} is {pob_dps:,.0f}."
     elif reach is not None:
         low, high = reachable.get("range") or (reach, reach)
+        if split := reachable.get("split"):
+            dps_report["split"] = split
+            whose = _whose(split)
+        better = reachable.get("better_without")
+        beside = f" {better['skill']} alone deals more: {better['dps']:,.0f}. That is not graded." if better else ""
+        if better:
+            dps_report["better_without"] = better
         dps_report["note"] = (
             f"What this build can keep up on a lone boss: {reachable.get('loop')} PoB2's {metric_label} is {pob_dps:,.0f}. "
             + (f"It could be far more or far less. One thing decides it: {reachable['range_decided_by']}." if reachable.get("range_decided_by")
                else f"Likely range {low:,.0f} to {high:,.0f} ({reachable.get('confidence')}).")
+            + (f" Whose damage this is: {whose}." if whose else "") + beside
         )
     elif (reachable or {}).get("confidence") == "none":
         dps_report["note"] = f"Graded on PoB2's {metric_label}. The damage this build can keep up could not be worked out."
@@ -523,7 +542,7 @@ def audit_build_feel(
         boss_score = _clamp(_log_curve(graded_dps, tgt["dps_floor"], tgt["dps_good"], tgt["dps_great"]) - ramp_penalty)
     dps_report["graded_value"] = round(graded_dps, 1)
     dps_report["graded_on"] = "sustained" if graded_dps != eff_dps else ("guide" if guide_dps else "ordinary" if ordinary_dps is not None else "reachable" if reach is not None else "raw")
-    shown = f"{dps_label} ({eff_dps:,.0f}" + (f", about {graded_dps:,.0f} sustained over a long fight)" if graded_dps != eff_dps else ")")
+    shown = f"{dps_label} ({eff_dps:,.0f}" + (f" from {whose}" if whose else "") + (f", about {graded_dps:,.0f} sustained over a long fight)" if graded_dps != eff_dps else ")")
     if conditional:
         note = ("Recorded damage divided by the observed time window. Repeatability is unverified." if observed else
                 f"{cycle_skill} needs a timed rotation. The PoB snapshot cannot establish sustained damage.")
@@ -532,11 +551,15 @@ def audit_build_feel(
         shown = f"Recorded cycle DPS ({observed:,.0f})" if observed else note
     if needs:
         missing = f"{main_name or 'The main skill'} needs {needs}, and this build shows no way to get that on a lone boss."
-        dps_report.update(needs=needs, note=f"{missing} Graded on what the rest of the build deals there: {eff_dps:,.0f}. PoB2's {metric_label} is {pob_dps:,.0f}, as if it were always ready.")
-        shown = f"{missing} What the rest of the build deals ({eff_dps:,.0f})"
+        plain = bool(reachable.get("main_skill_dps"))
+        left = "What it deals without that" if plain else "What the other minions deal" if eff_dps > 0 else "Its damage there"
+        dps_report.update(needs=needs, note=f"{missing} {left} is graded: {eff_dps:,.0f}{f' ({whose})' if eff_dps > 0 else ''}.{beside} PoB2's {metric_label} is {pob_dps:,.0f}" + ("." if plain else ", as if it were always ready."))
+        shown = f"{missing} {left} ({eff_dps:,.0f})"
     if unknown:
-        note = f"Damage is not graded: nothing says how often {main_name or 'the main skill'} is ready on a lone boss."
-        dps_report.update(value=None, graded_value=None, graded_on="ungraded", sustained_dps=None, note=f"{note} PoB2's {metric_label} is {pob_dps:,.0f}, as if it were always ready.")
+        why = str(reachable.get("loop") or "")
+        note = f"Damage is not graded: {why_unknown}" + (" on a lone boss." if pob_dps > 0 else ".")
+        dps_report.update(value=None, graded_value=None, graded_on="ungraded", sustained_dps=None,
+                          note=note + (f" PoB2's {metric_label} is {pob_dps:,.0f}, as if it were always ready." if pob_dps > 0 else "" if why.startswith("PoB2 shows no") else f" {why}"))
         boss_score = None
     if conditional and observed is None:
         gates.append({"status": "FAIL", "category": "DPS", "message": note})
@@ -545,7 +568,7 @@ def audit_build_feel(
     elif graded_dps < tgt["dps_floor"]:
         gates.append({"status": "FAIL", "category": "DPS", "message": f"{shown} is low for {place}, where {tgt['dps_floor']:,.0f} is a safe minimum."})
     elif needs and graded_dps >= tgt["dps_good"]:
-        gates.append({"status": "WARN", "category": "DPS", "message": f"{shown} is comfortable for {place}, but the main skill adds nothing to it."})
+        gates.append({"status": "WARN", "category": "DPS", "message": f"{shown} is comfortable for {place}, but the main skill " + ("only deals its plain part." if plain else "adds nothing to it.")})
     elif graded_dps < tgt["dps_good"]:
         gates.append({"status": "WARN", "category": "DPS", "message": f"{shown} is enough for {place}, but fights are slow below {tgt['dps_good']:,.0f}."})
     else:
@@ -800,6 +823,8 @@ def audit_build_feel(
     if any(g["status"] == "FAIL" and g["category"] in ("Mana Sustain", "Life Sustain", "Fragile") for g in gates):
         # Mana: the damage it is graded on is not what a long fight gets. Fragile: ordinary hits kill it. C at best.
         graded = min(graded, 6.1)
+    if reach is not None and graded_dps <= 0:
+        graded = min(graded, 6.1)  # a main skill that deals nothing to a boss: C at best, however good the rest is
     # Unknown damage: the other five axes say nothing about the whole, so there is no total and no letter.
     total, grade = (None, None) if unknown else (overall, _grade_from_score(graded, fail_cnt))
 
@@ -815,7 +840,7 @@ def audit_build_feel(
         else:
             verdict = f"Risky for {place}. Below the safe minimum: {_join(broken)}." + (" Its damage is not graded." if unknown else "")
     elif unknown:
-        verdict = f"No total for {place}: nothing says how often {main_name or 'the main skill'} is ready, so its damage is not graded."
+        verdict = f"No total for {place}: {why_unknown}, so its damage is not graded."
         if weak:
             verdict += f" It also has a weak spot: {_join(weak)}."
     elif needs:
