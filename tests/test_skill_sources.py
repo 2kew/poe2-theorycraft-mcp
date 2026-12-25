@@ -57,7 +57,7 @@ def test_socketed_skills_follow_the_text_of_the_gem_that_carries_them(conn):
     assert "Comet" in totem and "Boneshatter" not in totem and "Frost Bomb" not in totem  # no Skills with Cooldowns in a Spell Totem
     assert "Earthquake" in mace and not mace & {"Comet", "Ice Strike"}
     assert "Comet" in critical and not critical & {"Spell Totem", "Incinerate"}
-    assert skill_sources.payload_candidates(conn, _row(conn, "Hand of Chayula"), 88) == [] or skill_sources.kind_of(_row(conn, "Hand of Chayula")) == "direct"
+    assert skill_sources.kind_of(_row(conn, "Hand of Chayula")) == "direct"  # it hits by itself: the Mark in it is not its damage
 
 
 def test_a_granted_skill_needs_its_ascendancy_class_and_level(conn):
@@ -74,14 +74,14 @@ def test_a_granted_skill_needs_its_ascendancy_class_and_level(conn):
 
 
 def test_a_payload_is_refused_where_nothing_can_be_socketed(conn):
-    with pytest.raises(ValueError, match="Nothing is socketed in Boneshatter"):
+    with pytest.raises(ValueError, match="Boneshatter and Comet are two skills the player presses"):
         drafting._read_skill(conn, "Boneshatter", 60, "Comet")
     with pytest.raises(ValueError, match="'Nonsense' is not a skill gem"):
         drafting._read_skill(conn, "Spell Totem", 60, "Nonsense")
 
 
 def test_an_ascendancy_lists_the_damage_skills_it_grants_but_not_its_forms(conn):
-    assert skill_sources.granted_by(conn, "Smith of Kitava") == ["Manifest Weapon"] or "Manifest Weapon" in skill_sources.granted_by(conn, "Smith of Kitava")
+    assert "Manifest Weapon" in skill_sources.granted_by(conn, "Smith of Kitava")
     assert "Exsanguinate" in skill_sources.granted_by(conn, "Blood Mage")
     assert "Demon Form" not in skill_sources.granted_by(conn, "Infernalist")
 

@@ -869,17 +869,19 @@ def _choose_command(client: Any, conn: sqlite3.Connection, build_id: str, skill:
     skill["assumptions"].append(f"The minion uses {best['name']} whenever it is ready" + (f", and nothing in between (its {rows[0]['name']} alone deals {rows[0]['dps'] / best['dps']:.0%} of that)" if best["index"] != 1 and rows[0]["dps"] > 0 else ""))
 
 
-def _finished_power(client: Any, build_id: str, level: int) -> None:
+def _finished_power(client: Any, build_id: str, level: int, attributes: bool = False) -> None:
     """Give a comparison copy about the power tree and gear add by this level. Energy grows with critical hits and damage, so on a
-    bare character a trigger hardly ever goes off and the comparison of what sets it off would mean nothing."""
+    bare character a trigger hardly ever goes off and the comparison of what sets it off would mean nothing.
+    `attributes`: also those a full-level gem needs, where the caller lowers a gem to what the character can use."""
     share = min(1.0, level / 90)
     client.call("set_custom_mods", build_id=build_id, group_title="poe2-tc: comparison only", mods=[
         f"{250 * share:.0f}% increased Damage", f"{200 * share:.0f}% increased Critical Hit Chance", f"{100 * share:.0f}% increased Critical Damage Bonus",
-        f"{30 * share:.0f}% increased Attack Speed", f"{30 * share:.0f}% increased Cast Speed"])
+        f"{30 * share:.0f}% increased Attack Speed", f"{30 * share:.0f}% increased Cast Speed", *(["+200 to all Attributes"] if attributes else [])])
 
 
-def _source_rows(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, weapon_type: str | None, limits: dict[str, Any]) -> list[dict[str, Any]]:
-    """Skills a player could press to set the main one off, strongest first."""
+def _source_rows(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, weapon_type: str | None, limits: dict[str, Any], later: bool = False) -> list[dict[str, Any]]:
+    """Skills a player could press to set the main one off, strongest first. `later`: the caller checks the attributes itself on the
+    finished build, whose gem level can be a few lower; the ranking looks at a character without gear."""
     from poe2_mcp import drafting
 
     cls = _class_name(client.call("get_stats", build_id=build_id)["stats"])
@@ -887,7 +889,7 @@ def _source_rows(client: Any, conn: sqlite3.Connection, build_id: str, skill: di
     tags = set(skill.get("fed_by") or ()) or ({t} if (t := source_tag(row)) else set())
     ranked = drafting.rank_main_skills(client, conn, cls, level, weapon_type=skill.get("fixed_weapon") or weapon_type, top=40, player_limits=limits or None)
     rows = [r for r in ranked["skills"] or ranked.get("with_weapons_unusual_for_the_class", [])
-            if not any(r.get(k) for k in ("needs_setup", "needs_resource", "minions", "attributes_missing", "held_down", "setup_requirement", "off_hand"))
+            if not any(r.get(k) for k in ("needs_setup", "needs_resource", "minions", "held_down", "setup_requirement", "off_hand", *(() if later else ("attributes_missing",))))
             and not {"totem", "trap"} & set(r["tags"]) and r["skill"] != skill.get("payload")]
     kept = [r for r in rows if (not tags or tags <= _all_tags(conn, r["skill"])) and _dependable_named(conn, r["skill"])]
     if not kept:
@@ -1300,7 +1302,7 @@ def with_granting_items(gear: list[dict[str, Any]], grants_needed: list[dict[str
         slot = {"Weapon": "Weapon 1", "Ring": "Ring 1"}.get(g["slot"], g["slot"])
         entry = next((e for e in out if e["slot"] == slot), {"slot": slot, "priority_stats": []})
         named = {"unique_option": g["name"]} if g["kind"] == "unique" else {"target_base": g["name"]}
-        first = f"Grants the main skill ({g['skill']})" if g.get("skill") else "Grants the main skill"
+        first = f"Gives its charges: {g['gives']}" if g.get("gives") else f"Grants the main skill ({g['skill']})" if g.get("skill") else "Grants the main skill"
         out = [{**entry, **named, "priority_stats": [first, *entry["priority_stats"]]}, *(e for e in out if e["slot"] != slot)]
     return out
 

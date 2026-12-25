@@ -64,6 +64,8 @@ def boss_damage(stats: dict[str, Any], reachable: dict[str, Any], graded: dict[s
         out["whole_build"] = {"dps": round(whole * paid, 1), "split": {k: round(v * paid, 1) for k, v in split.items()}}
     if better := reachable.get("better_without"):
         out["better_without"] = better
+        if not whole:  # the player still has a skill to use there, and 0 for the whole build would hide it
+            out["whole_build"] = {"dps": round(better["dps"], 1), "split": {name: 0.0, better["skill"]: round(better["dps"], 1)}, "not_graded": True}
     if told := carried_by_others(name, {**reachable, "main_skill_dps": named * paid, "reachable_boss_dps": whole * paid, "split": {k: v * paid for k, v in split.items()}}):
         out["who_deals_the_damage"] = told
     out["what_limits_it"] = [f"{x['factor']}: {x['arithmetic']}" for x in [*reachable.get("limits", []), *reachable.get("boosts", [])]]
@@ -91,7 +93,9 @@ def quote(sheet: dict[str, Any], stats: dict[str, Any], reachable: dict[str, Any
         first += f" Give it as an estimate from {found['range'][0]:,.0f} to {found['range'][1]:,.0f}." if found["how_sure"] == "estimated" else ""
     if "who_deals_the_damage" in found:
         first += f" {found['who_deals_the_damage']}"
-    if "whole_build" in found:
+    if found.get("whole_build", {}).get("not_graded"):
+        first += f" All the damage there is {found['better_without']['skill']}'s: {found['whole_build']['dps']:,.0f}. The build is graded on {found['skill']}, so it gets no credit for it."
+    elif "whole_build" in found:
         first += f" The whole loop deals {found['whole_build']['dps']:,.0f}, and that is what is graded: {_names(found['whole_build']['split'])}."
     return {"main_skill": value, **{k: found[k] for k in ("range", "whole_build", "better_without") if k in found},
             "all_skills_together": found.get("whole_build", found)["dps"], **kept, "note": f"{first} PoB2's own figures: {sheet['note']}", "pob2": own}
@@ -102,6 +106,8 @@ def rotation_profile(stage: dict[str, Any], found: dict[str, Any] | None) -> Non
     profiles = stage["damage_profiles"]
     ordinary = profiles["ordinary"]
     if not found or found["dps"] is None:
+        return
+    if found.get("whole_build", {}).get("not_graded"):
         return
     whole = found.get("whole_build", found)["dps"]
     if not ordinary.get("dps") or abs(whole / ordinary["dps"] - 1) < 0.01:

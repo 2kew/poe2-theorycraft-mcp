@@ -483,8 +483,18 @@ local function _tc_unused_slots()
 		local slot = tab.slots[name]
 		return slot and _tc_num(slot.selItemId) ~= 0 and tab.items[slot.selItemId] or nil
 	end
+	-- Hollow Palm Technique and a skill that only works without a weapon want the hand empty.
+	local bare = false
+	for _, node in pairs(build.spec.allocNodes or {}) do bare = bare or node.dn == "Hollow Palm Technique" end
+	local main = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player and build.calcsTab.mainEnv.player.mainSkill
+	local kinds = main and main.activeEffect and main.activeEffect.grantedEffect and main.activeEffect.grantedEffect.weaponTypes
+	if type(kinds) == "table" and kinds["None"] then
+		local other = false
+		for kind, on in pairs(kinds) do other = other or (on and kind ~= "None") end
+		bare = bare or not other
+	end
 	for _, name in ipairs({ "Weapon 1", "Helmet", "Body Armour", "Gloves", "Boots", "Amulet", "Ring 1", "Ring 2", "Belt", "Flask 1", "Flask 2" }) do
-		if not item_in(name) then
+		if not item_in(name) and not (bare and name == "Weapon 1") then
 			table.insert(found, name .. ": empty")
 		end
 	end
@@ -1565,6 +1575,8 @@ local function _tc_collect_stats_table()
 				variant_id = gem.gemData and gem.gemData.variantId or nil,
 				granted_effect_id = ge_id,
 				level = gem.level or 1,
+				-- attributes the gem asks for at this level
+				needs = not (ge and ge.support) and gem.reqStr and { str = gem.reqStr, dex = gem.reqDex, int = gem.reqInt } or nil,
 				quality = gem.quality or 0,
 				enabled = gem.enabled ~= false,
 				count = (gem == grp.gemList[1] and grp.groupCount) or gem.count or 1,

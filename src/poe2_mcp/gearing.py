@@ -97,8 +97,9 @@ def _weights(goal: str, now: dict[str, Any], stage: str) -> tuple[tuple[float, f
     return upgrades.GOALS["balanced"], hit < 1.5
 
 
-def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str, weapon_types: list[str]) -> str | None:
-    """The base of these weapon types that gives the main skill the most damage at the character's level."""
+def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str, weapon_types: list[str], spare: float = 0) -> str | None:
+    """The base of these weapon types that gives the main skill the most damage at the character's level. `spare`: attribute points
+    the tree and gear, still to come, can surely add; without it a base above what the skill gem itself needs is passed over."""
     stats = client.call("get_stats", build_id=build_id)["stats"]
     level = int(stats["character"].get("level") or 1)
     have = {a: float((stats.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int")}
@@ -117,7 +118,7 @@ def best_weapon_base(client: PoB2Client, conn: sqlite3.Connection, build_id: str
     res = client.call("measure_changes", build_id=build_id, drafting=True, changes=[{"slot": "Weapon 1", "raw": _plain(conn, "Weapon 1", b, level)} for b in options])
     # A base the character cannot hold yet is no option; the shortfall the skill gem causes itself is the same for all.
     short = [sum((r.get("unmet") or {}).values()) for r in res["results"]]
-    fits = [i for i in range(len(options)) if short[i] <= min(short)]
+    fits = [i for i in range(len(options)) if short[i] <= min(short) + spare]
     best = max(fits, key=lambda i: res["results"][i]["dps"])
     return options[best] if res["results"][best]["dps"] > 0 else None
 
