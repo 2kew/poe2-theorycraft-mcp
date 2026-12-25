@@ -866,6 +866,13 @@ def _regrade(audit: dict[str, Any], scores: dict[str, Any], gates: list[dict[str
     return min((letter, old), key=_GRADES.index) if old in _GRADES else letter
 
 
+def _grade_words(card: dict[str, Any], missing: str = "-") -> str:
+    """'B (7.1/10)', or 'not graded' when the audit could not work out a total."""
+    if "overall_score" in card and card["overall_score"] is None:
+        return "not graded"
+    return f"{card.get('grade', missing)} ({card.get('overall_score', 0)}/10)"
+
+
 def _rescored(audit: dict[str, Any], scores: dict[str, Any], gates: list[dict[str, Any]]) -> dict[str, Any]:
     """overall_score and grade after a correction lowered component scores.
 
@@ -4942,12 +4949,12 @@ __EXTRA_CSS__
     if (card) card.style.display = hasScores ? "" : "none";
     document.querySelectorAll(".grade-box").forEach(el => { el.style.display = hasScores ? "" : "none"; });
     if (!hasScores) return;
-    const total = Number(fa.overall_score || 0).toFixed(1);
-    set("gradeLetter", fa.grade || "");
+    const graded = fa.overall_score !== null, total = Number(fa.overall_score || 0).toFixed(1);
+    set("gradeLetter", graded ? fa.grade || "" : "?");
     // Each stage has its own grade: say which one this is, so a C at level 20 is not read as the build's grade.
-    set("gradeSub", total + " / 10 playability" + (DATA.stages.length > 1 ? " at the stage " + st.label : ""));
+    set("gradeSub", (graded ? total + " / 10 playability" : "Not graded: damage unknown") + (DATA.stages.length > 1 ? " at the stage " + st.label : ""));
     set("scoreTitle", "How It Plays: Scores and Checks" + (DATA.stages.length > 1 ? " for " + st.label : ""));
-    set("scoreBadge", (DATA.stages.length > 1 ? "This stage: " : "") + (fa.grade || "") + " (" + total + "/10)");
+    set("scoreBadge", (DATA.stages.length > 1 ? "This stage: " : "") + (graded ? (fa.grade || "") + " (" + total + "/10)" : "not graded"));
     const body = document.getElementById("scoreBody");
     if (body) body.innerHTML = '<div class="score-grid"><div class="radar-wrap">' + radarSvg(scores) + '</div><div class="bars-wrap">' +
       SCORE_AXES.filter(([key]) => scores[key]).map(([key, label]) => {
@@ -6206,7 +6213,7 @@ def render_guide_markdown(spec: BuildGuideSpec, share_code: str) -> str:
     lines = [
         f"# {spec.title}",
         "",
-        f"**Patch:** {patch_label(spec.patch)} | **Class:** {spec.base_class} -> {spec.ascendancy} | {f'**Cost:** {budget_label(spec.budget)} | ' if spec.budget else ''}**Feel Grade:** {sc.get('grade', 'A')} ({sc.get('overall_score', 0)}/10)",
+        f"**Patch:** {patch_label(spec.patch)} | **Class:** {spec.base_class} -> {spec.ascendancy} | {f'**Cost:** {budget_label(spec.budget)} | ' if spec.budget else ''}**Feel Grade:** {_grade_words(sc, 'A')}",
         "",
         spec.overview,
         "",
@@ -7173,7 +7180,7 @@ def serve_guides_ui(
                         f'background:#131823;border:1px solid #2a344a;border-radius:10px;color:#e8ecf4;text-decoration:none;">'
                         f'<div style="display:flex;justify-content:space-between;align-items:center;">'
                         f'<strong style="font-size:16px;">{html.escape(g["title"])}</strong>'
-                        f'<span style="color:#f59e0b;font-weight:800;">{html.escape(str(g["grade"]))} ({g["score"]}/10)</span></div>'
+                        f'<span style="color:#f59e0b;font-weight:800;">{html.escape(_grade_words({"grade": g["grade"], "overall_score": g["score"]}))}</span></div>'
                         f'<div style="font-size:12px;color:#9aa6bd;margin-top:4px;">Patch {html.escape(g["patch"])} &bull; {html.escape(g["class"])} &bull; {html.escape(g["budget"])} &bull; {g["stages"]} stages</div>'
                         f'</a>'
                     )

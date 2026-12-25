@@ -9,25 +9,27 @@ build, then works out one button loop against a lone boss that starts with no ch
 (`model`) is plain Python on the measured numbers, so every limit can be tested without PoB2.
 
 What PoB2 0.28.1 already counts and this file must not add again (checked by toggling each on a live build): crossbow
-reload, grenade and trap cooldowns, Snipe's draw time, one Twister hit per second, Thunderstorm's two strikes a second,
-Bonestorm's release rate, two Volcano sprays a second, Exposure from a skill in the build, curses in the build, damage
-per charge once "Do you use ... Charges?" is on, and shock once "Is the enemy Shocked?" is on.
+reload, grenade and trap cooldowns, Snipe's draw time, one Twister hit per second, at most two Thunderstorm strikes a
+second, Bonestorm's release rate, two Volcano sprays a second, how often a trigger gem goes off from the Energy the build
+makes, Exposure from a skill in the build, curses in the build, damage per charge once "Do you use ... Charges?" is on,
+and shock once "Is the enemy Shocked?" is on.
 
 Three rules keep the numbers honest. The part of the skill that is selected in PoB2 is never taken as free: the plain part
 is the base and the others are added at the rate the build can pay for. Whatever PoB2 or the game data does not say is in
 ASSUMED and makes the result "estimated", with a range. When nothing says how often a skill is ready, there is no number.
 
-For ranking code: call `reach_context(client, build_id)` once for the build being changed, then
-`effective_factor(candidate_stats, context)` for every candidate. It can be None (unknown): see there.
+For ranking code: call `reach_context(client, build_id)` once for the build being changed. `effective_factor(candidate_stats,
+context)` makes a rough shortlist (None = unknown), and `remeasure(client, build_id, context)` gives the number to rank the
+finalists by, after the change was made to the live session.
 """
 from __future__ import annotations
 
 import math
 import re
-from collections import OrderedDict
 from typing import Any, Callable
 
 SCENARIOS = ("low", "value", "high")
+USELESS_RANGE = 10.0  # a high end more than this many times the low end says nothing: name what decides it instead
 MAX_ROWS = 6  # PoB2 calculations per call: the main skill's parts plus at most two other skills
 
 # Guesses, used only where neither the build nor the game data gives a number. low / value / high.
@@ -65,6 +67,10 @@ ASSUMED: dict[str, tuple[float, float, float, str]] = {
     "blood_used": (0.5, 0.8, 1.0, "share of the stacked Corrupted Blood that the second skill uses up"),
     "drill_share": (0.33, 0.5, 0.67, "share of the time spent in the drill instead of the three stabs"),
     "stage_attack_times": (1.5, 1.0, 0.75, "attack times one held stage takes"),
+    "boss_radius_m": (0.5, 1.2, 2.5, "size of the boss as a radius in metres, which decides how many of the impacts scattered over an area hit it"),
+    "invocation_used": (0.7, 0.9, 1.0, "share of the stored Energy you turn into spells in time, because the Invocation is a button you press yourself"),
+    "curse_delay_hidden": (0.0, 0.0, 1.0, "share of the Curse's delay that is hidden by casting the next Curse early"),
+    "spin_hits": (1.0, 1.0, 3.0, "hits of one use on the same enemy; the game text says 'a series of spinning Strikes', PoB2 counts one and the data gives no number"),
 }
 
 SHOCK_SECONDS = 8.0  # PoB2 Data/Misc.lua BaseShockDuration
@@ -86,7 +92,7 @@ PARTS: dict[tuple[str, str], tuple[str, str]] = {
     ("Earthquake", "Aftershock"): ("delayed", "The Jagged Ground erupts in a powerful Aftershock after its Detonation Time"),
     ("Supercharged Slam", "Aftershock"): ("with", "followed by Aftershocks dealing damage in a larger area"),
     ("Boneshatter", "Shockwave"): ("primed", "Heavy Stunning enemies creates a Shockwave"),
-    ("Snipe", "Explosion"): ("perfect", "Releasing with Perfect Timing causes the arrow to explode on impact"),
+    ("Snipe", "Explosion"): ("perfect_extra", "Releasing with Perfect Timing causes the arrow to explode on impact"),
     ("Snipe", "Icy Blast"): ("freeze", "Consuming Freeze enhances the explosion"),
     ("Perfect Strike", "Perfect Strike"): ("perfect", "Releasing with Perfect Timing will create a damaging wave"),
     ("Fragmentation Rounds", "Vs Frozen"): ("freeze", "Bolts that hit a Frozen enemy Consume the Freeze and cause an explosion"),
@@ -155,11 +161,6 @@ _LABELS: tuple[tuple[str, str], ...] = (
 # Glory builders this file can put a rate on: the end of the stat's name.
 _GLORY_EVENTS = ("heavy_stun", "attack_hit", "elemental_hit", "chaos_hit", "freeze", "ignite")
 
-# What PoB2 leaves out and the game data gives no number for: said out loud, never added.
-UNCOUNTED: dict[str, str] = {
-    "Whirling Assault": "The game text says 'a series of spinning Strikes'. PoB2 counts one hit per use and the data gives no number of hits, so the real damage may be higher.",
-}
-
 
 def _num(value: Any) -> float:
     try:
@@ -213,6 +214,26 @@ def _support_stats(fact: dict) -> dict[str, tuple[float, str]]:
     return out
 
 
+def _landing(row: dict, stats: dict[str, float], boss: float) -> tuple[float, str] | None:
+    """Share of PoB2's hits per second that find a boss of `boss` metres radius, for skills whose impacts are scattered
+    over an area. The game data names both radii, the time between two impacts and how soon one enemy can be hit again."""
+    first, second = _num(stats.get("active_skill_base_area_of_effect_radius")), _num(stats.get("active_skill_base_secondary_area_of_effect_radius"))
+    again = _num(stats.get("rain_hit_delay_ms")) or _num(stats.get("lightning_storm_hit_prevention_duration_ms"))
+    shown = _num(row.get("hit_speed"))
+    if not (first and second and again and shown):
+        return None
+    every = next((_num(stats[k]) for k in ("rain_of_arrows_delay_per_arrow", "fire_storm_fireball_delay_ms", "lightning_storm_hit_frequency_ms") if _num(stats.get(k))), 0.0)
+    falling = 1000 / every if every else shown
+    if stats.get("rain_of_arrows_delay_per_arrow") and _num(row.get("projectiles")) and _num(row.get("cast_rate")):
+        falling = min(falling, _num(row["projectiles"]) * _num(row["cast_rate"]))
+    metres = (_num(row.get("radius_m")) or first / 10) / first  # PoB2 gives the first radius with this build's area of effect
+    impact, area = min(first, second) * metres, max(first, second) * metres
+    share = min(1.0, ((impact + boss) / area) ** 2)
+    landed = min(shown, falling * share)
+    return landed / shown, (f"{falling:.1f} impacts/s over {area:.1f} m, each {impact:.1f} m wide, on a boss of {boss:.1f} m: "
+                            f"(({impact:.1f} + {boss:.1f}) / {area:.1f})^2 = {share:.0%} hit = {landed:.2f} of the {shown:.2f} hits/s PoB2 counts")
+
+
 def main_fact(data: dict) -> dict | None:
     return next((f for f in data.get("facts") or [] if f.get("is_main")), None)
 
@@ -260,8 +281,9 @@ def filler_candidates(data: dict) -> list[dict]:
 class _Case:
     """One scenario (low, value or high) of one build. Collects the sum and the sentences that explain it."""
 
-    def __init__(self, data: dict, stats: dict, scenario: str) -> None:
+    def __init__(self, data: dict, stats: dict, scenario: str, moved: dict[str, str] | None = None) -> None:
         self.data, self.k, self.main = data, scenario, main_fact(data) or {}
+        self.moved = moved or {}  # single guesses taken from another scenario, to see which one decides the range
         self.off = stats.get("offense") or {}
         self.sheet = _num(self.off.get("combined_dps"))
         self.name = self.main.get("base_name") or self.main.get("name") or self.off.get("main_skill_name") or "the main skill"
@@ -285,23 +307,48 @@ class _Case:
         self.fixed = 0.0  # damage paid for with charges or Infusions: the time spent earning them does not lower it again
         self.rate = 0.0  # uses of the main skill per second in the loop
         self.parried = False  # the parried hits are already spent on charges
-        self.pressed: dict[tuple, float] = {}  # setup button -> share of the time it takes, each button once
+        self.pressed: dict[tuple, tuple[float, str, float]] = {}  # setup button -> (share of the time it takes, name, presses per second), each button once
+        self.optional = False  # the main skill is only used when it is ready, so the build never does worse than the other skill alone
         self.unknown = False  # nothing to measure: reachable only from the other skill
         self.no_answer = ""  # the game data cannot settle how often the main skill is ready
         self.needs = ""  # what a lone boss does not give and without which the main skill deals nothing
         by_id = {(f["group"], f["skill"]): f for f in data.get("facts") or []}
+        self._scatter(by_id)
         plain = [r for r in self.others if (f := by_id.get((r["group"], r["skill"]))) and _is_button(f) and _own_button(f, data) and _num(r.get("speed")) > 0]
         self.fill = max(plain, key=lambda r: _num(r.get("combined_dps")), default=None)
+        if self.fill and "scatter" in self.fill:
+            self.guess("boss_radius_m")
         self.fill_types = set((by_id.get((self.fill["group"], self.fill["skill"])) or {}).get("types") or []) if self.fill else set()
 
+    def _scatter(self, by_id: dict[tuple, dict]) -> None:
+        """Storms and rains drop their impacts at random over an area. PoB2 lets every one of them hit the boss."""
+        def scaled(row: dict, stats: dict[str, float], main: bool) -> dict:
+            got = _landing(row, stats, ASSUMED["boss_radius_m"][self._place("boss_radius_m")])
+            if not got:
+                return row
+            share, text = got
+            if main:
+                self.guess("boss_radius_m")
+                if int(row["stat_set"]) == self.base_index():
+                    self.note("limit", "impacts that hit the boss", share, f"{self.name}: the impacts fall scattered over an area; PoB2 lets all of them hit", text)
+            burning = sum(dps for dps, _ in self._burns(row))
+            hits = max(0.0, _num(row.get("combined_dps")) - burning)
+            return {**row, "scatter": share, "combined_dps": hits * share + burning, "hit_speed": _num(row.get("hit_speed")) * share}
+
+        self.rows = {i: scaled(r, {**self.stats, **self._part_stats(i)}, True) for i, r in self.rows.items()}
+        self.others = [scaled(r, _set_stats(by_id.get((r["group"], r["skill"])) or {}), False) for r in self.others]
+
     # -- small helpers -------------------------------------------------------------------------------------------
+    def _place(self, name: str) -> int:
+        return {"low": 0, "value": 1, "high": 2, "clear": 2}[self.moved.get(name, self.k)]
+
     def guess(self, name: str) -> float:
         low, value, high, why = ASSUMED[name]
         self.guessed.add(name)
         text = f"Assumed {why}: {value:.3g} (range {min(low, high):.3g} to {max(low, high):.3g})."
         if text not in self.assumptions:
             self.assumptions.append(text)
-        return {"low": low, "value": value, "high": high, "clear": high}[self.k]
+        return (low, value, high)[self._place(name)]
 
     def note(self, kind: str, factor: str, value: Any, source: str, math_text: str) -> None:
         entry = {"factor": factor, "value": round(value, 3) if isinstance(value, float) else value, "source": source, "arithmetic": math_text}
@@ -387,11 +434,11 @@ class _Case:
         """Pressing another skill `per_s` times a second takes its use time away from the main skill. Each button counts once."""
         if not fact.get("is_main") and per_s > 0:
             key = (fact["group"], fact["skill"])
-            self.pressed[key] = max(self.pressed.get(key, 0.0), per_s * self.use_time(fact))
+            self.pressed[key] = max(self.pressed.get(key, (0.0, "", 0.0)), (per_s * self.use_time(fact), str(fact.get("name")), per_s))
 
     @property
     def busy(self) -> float:
-        return min(0.9, sum(self.pressed.values()))
+        return min(0.9, sum(share for share, _, _ in self.pressed.values()))
 
     def none(self, why: str) -> bool:
         """The build may well work, but nothing in the game data says how often: give no number rather than a wrong one."""
@@ -476,9 +523,10 @@ class _Case:
             if m := re.search(rf"(?:(\d+)% chance to )?gain an? {kind} Charge (?:on|when you) (.+)", line, re.I):
                 chance, event, row = _num(m.group(1) or 100) / 100, m.group(2).lower(), self.base_row() or self.fill
                 per_s = 0.0
-                if "stun" in event:
+                # Only events without a condition count: "when you Hit a Frozen enemy" is not every hit.
+                if re.fullmatch(r"heavy stun(?:ning)?(?: (?:an enemy|enemies|(?:a |an )?(?:rare or )?unique enem(?:y|ies)))?", event):
                     per_s = self.stuns()
-                elif re.match(r"(critical hit|critically hit|hit)", event) and row:
+                elif re.fullmatch(r"(?:a )?(?:critical hit|critically hit|hit)(?: (?:an enemy|enemies|(?:against )?(?:a |an )?(?:rare or )?unique enem(?:y|ies)))?", event) and row:
                     per_s = self.speed(row) * (_num(row.get("crit_chance")) / 100 if "crit" in event else 1)
                 elif "infusion" in event:
                     per_s = sum(self.infusion_income(e, self.speed(row) if row else 1.0)[0] for e in self.eats_infusions())
@@ -835,27 +883,68 @@ def _totem(c: _Case) -> bool:
     return True
 
 
+def _source_row(c: _Case, row: dict) -> dict | None:
+    """The measured skill whose hits give a trigger gem its Energy, by the name PoB2 gives."""
+    return next((r for r in c.others if row.get("trigger_source") and r.get("name") == row["trigger_source"]), None)
+
+
+def _triggered(c: _Case) -> bool:
+    """The main skill is not a button. PoB2 works out how often a trigger gem sets it off; for every other trigger its
+    figure is the skill's own cast or attack speed, back to back, which means nothing."""
+    if c.types & {"Trapped", "UsedByTotem", "SummonsTotem", "Triggers"} or not (c.types & {"Triggered", "InbuiltTrigger"} or c.main.get("triggered")):
+        return False
+    row, line = c.base_row() or {}, next((str(x) for x in c.data.get("lines") or [] if "rigger" in str(x) and c.name in str(x)), "")
+    gem = next((f for f in c.data.get("facts") or [] if f["group"] == c.main.get("group") and not f.get("is_main") and "Triggers" in (f.get("types") or [])), None)
+    rate = _num(row.get("trigger_rate"))
+    if rate and gem:
+        source, by = _source_row(c, row), row.get("trigger_source") or "another skill"
+        invocation = "Invocation" in (gem.get("types") or [])
+        used = c.guess("invocation_used") if invocation else 1.0
+        c.fill = source or c.fill
+        own = _num((source or {}).get("combined_dps"))
+        c.rate = rate * used
+        c.dps = c.at(row, c.rate) + own
+        c.note("limit", "triggers per second", c.rate, f"{gem['name']}: PoB2 works out the Energy {by} brings in and what one {c.name} costs",
+               f"{c.times(row, c.rate, 'triggers/s')} = {c.at(row, c.rate):,.0f}" + (f" ({rate:.2f} x {used:.2f} used in time)" if used < 1 else ""))
+        if source:
+            c.note("boost", f"{by} itself", own, f"{by} has to hit all the time to bring in the Energy, and deals its own damage", f"+ {own:,.0f} DPS")
+        else:
+            c.assumptions.append(f"{by} brings in the Energy. Its own damage was not measured and is not added.")
+            c.guessed.add("source")
+        c.loop = f"{by} all the time" + (f", and {gem['name']} as soon as it has the Energy for {c.name}." if invocation else f". {gem['name']} triggers {c.name} by itself.")
+        return True
+    if line:
+        what = f'"{line}"'
+    elif _num(c.stats.get("cast_when_hit_%")):
+        what = "it goes off when an enemy Hits you"
+    elif gem:
+        what = f"{gem['name']} sets it off" + ("" if _num(gem.get("cooldown")) else ", and PoB2 finds nothing in this build that gives it Energy" if "GeneratesEnergy" in (gem.get("types") or []) else "")
+    elif any("unique_item" in k for k in c.stats):
+        what = "a unique item of this build sets it off"
+    else:
+        what = "another effect of this build sets it off"
+    return c.none(f"{c.name} is not a button: {what}. PoB2's figure is as if it went off back to back, and nothing says how often it really does on a lone boss, so no number is given.")
+
+
 def _trigger(c: _Case) -> bool:
-    gain = _num(c.stats.get("cast_on_crit_gain_X_centienergy_per_monster_power_on_crit"))
+    """The trigger gem itself is selected in PoB2, which shows no damage for it."""
     if c.sheet > 0 or "Triggers" not in c.types:
         return False
     socket = next((r for r in c.others if r["group"] == c.main.get("group")), None)
-    fact = next((f for f in c.data.get("facts") or [] if socket and (f["group"], f["skill"]) == (socket["group"], socket["skill"])), None)
-    if not socket or not gain or not c.fill or not fact:
+    rate = _num((socket or {}).get("trigger_rate"))
+    if not socket or not rate:
         c.unknown = True
-        c.assumptions.append(f"{c.name} deals no damage itself. " + ("PoB2 has no attack or spell measured that could fill it." if socket else "No spell is socketed in it, so there is nothing to measure."))
+        c.assumptions.append(f"{c.name} deals no damage itself. " + (f"PoB2 finds nothing in this build that gives it Energy for {socket['name']}." if socket else "No spell is socketed in it, so there is nothing to measure."))
         c.dps = c.fill_dps
         return True
-    crits = c.speed(c.fill) * _num(c.fill.get("crit_chance")) / 100
-    energy = gain / 100 * UNIQUE_POWER * (1 + _num(c.stats.get("energy_generated_+%")) / 100)
-    cost = 100 * (_num(fact.get("cast_time")) or 1)
-    rate = crits * energy / cost
-    hit = _num(socket.get("average_damage"))
-    c.dps = hit * rate + c.fill_dps
-    c.rate = rate
-    c.note("limit", "energy per trigger", rate, f"{c.name}: {gain / 100:g} energy per Power on a critical hit; 100 energy per second of cast time",
-           f"{crits:.2f} crits/s x {energy:.0f} energy / {cost:.0f} = {rate:.2f} triggers/s x {hit:,.0f}")
-    c.loop = f"{c.fill_name} all the time. Critical hits trigger {socket['name']}."
+    source, by = _source_row(c, socket), socket.get("trigger_source") or c.fill_name
+    c.fill = source or c.fill
+    used = c.guess("invocation_used") if "Invocation" in c.types else 1.0
+    c.rate = rate * used
+    c.dps = c.at(socket, c.rate) + _num((source or {}).get("combined_dps"))
+    c.note("limit", "triggers per second", c.rate, f"{c.name}: PoB2 works out the Energy {by} brings in and what one {socket['name']} costs",
+           f"{c.times(socket, c.rate, 'triggers/s')} + {_num((source or {}).get('combined_dps')):,.0f} DPS from {by} = {c.dps:,.0f}")
+    c.loop = f"{by} all the time. {c.name} triggers {socket['name']}."
     return True
 
 
@@ -908,18 +997,31 @@ def _hex(c: _Case) -> bool:
         c.guessed.add("curse")
         c.loop = f"{c.name} needs a Curse on the enemy, and this build has none it can cast." + (f" Use {c.fill_name}." if c.fill else "")
         return True
-    recast = _num(curse.get("cast_time")) or 0.7
-    life = c.seconds(curse) or 6.0
-    spam = c.at(row, 1 / (cast + recast))
-    wait = max(life / 2, recast)
-    ripe = c.at(row, 1 / (wait + cast)) * (1 + more / 100) + c.fill_dps * max(0.0, wait - recast) / (wait + cast)
+    # A Curse lands `delay` seconds after its cast. One Hexblast can be cast meanwhile, so that it goes off as the Curse lands.
+    name, recast, life = curse["name"], _num(curse.get("cast_time")) or 0.7, c.seconds(curse) or 6.0
+    delay = _num(_set_stats(curse).get("curse_delay_duration_ms")) / 1000 * (1 - c.guess("curse_delay_hidden"))
+    react = cast if c.k == "low" else 0.0  # the low end waits until the Curse is seen before casting
+    short = life / 2 < 0.5
+    spam_s = recast + max(cast, delay + react)
+    ripe_s = recast + max(cast, delay + life / 2 + react)
+    spam = c.at(row, 1 / spam_s)
+    ripe = 0.0 if short and c.k == "low" else c.at(row, 1 / ripe_s) * (1 + more / 100)
+    ripe += c.fill_dps * max(0.0, ripe_s - recast - cast) / ripe_s if ripe else 0.0
     c.dps = max(spam, ripe)
-    c.rate = 1 / (cast + recast) if spam >= ripe else 1 / (wait + cast)
-    name = curse["name"]
-    c.note("limit", "one curse per cast", cast + recast, "Detonate a Curse on every enemy, removing the Curse", f"{c.per_use(row):,.0f} / ({cast:.2f} s + {recast:.2f} s to curse again) = {spam:,.0f}")
+    c.rate = 1 / (spam_s if spam >= ripe else ripe_s)
+    c.guessed.add("timing")
+    c.note("limit", "one curse per cast", spam_s, "Detonate a Curse on every enemy, removing the Curse",
+           f"{c.per_use(row):,.0f} per ({recast:.2f} s to curse + the longer of {delay:.2f} s until it lands and {cast:.2f} s to cast) = {spam:,.0f}")
     c.note("boost", "curse at least half expired", 1 + more / 100, f"{c.name} deals {more:g}% more damage when the Curse is at least half expired; PoB2 leaves it out",
-           f"{c.per_use(row):,.0f} x {1 + more / 100:g} once per {wait:.1f} s + {cast:.2f} s, {f'with {c.fill_name} while waiting ' if c.fill else ''}= {ripe:,.0f}")
-    c.loop = (f"Cast {name}, then {c.name} at once, and repeat." if spam >= ripe else f"Cast {name}, {c.meanwhile()} until it is half over, then {c.name}.")
+           f"{c.per_use(row):,.0f} x {1 + more / 100:g} once per {ripe_s:.2f} s ({recast:.2f} s + {delay:.2f} s + half of the {life:.2f} s it lasts), {f'with {c.fill_name} while waiting ' if c.fill else ''}= {ripe:,.0f}")
+    start = max(0.0, ripe_s - recast - cast)
+    if spam >= ripe:
+        c.loop = f"Cast {name}, then {c.name} so that it goes off as the Curse lands {delay:.1f} s later, and repeat."
+    else:
+        c.loop = (f"Cast {name}, " + (f"{c.meanwhile()} for {start:.1f} s, " if start > 0.05 else "") + f"then start {c.name} so that it goes off {delay + life / 2:.1f} s after the {name} cast: "
+                  f"the Curse lands after {delay:.1f} s and lasts {life:.1f} s, and the bonus needs its second half.")
+    if short:
+        c.assumptions.append(f"The bonus only counts in the last {life / 2:.2f} s of each Curse. That is a very short moment to hit every time; the low end counts no bonus.")
     return True
 
 
@@ -997,6 +1099,9 @@ def _normal(c: _Case) -> bool:
         return True
     if c.kind(index)[0] not in ("base", "unknown"):  # only a part that has to be earned was measured
         return c.none(f'Only the part "{c.label(index)}" of {c.name} was measured, and it does not happen on every use.')
+    group = [f for f in c.data.get("facts") or [] if f["group"] == c.main.get("group")]
+    if any(re.search(r"stored_mitigated|damage_from_mitigated", k) for f in group for k in _set_stats(f)):
+        return c.none(f"{c.name} releases damage that your defences stored beforehand. PoB2 shows a full release on every use, and nothing says how fast the store fills, so no number is given.")
     base, uses = _num(row.get("combined_dps")), c.speed(row)
     chosen = int(c.main.get("stat_set") or 1)
     if index != chosen and c.kind(chosen)[0] not in ("with", "own"):
@@ -1048,6 +1153,9 @@ def _normal(c: _Case) -> bool:
             c.note("boost", "later projectiles of the same cast", hits, "Projectiles fired at the same time can Hit the same target no more than once per second", f"1 + {later:g} x share = {hits:.2f} hits per cast; PoB2 counts one")
         total *= hits
 
+    if c.name == "Whirling Assault" and (spins := c.guess("spin_hits")) > 1:
+        total = c.at(row, uses) + (spins - 1) * c.per_use(row) * uses
+
     if stage := _num(stats.get("twister_damage_+%_final_per_whirling_slash_stage")):
         gap = _num(stats.get("twister_hit_interval_ms")) / 1000 or 1.0
         hits = 1 + max(0, math.ceil((life or 3.0) / gap) - 1) * c.guess("later_hits_land")
@@ -1092,6 +1200,7 @@ def _normal(c: _Case) -> bool:
 
     # The other parts of the skill.
     third = None
+    exploding: float | None = None
     spin: dict[str, dict] = {}
     waves: list[tuple[str, dict, str, str]] = []
     for i, part in sorted(c.rows.items()):
@@ -1124,11 +1233,18 @@ def _normal(c: _Case) -> bool:
             total = total * (1 - land) + full * land
             c.note("boost", label, land, line, f"{full:,.0f} DPS on {land:.0%} of releases, {base:,.0f} on the rest; PoB2 counts the draw time")
             others.append("release with Perfect Timing")
+        elif kind == "perfect_extra":
+            land = c.guess("perfect_release")
+            exploding = c.extra(part, uses * land)
+            total += exploding
+            c.note("boost", label, exploding, line, f"{c.times(part, uses * land, 'releases/s with Perfect Timing')} = {exploding:,.0f}, on top of the plain hit")
+            others.append("release with Perfect Timing")
         elif kind == "freeze":
             rate = min(uses, c.freezes() * FREEZE_USES)
-            add = max(0.0, c.extra(part, rate) - total * rate / uses)
+            # "Consuming Freeze enhances the explosion": it takes the place of the explosion, and the plain hit stays.
+            add = max(0.0, c.extra(part, rate) - (exploding if exploding is not None else total) * rate / uses)
             total += add
-            c.note("limit", label, rate, f"{line}; a Unique enemy's Freeze can be consumed {FREEZE_USES} times", f"{c.times(part, rate, 'uses/s')}, instead of the plain part = +{add:,.0f}")
+            c.note("limit", label, rate, f"{line}; a Unique enemy's Freeze can be consumed {FREEZE_USES} times", f"{c.times(part, rate, 'uses/s')}, instead of the plain {'explosion' if exploding is not None else 'part'} = +{add:,.0f}")
         elif kind == "parried":
             blade = c.name in ("Bloodied Blade", "Gladiator's Prowess")
             # "expending a Frenzy Charge to use this Skill causes the explosion from every target Hit"
@@ -1252,10 +1368,11 @@ def _normal(c: _Case) -> bool:
         total = (base + blades) * up
         c.note("limit", "Impales to extract", up, "Channel to periodically Extract Impales from targets", f"{source['name']} first, then ({base:,.0f} + {blades:,.0f}) for {up:.0%} of the time" if source else "could not find a skill in this build that Impales, so there are no blades")
         if source:
+            c.optional = True
             total += c.fill_dps * (1 - up)
             others.append(f"start each round with {source['name']} to Impale")
         else:
-            c.needs = "Impales on the enemy"
+            c.needs, total = "Impales on the enemy", c.fill_dps
     if c.name == "Shield Wall":
         walls = _num(stats.get("base_number_of_shield_walls_allowed")) or 2
         helper = next((f for f in c.buttons if not f.get("is_main") and (set(f.get("types") or []) & {"Slam", "Warcry"} or f.get("base_name") == "Shield Charge")), None)
@@ -1265,6 +1382,7 @@ def _normal(c: _Case) -> bool:
         period = walls / uses + step
         shattered = c.at(row, walls / period) * slam
         if helper:
+            c.optional = True
             total = shattered
             c.note("limit", "walls need a second button", period, "Slams, Warcries, and Shield Charge will instantly shatter them all; 2 walls allowed", f"{walls:g} walls x {c.per_use(row):,.0f} x {slam:g} / ({walls:g} x {1 / uses:.2f} s + {step:.2f} s) = {total:,.0f}")
             if slam > 1:
@@ -1281,7 +1399,7 @@ def _normal(c: _Case) -> bool:
         gained, sources = _num(boon[1]) / 60 if boon else 0.0, ["Alchemist's Boon"] if boon else []
         more_gained = 0.0
         for line in (str(x) for x in c.data.get("lines") or []):
-            if (m := re.search(r"([\d.]+) charges per second", line, re.I)) and not re.search(r"life flask|less than|while", line, re.I):
+            if (m := re.search(r"([\d.]+) charges per second", line, re.I)) and not re.search(r"life flask|charm|less than|while", line, re.I):
                 gained += float(m.group(1))
                 sources.append(line)
             elif m := re.fullmatch(r"(\d+)% increased (?:Mana )?Flask Charges gained", line.strip(), re.I):
@@ -1289,6 +1407,7 @@ def _normal(c: _Case) -> bool:
         gained *= 1 + more_gained
         fight = c.guess("fight_s")
         rate = min(uses, (FLASK_CHARGES / fight + gained) / used)
+        c.optional = True
         total = total * rate / uses + c.fill_dps * (1 - rate / uses)
         c.rate = rate
         c.note("limit", f"{used:g} flask charges per throw", rate, "Consume charges from your Mana Flask to throw a flask" + (f" ({', '.join(dict.fromkeys(sources))})" if sources else " (could not find anything in this build that gives Flask Charges on a lone boss)"),
@@ -1368,7 +1487,11 @@ def _shared(c: _Case) -> None:
         if types & {"AppliesCurse", "Offering", "Mark"} and (life := c.seconds(fact)):
             c.press(fact, 1 / life)
     if c.busy > 0.005 and not c.off.get("minion"):
-        c.note("limit", "time spent on other buttons", c.busy, "curses, marks, offerings and charge or infusion skills of this build", f"x {1 - c.busy:.2f}")
+        also = [f"{name} about every {1 / per_s:.0f} s" if per_s < 0.7 else f"{name} about {per_s:.1f} times per second" for _, name, per_s in c.pressed.values() if name not in c.loop]
+        if also:
+            c.loop += f" Fit in {', '.join(also[:-1]) + ' and ' + also[-1] if len(also) > 1 else also[0]}."
+        c.note("limit", "time spent on other buttons", c.busy, "curses, marks, offerings and charge or infusion skills of this build",
+               " + ".join(f"{name} {share:.0%}" for share, name, _ in c.pressed.values()) + f": x {1 - c.busy:.2f}")
         c.dps *= 1 - c.busy
     c.dps += c.fixed
     if not row or c.needs:
@@ -1415,29 +1538,45 @@ def _shared(c: _Case) -> None:
         up = shock_uptime(chance, c.rate or c.speed(row))
         if up < 0.99:
             on = _num(c.enemy.get("shock"))
-            if c.k == "low" or chance > 0:
+            # Below that the main skill is not what the setting means: some other skill has to keep the Shock up.
+            if c.k == "low" or up > 0.05:
                 factor = (1 + (taken - on * (1 - up)) / 100) / (1 + taken / 100)
                 c.note("limit", "Shock is not up all the time", up, "The configuration says the enemy is always Shocked", f"{chance:.1f}% per hit gives {up:.0%} uptime: x {factor:.2f}")
                 c.dps *= factor
             else:
-                c.assumptions.append("The enemy is set as Shocked but the main skill cannot Shock it. Something else in the build must.")
+                c.assumptions.append("The enemy is set as Shocked but the main skill (almost) never Shocks it. Something else in the build must.")
 
 
-_LOOPS: tuple[Callable[[_Case], bool], ...] = (_minions, _finisher, _bomb, _totem, _trigger, _corpse, _channel_window, _fuel, _hex, _charge_eater, _paid, _normal)
+_LOOPS: tuple[Callable[[_Case], bool], ...] = (_minions, _triggered, _finisher, _bomb, _totem, _trigger, _corpse, _channel_window, _fuel, _hex, _charge_eater, _paid, _normal)
 
 
-def _solve(data: dict, stats: dict, scenario: str) -> _Case:
-    case = _Case(data, stats, scenario)
+_WAITING = (_finisher, _corpse, _hex, _charge_eater, _paid)  # the main skill is used when it is ready, another skill in between
+
+
+def _solve(data: dict, stats: dict, scenario: str, moved: dict[str, str] | None = None) -> _Case:
+    case = _Case(data, stats, scenario, moved)
     for loop in _LOOPS:
         if loop(case):
+            case.optional = case.optional or loop in _WAITING
             break
     if case.no_answer:
         return case
     _shared(case)
-    if case.name in UNCOUNTED:
-        case.assumptions.append(UNCOUNTED[case.name])
-        case.guessed.add("uncounted")
+    if case.optional and not case.needs and case.fill_dps > case.dps:
+        case.note("limit", f"{case.name} is not worth using", case.dps, "using the other skill all the time deals more", f"{case.dps:,.0f} with {case.name}, {case.fill_dps:,.0f} with {case.fill_name} alone")
+        case.dps = case.fill_dps
+        case.loop = f"{case.fill_name} back to back. On a lone boss it deals more than mixing in {case.name}."
     return case
+
+
+def _decided_by(data: dict, stats: dict, names: set[str]) -> str:
+    """The one guess that opens a useless range the most, in words."""
+    spread = {}
+    for name in sorted(names & set(ASSUMED)):
+        ends = [_solve(data, stats, "value", {name: end}).dps for end in ("low", "high")]
+        spread[name] = abs(ends[1] - ends[0])
+    best = max(spread, key=lambda n: spread[n], default="")
+    return ASSUMED[best][3] if best and spread[best] > 0 else ""
 
 
 def model(data: dict, stats: dict) -> dict[str, Any]:
@@ -1451,20 +1590,25 @@ def model(data: dict, stats: dict) -> dict[str, Any]:
     if mid.no_answer or mid.dps <= 0 and (mid.unknown or sheet <= 0):
         return {"sheet_dps": round(sheet, 1), "reachable_boss_dps": None, "range": None, "factor": None, "limits": mid.limits, "boosts": [],
                 "assumptions": list(dict.fromkeys(mid.assumptions)), "confidence": "none", "loop": mid.loop or mid.no_answer}
+    low, high = min(values), max(values)
+    decided = _decided_by(data, stats, set().union(*(cases[k].guessed for k in SCENARIOS))) if high > USELESS_RANGE * max(low, 1.0) else ""
     out: dict[str, Any] = {
         "sheet_dps": round(sheet, 1),
         "reachable_boss_dps": round(mid.dps, 1),
-        "range": [round(min(values), 1), round(max(values), 1)],
+        "range": [round(low, 1), round(high, 1)],
         "factor": round(mid.dps / sheet, 4) if sheet > 0 else None,
         "limits": mid.limits,
         "boosts": mid.boosts,
-        "assumptions": list(dict.fromkeys(mid.assumptions)) + [
+        "assumptions": ([f"The range is too wide to be a forecast. One thing decides it: {decided}. Find that out for this build first."] if decided else [])
+        + list(dict.fromkeys(mid.assumptions)) + [
             f"One boss ({(data.get('enemy') or {}).get('boss') or 'PoB2 default'}), starting with no charges, corpses or stacks.",
             "Running out of mana, dodging and walking are not included.",
         ],
         "confidence": "estimated" if mid.guessed or mid.unknown else "derived" if mid.limits or mid.boosts else "measured",
         "loop": mid.loop,
     }
+    if decided:
+        out["range_decided_by"] = decided
     if mid.needs:
         out["needs"] = mid.needs
     if mid.types & {"Area", "Chains", "Projectile"} and not mid.unknown:
@@ -1509,15 +1653,77 @@ def reachable_damage(client: Any, build_id: str, stats: dict | None = None) -> d
 
     `stats` are the build's own stats when the caller already has them. Returns sheet_dps, reachable_boss_dps, range,
     factor (reachable / sheet), limits, boosts, assumptions, confidence (measured, derived, estimated or none), loop and,
-    where they say something, reachable_clear and needs. With `needs` the main skill deals nothing on a lone boss until the
+    where they say something, reachable_clear, needs and range_decided_by. The last one is there when the high end of the
+    range is more than USELESS_RANGE times the low end: show those words instead of the two numbers. With `needs` the main skill deals nothing on a lone boss until the
     build gets that thing: reachable_boss_dps is then only what the other skill deals (0 without one). With confidence
     "none" the numbers are None: the game data cannot settle the question."""
     stats = stats or client.call("get_stats", build_id=build_id)["stats"]
     return model(reach_context(client, build_id), stats)
 
 
+def _needed(context: dict, stats: dict) -> list[list[int]]:
+    """The calculations of a context that its result really rests on. A part or a second filler that changes nothing in any
+    scenario, not even with a quarter more damage, does not have to be measured again."""
+    main, rows = main_fact(context) or {}, list(context.get("rows") or [])
+    plain = {1, main.get("stat_set") or 1}
+
+    def answer(some: list[dict]) -> list[Any]:
+        cases = [_solve({**context, "rows": some}, stats, k) for k in SCENARIOS]
+        return [(round(c.dps, 3), c.needs, bool(c.no_answer)) for c in cases]
+
+    kept = []
+    for row in rows:
+        own = (row["group"], row["skill"]) == (main.get("group"), main.get("skill"))
+        rest = [r for r in rows if r is not row]
+        more = [{**r, **{k: _num(r.get(k)) * 1.25 for k in ("combined_dps", "average_damage")}} if r is row else r for r in rows]
+        if own and row["stat_set"] in plain or answer(rest) != answer(more):
+            kept.append([row["group"], row["skill"], row["stat_set"], *([row["stages"]] if row.get("stages") else [])])
+    return kept
+
+
+def remeasure(client: Any, build_id: str, context: dict, stats: dict | None = None) -> dict[str, Any]:
+    """`reachable_damage` again for a build session that was changed a little (an item, a support, a passive), at a lower
+    price: one call that recalculates only the skill parts and the filler the number rests on. Use it for every finalist of
+    a search; `effective_factor` only makes the shortlist.
+
+        context = reach_context(client, build_id)            # once, before the changes
+        ...apply one change to the live session...
+        result = remeasure(client, build_id, context)        # same keys as reachable_damage
+
+    `context` is the one of the build before the change; it is not altered and serves any number of calls. `stats` are only
+    looked at for minion builds and are fetched when they are missing. When the change adds or removes a skill, or makes a
+    part count that was left out, everything is measured as in `reachable_damage`, so the damage is the same either way.
+    Parts that were left out are not listed in `limits`, and `reachable_clear` is not worked out."""
+    main = main_fact(context)
+    row = next((r for r in context.get("rows") or [] if main and (r["group"], r["skill"], r["stat_set"]) == (main["group"], main["skill"], main.get("stat_set") or 1) and not r.get("stages")), None)
+    if not main or not row or main.get("minion") or set(main.get("types") or []) & {"Minion", "CreatesMinion", "Triggers"}:
+        return reachable_damage(client, build_id, stats)
+
+    def as_stats(rows: list[dict]) -> dict:
+        own = next((r for r in rows if (r["group"], r["skill"], r["stat_set"]) == (main["group"], main["skill"], main.get("stat_set") or 1) and not r.get("stages")), row)
+        return {"offense": {"combined_dps": own.get("combined_dps"), "main_skill_name": main.get("name")}}
+
+    def skills(data: dict) -> list[tuple]:
+        return sorted((f["group"], f["skill"], str(f.get("name")), int(f.get("stat_set") or 1), bool(f.get("is_main"))) for f in data.get("facts") or [])
+
+    wanted = _needed(context, stats or as_stats(context["rows"]))
+    data = client.call("reach_facts", build_id=build_id, measure=wanted)
+    fresh = {(r["group"], r["skill"], r["stat_set"], r.get("stages")): r for r in data.get("rows") or []}
+    if skills(data) == skills(context) and all(r.get("matches", True) for r in fresh.values()):
+        # The rows that were left out stand in with their old values: when they matter now, measure everything.
+        merged = {**data, "rows": [fresh.get((r["group"], r["skill"], r["stat_set"], r.get("stages")), r) for r in context["rows"]]}
+        now = stats or as_stats(merged["rows"])
+        if all(w in wanted for w in _needed(merged, now)):
+            out = model(data, now)
+            out.pop("reachable_clear", None)
+            return out
+    return model(reach_context(client, build_id), stats or client.call("get_stats", build_id=build_id)["stats"])
+
+
 def effective_factor(stats: dict[str, Any], context: dict | None = None) -> float | None:
-    """Reachable damage divided by PoB2's combined_dps, for ranking code. Pure Python, well under a millisecond per call.
+    """Reachable damage divided by PoB2's combined_dps. Pure Python, about a millisecond per call, and rough: use it ONLY to
+    make a shortlist out of many candidates. It never sees which support or item changed, so it can put two candidates in
+    the wrong order. Always measure the finalists with `remeasure` (or `reachable_damage`) and rank them by that.
 
     How to use it when comparing swaps of one build:
 
@@ -1526,18 +1732,21 @@ def effective_factor(stats: dict[str, Any], context: dict | None = None) -> floa
             factor = effective_factor(candidate, context)
             if factor is None: ...                                      # unknown: rank this one by hand or by the sheet, and say so
             else: score = candidate["offense"]["combined_dps"] * factor
+        for finalist in shortlist:                                      # apply the swap to the live session, then
+            result = remeasure(client, build_id, context)               # the number to rank by
 
     None means "not known" and the caller must handle it; never replace it by 1.0 without saying so. It is returned without
     a context (or a `reachable_damage` result inside `stats`), for another main skill or skill part than the context was
-    measured for, when the sheet shows no DPS, and when the game data cannot settle how often the skill is ready.
+    measured for, when the sheet shows no DPS, when the game data cannot settle how often the skill is ready, and when the
+    filler skill or another part of the skill carries more than about 15% of the number: how those react to the swap cannot
+    be read off the headline. Measure every candidate of such a build with `remeasure`.
     0.0 is an answer: the main skill deals nothing on a lone boss because something is missing (a corpse, charges). All
     swaps then score 0; rank them by what they add for `needs`, not by damage.
 
     The context holds the skill parts, charge sources and filler of ONE build: its gear, supports and gems. The candidate's
     own attack rate, damage per use and combined_dps replace the measured ones, so a swap that only makes a cooldown,
     corpse or charge limited skill faster gains nothing, while more damage per use counts in full. Other parts of the skill
-    and the filler skill are scaled in step with the damage per use of the headline; a support gem on the main skill is
-    therefore flattered a little when the filler does most of the work. Take a new context after a swap that changes which
+    are scaled in step with the damage per use of the headline. Take a new context after a swap that changes which
     skills the build has: adding a charge source or a Detonator changes the loop itself. Nothing is remembered between
     calls. Never multiply `reachable_boss_dps` by it."""
     off = stats.get("offense") or {}
@@ -1562,7 +1771,7 @@ def effective_factor(stats: dict[str, Any], context: dict | None = None) -> floa
 
     dps, cast, hits = ratio(sheet, head.get("combined_dps")), ratio(off.get("cast_rate"), head.get("cast_rate")), ratio(off.get("hit_speed"), head.get("hit_speed"))
     burns = ("ignite_dps", "bleed_dps")
-    rows = []
+    rows: list[dict] = []
     for r in context["rows"]:
         if off.get("minion"):
             pass
@@ -1575,4 +1784,10 @@ def effective_factor(stats: dict[str, Any], context: dict | None = None) -> floa
     case = _solve({**context, "rows": rows}, stats, "value")
     if case.no_answer or case.dps <= 0 and case.unknown:
         return None
+    if case.dps > 0 and not off.get("minion"):
+        # How much of the number moves with the headline: 1 = all of it.
+        own = (main["group"], main["skill"], chosen)
+        louder = [{**r, **{k: _num(r.get(k)) * 1.1 for k in ("combined_dps", "average_damage", *burns)}} if (r["group"], r["skill"], r["stat_set"]) == own else r for r in rows]
+        if (_solve({**context, "rows": louder}, stats, "value").dps / case.dps - 1) / 0.1 < 0.85:
+            return None
     return round(case.dps / sheet, 4)

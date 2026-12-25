@@ -3648,7 +3648,7 @@ function tc_reach_facts(payload_json)
 					shock_chance = _tc_hand_stat(out, "ShockChanceOnHit") * (1 - _tc_num(out.CritChance) / 100) + _tc_hand_stat(out, "ShockChanceOnCrit") * _tc_num(out.CritChance) / 100, freeze_buildup = _tc_num(out.FreezeBuildupAvg), stun_buildup = _tc_num(out.HeavyStunBuildupAvg),
 					stages = t[4], shock_now = _tc_num(out.CurrentShock), shock_max = tonumber(out.MaximumShock), shock_mod = tonumber(out.ShockEffectMod),
 					hit_chance = _tc_num(out.HitChance), crit_chance = _tc_num(out.CritChance), perfect_timing = tonumber(out.PerfectTiming),
-					trigger_rate = tonumber(out.SkillTriggerRate), totem_limit = tonumber(out.ActiveTotemLimit), shows_average = _tc_shows_average(),
+					trigger_rate = tonumber(out.SkillTriggerRate), trigger_source = tonumber(out.SkillTriggerRate) and skill and tostring(skill.infoMessage or ""):match("'s Trigger: (.+)$") or nil, totem_limit = tonumber(out.ActiveTotemLimit), shows_average = _tc_shows_average(),
 					mana_cost = _tc_num(out.ManaCost), radius_m = _tc_num(out.AreaOfEffectRadiusMetres), action_speed = _tc_num(out.ActionSpeedMod, 1),
 					phys_share = (function()
 						local h = later.MainHand or later

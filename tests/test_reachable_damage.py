@@ -537,26 +537,234 @@ def test_wording_has_no_internal_names():
     assert "before every cast" in results[0]["loop"]
 
 
-def test_feel_audit_leaves_damage_ungraded_when_something_is_missing():
-    stats = {"character": {"level": 88}, "offense": {"combined_dps": 285_000, "total_dps": 285_000, "main_skill_name": "Detonate Dead"}, "defense": {}, "skills": []}
+DD_STATS = {"character": {"level": 88}, "offense": {"combined_dps": 285_000, "total_dps": 285_000, "main_skill_name": "Detonate Dead"}, "defense": {}, "skills": []}
+
+
+def test_feel_audit_grades_what_is_left_when_something_is_missing():
     missing = {"reachable_boss_dps": 0.0, "range": [0.0, 62_000.0], "loop": "Detonate Dead needs corpses.", "confidence": "estimated", "needs": "corpses"}
-    got, usual = feel_audit.audit_build_feel(stats, reachable=missing), feel_audit.audit_build_feel(stats)
-    assert got["dps"]["graded_on"] == "ungraded" and got["dps"]["graded_value"] is None and got["dps"]["value"] is None and got["dps"]["raw_dps"] == 285_000
+    got = feel_audit.audit_build_feel(DD_STATS, reachable=missing)
+    assert got["dps"]["graded_value"] == 0 and got["dps"]["raw_dps"] == 285_000 and got["dps"]["needs"] == "corpses"
     gate = next(g for g in got["gates"] if g["category"] == "DPS")
-    assert gate["status"] == "WARN" and "needs corpses" in gate["message"] and "needs corpses" in got["scores"]["bossing"]["note"]
-    assert got["scores"]["bossing"]["score"] is None and "damage" not in got["verdict"].split("Below the safe minimum")[-1].lower().replace("damage in", "")
-    # the other five axes are the whole score
-    rest = sum(web_guide._SCORE_WEIGHTS[k] * v["score"] for k, v in usual["scores"].items() if k != "bossing")
-    assert got["overall_score"] == pytest.approx(rest / 0.8, abs=0.051)
+    assert gate["status"] == "FAIL" and "needs corpses" in gate["message"] and "needs corpses" in got["scores"]["bossing"]["note"]
+    assert got["overall_score"] == pytest.approx(sum(web_guide._SCORE_WEIGHTS[k] * v["score"] for k, v in got["scores"].items()), abs=0.051)
+    # The other skill of the build is what is left, and it is never a clean pass.
+    strong = feel_audit.audit_build_feel(DD_STATS, reachable={**missing, "reachable_boss_dps": 5_000_000.0})
+    assert strong["dps"]["graded_value"] == 5_000_000 and next(g for g in strong["gates"] if g["category"] == "DPS")["status"] == "WARN"
     # A rotation the caller brings is graded as before.
-    assert feel_audit.audit_build_feel(stats, reachable=missing, guide_dps=(50_000, "Rotation"))["dps"]["graded_value"] == 50_000
-    # Nothing says how often it is ready: PoB2's back-to-back number must not be graded as if it were known.
+    assert feel_audit.audit_build_feel(DD_STATS, reachable=missing, guide_dps=(50_000, "Rotation"))["dps"]["graded_value"] == 50_000
+
+
+def test_feel_audit_gives_no_total_when_the_rate_is_unknown():
     unknown = {"reachable_boss_dps": None, "confidence": "none", "loop": "How often it is ready is not known."}
-    got = feel_audit.audit_build_feel(stats, reachable=unknown)
+    got = feel_audit.audit_build_feel(DD_STATS, reachable=unknown)
     assert got["dps"]["graded_on"] == "ungraded" and got["scores"]["bossing"]["score"] is None and "how often Detonate Dead is ready" in got["dps"]["note"]
+    assert got["overall_score"] is None and got["grade"] is None and "not graded" in got["verdict"]
+    assert web_guide._grade_words(got) == "not graded" and web_guide._grade_words({"grade": "B", "overall_score": 7.1}) == "B (7.1/10)"
     # The check itself failing says nothing about the build: PoB2's number is graded, and the note says so.
-    failed = feel_audit.audit_build_feel(stats, reachable={**unknown, "error": "x"})["dps"]
+    failed = feel_audit.audit_build_feel(DD_STATS, reachable={**unknown, "error": "x"})["dps"]
     assert failed["graded_value"] == 285_000 and "could not be worked out" in failed["note"]
+
+
+SACRIFICE = [fact("Sacrifice", ["Persistent"], group=3), fact("Skeletal Warrior", ["CreatesUndeadMinion"], group=4, minion="Warrior", count=8)]
+WALL = fact("Shield Wall", ["Attack", "Damage"], {"base_number_of_shield_walls_allowed": 2, "shield_wall_damage_+%_final_when_slammed": 100}, main=True)
+
+
+@pytest.mark.parametrize("fill_dps", [0, 1000, 30_000, 400_000])
+@pytest.mark.parametrize("name, main, helpers", [
+    ("corpses", fact("Detonate Dead", ["Spell", "Damage"], {"corpse_explosion_monster_life_%": 10}, main=True), SACRIFICE),
+    ("walls", WALL, [fact("Seismic Cry", ["Warcry"], group=5, cast_time=0.5)]),
+    ("curse", fact("Hexblast", ["Spell", "Damage"], {"hexblast_damage_+%_final_while_curse_is_50%_expired": 200, "hexblast_maximum_number_of_explosions": 1}, main=True),
+     [fact("Despair", ["AppliesCurse", "Spell"], {"base_skill_effect_duration": 6000, "curse_delay_duration_ms": 1500}, group=5, cast_time=0.7)]),
+    ("impales", fact("Blade Vortex", ["Spell", "Damage"], main=True, labels=["Blade Vortex", "Blades"]), [fact("Ethereal Knives", ["Spell", "Damage"], group=5)]),
+])
+def test_taking_away_what_a_build_needs_never_raises_its_score(name, main, helpers, fill_dps):
+    rows = [row(50_000, 2), *([{**FILLER_ROW, "combined_dps": fill_dps, "average_damage": fill_dps / 2}] if fill_dps else [])]
+    facts = [main, FILLER] if fill_dps else [main]
+
+    def total(some):
+        reach = solve(some, rows)
+        return reach, feel_audit.audit_build_feel({**DD_STATS, "offense": {**DD_STATS["offense"], "combined_dps": 50_000, "total_dps": 50_000}}, reachable=reach)
+
+    (whole, good), (broken, bad) = total([*facts, *helpers]), total(facts)
+    assert broken["needs"] and "needs" not in whole
+    assert broken["reachable_boss_dps"] <= whole["reachable_boss_dps"]
+    assert bad["overall_score"] <= good["overall_score"] and "DEFCBAS".index(bad["grade"]) <= "DEFCBAS".index(good["grade"])
+
+
+# -- found by the second independent review --------------------------------------------------------------------------
+@pytest.mark.parametrize("main, others, lines, why", [
+    (fact("Blazing Glare", ["Spell", "Damage", "InbuiltTrigger", "Triggered"], {"cast_when_hit_%": 100}, main=True), [], (), "when an enemy Hits you"),
+    (fact("Thunderous Impact", ["Attack", "Damage", "InbuiltTrigger", "Triggered"], {"skill_has_trigger_from_unique_item": 1}, main=True), [],
+     ("Skills which leap into the air Trigger Thunderous Impact when you land",), "when you land"),
+    (fact("Profane Ritual", ["Spell", "Damage", "Triggered"], main=True, skill=2), [fact("Cast on Charm Use", ["Meta", "Triggers", "GeneratesEnergy"])], (), "Cast on Charm Use sets it off"),
+])
+def test_a_triggered_skill_is_not_scored_as_pressed_back_to_back(main, others, lines, why):
+    got = solve([main, FILLER, *others], [row(170_000, 2, skill=main["skill"]), FILLER_ROW], lines=lines)
+    assert got["reachable_boss_dps"] is None and got["confidence"] == "none" and got["sheet_dps"] == 170_000
+    assert "is not a button" in got["loop"] and why in got["loop"]
+
+
+def test_a_trap_is_still_thrown():
+    trap = fact("Fire Trap", ["Spell", "Damage", "Trapped", "InbuiltTrigger", "Triggered"], main=True)
+    assert solve([trap], [row(49_000, 2)])["reachable_boss_dps"] == 49_000
+
+
+def test_a_trigger_gem_uses_the_energy_rate_and_adds_the_skill_that_fills_it():
+    comet = fact("Comet", ["Spell", "Damage", "Triggered"], main=True, skill=2)
+    ball = fact("Ball Lightning", ["Spell", "Damage"], group=6)
+    rows = [row(40_000, 2, skill=2, trigger_rate=2.0, trigger_source="Ball Lightning"), row(10_000, 5, group=6, name="Ball Lightning"), FILLER_ROW]
+    got = solve([comet, fact("Elemental Invocation", ["Meta", "Triggers", "Invocation", "GeneratesEnergy"]), ball, FILLER], rows)
+    # You press an Invocation yourself: 90% of its Energy is used in time. 20,000 x 2 x 0.9 + 10,000
+    assert got["reachable_boss_dps"] == pytest.approx(46_000) and got["range"] == [38_000, 50_000] and got["confidence"] == "estimated"
+    assert got["loop"].startswith("Ball Lightning all the time") and limit(got, "triggers per second")["value"] == pytest.approx(1.8)
+    got = solve([comet, fact("Cast on Shock", ["Meta", "Triggers", "GeneratesEnergy"]), ball, FILLER], rows)
+    assert got["reachable_boss_dps"] == 50_000 and got["confidence"] == "derived"  # goes off by itself
+    # Without a rate PoB2 falls back to casting Comet by hand.
+    assert solve([comet, fact("Cast on Shock", ["Meta", "Triggers", "GeneratesEnergy"]), ball], [row(40_000, 2, skill=2), rows[1]])["confidence"] == "none"
+    # The gem itself selected in PoB2 shows no damage and gives the same answer.
+    gem = fact("Cast on Shock", ["Meta", "Triggers", "GeneratesEnergy"], main=True)
+    got = solve([gem, {**comet, "is_main": False}, ball], [row(0, 0), {**rows[0], "name": "Comet"}, rows[1]], 0)
+    assert got["reachable_boss_dps"] == 50_000
+
+
+def _context(facts, rows):
+    return {"facts": facts, "rows": rows, "lines": [], "enemy": {}, "charges": {}}
+
+
+def _factor(facts, rows, dps=None):
+    return rd.effective_factor({"offense": {"combined_dps": dps or rows[0]["combined_dps"], "main_skill_name": facts[0]["name"]}}, _context(facts, rows))
+
+
+def test_effective_factor_is_unknown_when_another_part_or_skill_carries_the_number():
+    hammer = fact("Hammer of the Gods", ["Attack", "Damage", "Slam", "HasUsageCondition"], {"active_skill_requires_X_glory": 20, "active_skill_generates_mp_%_glory_per_heavy_stun": 100}, main=True)
+    assert _factor([hammer, FILLER], [row(100_000, 1), {**FILLER_ROW, "stun_buildup": 30}]) == pytest.approx(0.1)  # the hammer deals 10,000 of 11,000 x 10 s
+    assert _factor([hammer, FILLER], [row(100_000, 1), {**FILLER_ROW, "combined_dps": 20_000, "stun_buildup": 3}]) is None  # Mace Strike does the work
+    strike = fact("Ice Strike", ["Attack", "Damage"], main=True, labels=["Ice Strike", "Third Strike"])
+    assert _factor([strike], [row(10_000, 2), row(40_000, 1, stat_set=2)]) is None
+    assert _factor([strike], [row(10_000, 2), row(500, 2, stat_set=2)]) is not None
+    assert _factor([fact("Arc", ["Spell", "Damage"], main=True), FILLER], [row(100_000, 2), {**FILLER_ROW, "combined_dps": 90_000}]) == 1
+
+
+class _Pob:
+    """A PoB2 that answers reach_facts from saved rows and counts the calculations."""
+
+    def __init__(self, facts, rows):
+        self.facts, self.rows, self.asked = facts, rows, []
+
+    def call(self, action, build_id=None, measure=()):
+        assert action in ("reach_facts", "get_stats")
+        if action == "get_stats":
+            return {"stats": {"offense": {"combined_dps": self.rows[0]["combined_dps"], "main_skill_name": self.facts[0]["name"]}}}
+        self.asked.append([list(m) for m in measure])
+        return {**_context(self.facts, []), "rows": [r for r in self.rows if [r["group"], r["skill"], r["stat_set"]] in [list(m)[:3] for m in measure]]}
+
+
+def test_remeasure_calculates_only_what_the_number_rests_on():
+    bolt = fact("Charged Slash", ["Attack", "Damage"], main=True, labels=["Slash", "Readied Spin"])
+    rows = [row(10_000, 2), row(90_000, 2, stat_set=2), FILLER_ROW]
+    context = rd.reach_context(_Pob([bolt, FILLER], rows), "b")
+    # Only the slash counts (nothing enters Ready Stance): one calculation instead of three.
+    pob = _Pob([bolt, FILLER], [row(12_000, 2), *rows[1:]])
+    got = rd.remeasure(pob, "b", context)
+    assert pob.asked == [[[1, 1, 1]]] and got["reachable_boss_dps"] == 12_000 and got["sheet_dps"] == 12_000
+    # A new skill makes the spin count: everything is measured, as in reachable_damage.
+    pob = _Pob([bolt, FILLER, BLADE], [*rows, BLADE_ROW])
+    got = rd.remeasure(pob, "b", context)
+    assert len(pob.asked) == 3 and got["reachable_boss_dps"] == rd.reachable_damage(pob, "b")["reachable_boss_dps"] > 40_000
+
+
+RAIN = {"active_skill_base_area_of_effect_radius": 36, "active_skill_base_secondary_area_of_effect_radius": 7, "rain_of_arrows_delay_per_arrow": 80, "rain_hit_delay_ms": 120}
+
+
+def test_only_some_arrows_of_a_rain_hit_the_boss():
+    rain = fact("Rain of Arrows", ["Attack", "Damage", "Area"], RAIN, main=True)
+    hits = 1000 / 120
+    measured = row(25_000, 1, projectiles=40, radius_m=3.6, average_damage=3000)
+    measured["hit_speed"] = hits
+    got = solve([rain], [measured])
+    # 12.5 arrows per second over 3.6 m, each 0.7 m wide, on a boss of 0.5 / 1.2 / 2.5 m; one arrow per 0.12 s at most
+    want = [min(hits, 12.5 * min(1, ((0.7 + boss) / 3.6) ** 2)) / hits * 25_000 for boss in (0.5, 1.2, 2.5)]
+    assert got["range"] == [pytest.approx(want[0], abs=0.1), 25_000] and got["reachable_boss_dps"] == pytest.approx(want[1], abs=0.1)
+    assert got["confidence"] == "estimated" and "impacts" in got["limits"][0]["factor"]
+    # Twice the area needs twice the arrows, and a storm used as the second skill is treated the same.
+    assert solve([rain], [{**measured, "radius_m": 7.2}])["reachable_boss_dps"] < want[1]
+    storm = fact("Firestorm", ["Spell", "Damage", "Area"], {"active_skill_base_area_of_effect_radius": 12, "active_skill_base_secondary_area_of_effect_radius": 30,
+                                                          "fire_storm_fireball_delay_ms": 200, "rain_hit_delay_ms": 150}, group=2)
+    corpse = fact("Detonate Dead", ["Spell", "Damage"], {"corpse_explosion_monster_life_%": 10}, main=True)
+    got = solve([corpse, storm], [row(50_000, 2), {**row(10_000, 1, group=2, name="Firestorm", radius_m=1.2), "hit_speed": 5}])
+    assert got["reachable_boss_dps"] == pytest.approx(10_000 * ((1.2 + 1.2) / 3) ** 2)
+
+
+def test_hexblast_waits_for_the_curse_to_land():
+    hexblast = fact("Hexblast", ["Spell", "Damage"], {"hexblast_damage_+%_final_while_curse_is_50%_expired": 200, "hexblast_maximum_number_of_explosions": 1}, main=True)
+    curse = fact("Despair", ["AppliesCurse", "Spell"], {"base_skill_effect_duration": 6000, "curse_delay_duration_ms": 1500}, group=3, cast_time=0.7)
+    got = solve([hexblast, curse], [row(20_000, 2)])
+    # 0.7 s to curse, 1.5 s until it lands, 3 s until half of it is over: 30,000 / 5.2 s beats 10,000 / 2.2 s
+    assert got["reachable_boss_dps"] == pytest.approx(30_000 / 5.2, abs=0.1) and got["confidence"] == "estimated"
+    # low: Hexblast is only started when the moment has come; high: the delay is hidden by cursing again early
+    assert got["range"] == [pytest.approx(30_000 / 5.7, abs=0.1), pytest.approx(10_000 / 1.2, abs=0.1)]
+    assert "4.5 s after the Despair cast" in got["loop"] and "lands after 1.5 s" in got["loop"]
+    # A Curse of a third of a second: the bonus is a guess, and the low end has none.
+    got = solve([hexblast, {**curse, "duration_mod": 0.05}], [row(20_000, 2)])
+    assert got["reachable_boss_dps"] == pytest.approx(30_000 / 2.35, abs=0.1) and got["range"][0] == pytest.approx(10_000 / 2.7, abs=0.1)
+
+
+def test_the_loop_names_every_button_the_number_pays_for():
+    blade = {**BLADE, "group": 1, "is_main": True, "sets": [{"index": 1, "label": "Strikes", "stats": {}}, {"index": 2, "label": "Explosion", "stats": {}}]}
+    got = solve([blade, PARRY], [row(10_000, 1), row(30_000, 1, stat_set=2)])
+    # 0.25 Parries a second at 0.5 s each
+    assert got["reachable_boss_dps"] == pytest.approx(10_000 * 0.875 + 30_000 * 0.25) and "Parry about every 4 s" in got["loop"]
+
+
+def test_charms_do_not_fill_the_mana_flask():
+    concoction = fact("Acidic Concoction", ["Attack", "Damage"], {"flask_throw_base_charges_used": 5}, main=True)
+    got = solve([concoction], [row(20_000, 2)], lines=["Charms gain 0.5 charges per Second", "Bonded: Charms gain 1 charge per Second"])
+    assert limit(got, "flask charges")["value"] == pytest.approx(1 / 5) and "Charm" not in limit(got, "flask charges")["source"]
+
+
+def test_snipes_explosion_comes_on_top_of_the_arrow():
+    snipe = fact("Snipe", ["Attack", "Damage"], main=True, labels=["Arrow", "Explosion", "Icy Blast"])
+    got = solve([snipe], [row(10_000, 1), row(40_000, 1, stat_set=2)])
+    assert got["reachable_boss_dps"] == pytest.approx(10_000 + 40_000 * 0.85) and got["range"] == [pytest.approx(34_000), pytest.approx(50_000)]
+
+
+def test_stored_damage_gives_no_number():
+    ward = [fact("Iron Ward", ["Attack", "Damage"], main=True, skill=2), fact("Iron Ward", ["Buff", "Persistent"], {"warding_steel_gains_%_of_damage_from_mitigated_physical_damage": 60})]
+    got = solve(ward, [row(1_900_000, 1.3, skill=2)])
+    assert got["reachable_boss_dps"] is None and got["confidence"] == "none" and "stored" in got["loop"]
+
+
+def test_whirling_assault_says_how_wide_the_guess_is():
+    got = solve([fact("Whirling Assault", ["Attack", "Damage"], main=True)], [row(8000, 2)])
+    assert got["reachable_boss_dps"] == 8000 and got["range"] == [8000, 24_000] and any("spinning Strikes" in a for a in got["assumptions"])
+
+
+def test_a_useless_range_names_what_decides_it():
+    zombies = fact("Raise Zombie", ["Minion", "CreatesMinion"], {"base_number_of_zombies_allowed": 60, "base_skill_effect_duration": 25_000}, main=True, minion="Zombie", count=1)
+    got = solve([zombies], [row(10_000, 1, minion_dps=10_000)])
+    assert got["range"][1] > 10 * got["range"][0]
+    assert got["range_decided_by"] == rd.ASSUMED["charges_per_s"][3] and got["range_decided_by"] in got["assumptions"][0]
+    note = feel_audit.audit_build_feel(DD_STATS, reachable={**got, "needs": None})["dps"]["note"]
+    assert got["range_decided_by"] in note and "Likely range" not in note
+    assert "range_decided_by" not in solve([fact("Arc", ["Spell", "Damage"], main=True)], [row(8000, 2)])
+
+
+@pytest.mark.parametrize("line, counted", [
+    ("Gain a Power Charge on Critical Hit", True), ("30% chance to gain a Power Charge on Hit", True), ("Gain a Power Charge when you Hit a Unique Enemy", True),
+    ("Gain a Power Charge when you Hit a Frozen enemy", False), ("Gain a Power Charge on Critical Hit against Shocked Enemies", False), ("Gain a Power Charge when you are Stunned", False),
+])
+def test_a_conditional_charge_line_is_not_counted_at_full_rate(line, counted):
+    flicker = fact("Flicker Strike", ["Attack", "Damage"], {"flicker_strike_additional_flickers_from_power_charges": 2}, main=True)
+    got = solve([flicker], [row(10_000, 2, crit_chance=50)], lines=[line])
+    source = limit(got, "Power Charges")["arithmetic"]
+    assert (got["reachable_boss_dps"] > 10_000) is counted and ("seen but not counted" in source) is not counted
+
+
+def test_a_skill_that_hardly_shocks_is_treated_like_one_that_never_does():
+    arc = fact("Arc", ["Spell", "Damage"], main=True)
+    shocked = {"conditions": ["Shocked"], "shock": 50, "taken_inc": 50}
+    never, hardly = (solve([arc], [row(9000, 2, shock_chance=c)], enemy=shocked) for c in (0, 0.2))
+    assert never["reachable_boss_dps"] == hardly["reachable_boss_dps"] == 9000 and never["range"][0] == 6000
 
 
 # -- live PoB2 -------------------------------------------------------------------------------------------------------
@@ -623,3 +831,26 @@ def test_item_lines_are_the_chosen_variant_with_its_roll(pob):
     pob.call("equip_item", build_id="lines", slot_name="Amulet", raw_text="Rarity: Unique\nTest Charm\nSolar Amulet\nVariant: Old\nVariant: Current\nSelected Variant: 2\nImplicits: 0\n"
              "{variant:1}{range:0.5}Mana Flasks gain (3-4) charges per Second\n{variant:2}{range:0.5}Mana Flasks gain (1-2) charges per Second")
     assert pob.call("reach_facts", build_id="lines")["lines"] == ["Mana Flasks gain 1.5 charges per Second"]
+
+
+def test_pob2_names_the_skill_that_fills_a_trigger_gem(pob):
+    _sorceress(pob, "trigger", "Spark")
+    pob.call("set_skill_group", build_id="trigger", gems=[{"name": "Cast on Critical", "level": 18}, {"name": "Comet", "level": 18}], set_as_main=True)
+    facts = pob.call("reach_facts", build_id="trigger")["facts"]
+    comet = next(f for f in facts if f["name"] == "Comet")
+    got = pob.call("reach_facts", build_id="trigger", measure=[[comet["group"], comet["skill"], 1]])["rows"][0]
+    assert got["trigger_rate"] > 0 and got["trigger_source"] in {f["name"] for f in facts} - {"Comet"}
+
+
+@pytest.mark.parametrize("change", ["80% increased Spell Damage", "Frost Bomb"])
+def test_remeasure_equals_a_full_measurement(pob, change):
+    _sorceress(pob, "again")
+    pob.call("set_skill_group", build_id="again", gems=[{"name": "Spark", "level": 18}], set_as_main=False)
+    context = rd.reach_context(pob, "again")
+    if "%" in change:
+        pob.call("set_custom_mods", build_id="again", mods=change)
+    else:
+        pob.call("set_skill_group", build_id="again", gems=[{"name": "Orb of Storms", "level": 18}], set_as_main=False)
+    cheap, full = rd.remeasure(pob, "again", context), rd.reachable_damage(pob, "again")
+    assert full["reachable_boss_dps"] > 0
+    assert (cheap["reachable_boss_dps"], cheap["range"], cheap["confidence"], cheap["loop"]) == (full["reachable_boss_dps"], full["range"], full["confidence"], full["loop"])
