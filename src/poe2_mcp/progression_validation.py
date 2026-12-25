@@ -37,6 +37,7 @@ _QUEST_LEVEL_SLACK = 5
 _MAX_ASCENDANCY_POINTS = 8
 # Captured monsters come as their own gems; Maul and Rend are the bear and wyvern basic attacks.
 _UNCUT_EXCEPTIONS = frozenset({"Summon Spectre", "Tamed Companion", "Maul", "Rend"})
+_BOUND_RE = re.compile(r"^(Spectre|Companion)\s*:", re.I)  # PoB2 names these gems after the monster: "Spectre: Vaal Guard"
 _MAX_CUT_GEM_LEVEL = 20
 _ENGINE_SOURCES = frozenset({"Default Attack", "Explode", "Thorns"})  # groups PoB2 adds by itself
 _WEAPON_RULE_RE = re.compile(r"attack as though using|counts as (?:dual|all)|hollow palm")  # lets a skill use other weapons
@@ -97,6 +98,12 @@ class _Gem:
     def best_level_at(self, char_level: int) -> int | None:
         usable = [g for g, need in self.levels.items() if need <= char_level and g >= self.tier]
         return max(usable, default=None)
+
+
+def bound_gem(name: str) -> str:
+    """The gem a player has behind PoB2's name for one with a monster in it. Any other name stays as it is."""
+    found = _BOUND_RE.match(str(name).strip())
+    return {"spectre": "Summon Spectre", "companion": "Tamed Companion"}[found.group(1).lower()] if found else str(name)
 
 
 def usable_from_level(name: str) -> int | None:
@@ -737,7 +744,7 @@ class _Validator:
                 continue
             for use in group.gems:
                 gem = self.data.gems_by_effect.get(use.effect_id) or self.data.gems_by_name.get(use.name.lower())
-                if not gem or not use.enabled or gem.support or gem.tier > 0 or gem.basic or gem.name in _UNCUT_EXCEPTIONS:
+                if not gem or not use.enabled or gem.support or gem.tier > 0 or gem.basic or bound_gem(gem.name) in _UNCUT_EXCEPTIONS:
                     continue
                 path = f"{at}.skills[{gem.name}]"
                 if source := granted.get(gem.name.lower()):
@@ -840,10 +847,10 @@ class _Validator:
                 self.check_weapon_set(skill, snap, f"{path}.skills[{i}]")
 
     def check_weapon_set(self, skill: SkillGroupSpec, snap: _Snapshot, path: str) -> None:
-        active, *supports = (_PAREN_RE.sub("", g).strip().lower() for g in skill.gems)
+        active, *supports = (bound_gem(_PAREN_RE.sub("", g).strip()).lower() for g in skill.gems)
         matches: list[tuple[int, _Group]] = []
         for group in snap.groups:
-            names = [g.name.strip().lower() for g in group.gems]
+            names = [bound_gem(g.name.strip()).lower() for g in group.gems]
             if active in names:
                 matches.append((len(set(supports) & set(names)), group))
         if not matches:
@@ -996,7 +1003,7 @@ class _Validator:
             held = self.data.weapon_classes.get(base[0].lower()) if base else None
             if self.requested_weapon and held and not item_classes.fits_request(self.requested_weapon, held, self.requested_words):
                 self.add("error", "wrong_player_weapon", path,
-                         f"{base[0]} is a {held}. Use a {self.requested_weapon} from the start of this step.")
+                         f"{base[0]} is a {held}. " + ("The player asked for bare hands." if self.requested_weapon == "None" else f"Use a {self.requested_weapon} from the start of this step."))
             if base is None:
                 if self.data.bases:
                     self.add("warning", "base_unknown", path, f"'{name}' is not a known base type, so it was not checked.")

@@ -1017,10 +1017,10 @@ def test_a_bomb_is_not_a_filler_to_cast_without_a_pause():
     assert split(got).get("Living Bomb", 0) < 50_000 / 2  # 20,000 damage at 10,000 DPS + 0.5 s: one bomb of 50,000 per 2.5 s at most
 
 
-def _demon(life, regen=0):
+def _demon(life, regen=0, spent=0):
     form = fact("Demon Form", ["Buff"], {"demon_form_life_loss_per_minute_per_stack": 600, "demon_form_spell_damage_+%_final_per_stack": 10}, group=3, cooldown=15, cast_time=0)
     fire = fact("Fireball", ["Spell", "Damage"], main=True)
-    human = row(10_000, 2, name="Fireball", changed={"inDemonForm": False}, life=life, life_regen=regen)
+    human = row(10_000, 2, name="Fireball", changed={"inDemonForm": False}, life=life, life_regen=regen, life_spent=spent)
     return solve([fire, form], [row(20_000, 2, name="Fireball"), human])
 
 
@@ -1031,6 +1031,7 @@ def test_a_form_that_burns_life_is_not_always_on():
     assert got["main_skill_dps"] == pytest.approx(20_000 * (up * 1.55 / 2 + (1 - up) * 0.5), abs=0.1)
     assert "runs out" in limit(got, "Demon Form")["factor"]
     assert _demon(551, regen=1000)["main_skill_dps"] == 20_000  # regeneration that outpaces the loss keeps it on
+    assert _demon(551, spent=40)["main_skill_dps"] < got["main_skill_dps"]  # Life spent on casting comes out of the same pool
 
 
 def test_a_mark_that_needs_critical_hits_gives_charges_only_as_often_as_they_come():

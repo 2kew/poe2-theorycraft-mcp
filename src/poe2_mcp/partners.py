@@ -163,8 +163,11 @@ def default_attacks(stats: dict[str, Any]) -> set[str]:
 
 
 def _damaging(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, tags: frozenset[str], held: set[str], limits: dict[str, Any]) -> list[dict[str, Any]]:
-    """Skills with these tags that deal damage by themselves with the weapon in hand, strongest first."""
+    """Skills with these tags that deal damage by themselves with the weapon in hand, strongest first. Next to a spell that is another
+    spell: the tree and gear of a caster do nothing for an attack, and a spell needs no weapon."""
     main_hand = next(iter(sorted(held - _SHIELDS - {"Focus", "Quiver"})), None)
+    if not tags and {"spell"} == {"spell", "attack"} & skill_sources._all_tags(conn, str(skill.get("payload") or skill["gem"])):
+        tags, main_hand = frozenset({"spell"}), "Wand"
     rows = skill_sources._source_rows(client, conn, build_id, {"gem": skill["gem"], "payload": skill.get("payload"), "fed_by": tags, "fixed_weapon": main_hand, "notes": []}, level, None, limits)
     return [{"name": r["skill"], "grade": 0, "text": "", "damage": True} for r in rows]
 
@@ -215,7 +218,7 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     if not need and any(x["factor"] == "waits for its cooldown" for x in reach.get("limits") or []):
         need = _missing({"needs": f"another skill while {main} is on cooldown"})
     if not need and any(x["factor"] == "dodge rolls" for x in reach.get("limits") or []) and not set(reach.get("split") or {}) - default_attacks(stats) - {reach.get("main_skill")}:
-        need = _missing({"needs": "another skill between two dodge rolls"})
+        need = {**_missing({"needs": "another skill between two dodge rolls"}), "rolls": True}
     if not need:
         return []
     notes = skill.setdefault("notes", [])
@@ -265,6 +268,8 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
                         "damage": bool(best.get("damage")), "kind": need["kind"]}
     if need["kind"] == "charges" and works:
         skill["partner"]["main_step"] = f"Use it as soon as {best['name']} has given you {best['charge']} Charges, and again each time you have built them up."
+    elif need.get("rolls"):
+        skill["partner"]["main_step"] = f"Dodge roll often: {main} then triggers {skill.get('payload') or 'its skill'} by itself. Use {best['name']} between the rolls."
     elif need["kind"] == "filler":
         skill["partner"]["main_step"] = f"Use it every time its cooldown is over, with {best['name']} in between."
     if need["kind"] == "detonate":

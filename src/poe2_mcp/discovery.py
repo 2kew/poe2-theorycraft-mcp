@@ -384,6 +384,24 @@ def _special(rank: dict, mode: str, constraints: dict, limits: dict, exclusion: 
     }
 
 
+def _unarmed(rank: dict, mode: str, constraints: dict, limits: dict, exclusion: dict) -> dict:
+    """The answer for a player who holds no weapon and named no skill: the strongest skills that work that way. Factor tests compare
+    weapons and links, so the choice here is between the skills."""
+    level = constraints["level"]
+    base = {k: v for k, v in dict(class_name=constraints["class_name"], level=level, weapon_type="Unarmed", ascendancy=constraints["ascendancy"],
+                                  price="cheap" if level < 85 else "medium", player_limits=dict(limits) if limits else None).items() if v}
+    rows = [r for r in rank["skills"] if not any(r.get(k) for k in ("attributes_missing", "needs_resource", "needs_setup"))] or rank["skills"]
+    if not rows:
+        return {"ok": False, "mode": mode, "constraints": constraints, "not_measurable": rank.get("not_measurable", []), **exclusion,
+                "message": "No skill this character can use at this level works with bare hands."}
+    return {
+        "ok": True, "mode": mode, "constraints": {**constraints, "weapon_type": "Unarmed"}, "shortlist": rank["shortlist"], **exclusion, "benchmark": rows[0],
+        "finalists": [{"skill": r["skill"], "draft_args": {**base, **(r.get("draft_with") or {"main_skill": r["skill"]})}} for r in rows[:4]],
+        "scope": "Bare hands with Hollow Palm Technique, or a skill that needs no weapon. No supports, tree or gear yet, so draft before choosing.",
+        "next": "Pass draft_args to draft_stage. Draft two of them and compare at the same level and price.",
+    }
+
+
 def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, level: int, *, weapon_type: str = "",
              main_skill: str = "", playstyle: str = "", ascendancy: str = "", mode: str = "creative", focus: str = "", no_uniques: bool = False,
              player_limits: dict[str, Any] | None = None) -> dict:
@@ -411,6 +429,10 @@ def discover(client: PoB2Client, conn: sqlite3.Connection, class_name: str, leve
                        weapon_type=rank.get("weapon_type", "" if rank.get("off_hand") == "Shield" else weapon_type), playstyle=rank.get("playstyle", ""))
     exclusion = ({"excluded_by_player_limits": [{"name": k, "reason": v} for k, v in excluded.items()][:20],
                   "excluded_count": len(excluded)} if excluding else {})
+    if resolved := rank.get("skill_name_resolved"):
+        exclusion["skill_name_resolved"] = resolved
+    if rank.get("weapon_type") == "Unarmed" and not rank.get("special"):
+        return _unarmed(rank, mode, constraints, limits, exclusion)
     if rank.get("special"):
         return _special(rank, mode, {**constraints, "weapon_type": weapon_type}, limits, exclusion)
     if not rows:

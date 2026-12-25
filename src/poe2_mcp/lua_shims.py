@@ -1859,6 +1859,8 @@ local function _tc_collect_stats_table()
 			life_regen = _tc_num(out.LifeRegenRecovery),
 			net_life_regen = _tc_num(out.NetLifeRegen or out.LifeRegenRecovery),  -- PoB2 sets Net* only when the build has a degen
 			mana_regen = _tc_num(out.ManaRegenRecovery),
+			-- Demon Form burns Life until it ends by itself: that drain is no reason a skill cannot be paid for.
+			in_timed_form = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.modDB:Flag(nil, "Condition:DemonForm") or nil,
 			net_mana_regen = _tc_num(out.NetManaRegen or out.ManaRegenRecovery),
 			es_regen = _tc_num(out.EnergyShieldRegenRecovery),
 			net_es_regen = _tc_num(out.NetEnergyShieldRegen or out.EnergyShieldRegenRecovery),
@@ -2573,7 +2575,8 @@ function tc_minion_options(payload_json)
 			gem.skillMinion, gem.skillMinionCalcs = id, id
 		end
 		local bosses = #(data_.spawnLocation or {}) == 0 and boss_of[data_.name or ""] or nil
-		local row = { id = id or nil, name = data_.name, areas = bosses or data_.spawnLocation, unique = bosses and true or nil, skills = {},
+		local row = { id = id or nil, name = data_.name, areas = bosses or data_.spawnLocation, unique = bosses and true or nil,
+			unplaced = id and #(data_.spawnLocation or {}) == 0 and not (data_.extraFlags or {}).recommendedSpectre or nil, skills = {},
 			reservation = kind == "Companion" and data_.companionReservation or data_.spectreReservation }
 		local i, n = 1, 1
 		while i <= n and i <= (args.all_skills and 12 or 1) do
@@ -4307,7 +4310,7 @@ function tc_reach_facts(payload_json)
 				if src then src.skillMinionSkill, src.skillMinionSkillCalcs = saved.minion[src] and saved.minion[src][1], saved.minion[src] and saved.minion[src][2] end
 				table.insert(rows, {
 					changed = t[5] or nil, roll_time = dodge, trigger_estimated = rated and true or nil, trigger_by = rated and rated.by or nil, trigger_assumes = rated and rated.assumption or nil, trigger_needs_kills = rated and rated.needs_kills or nil,
-					life = _tc_num(out.LifeUnreserved, _tc_num(out.Life)), life_regen = _tc_num(out.LifeRegenRecovery), minion_speed = out.Minion and _tc_num(out.Minion.Speed) or nil,
+					life = _tc_num(out.LifeUnreserved, _tc_num(out.Life)), life_regen = _tc_num(out.LifeRegenRecovery), life_spent = _tc_num(out.LifeCost) * _tc_num(out.Speed) + _tc_cost_per_s(out, "Life"), minion_speed = out.Minion and _tc_num(out.Minion.Speed) or nil,
 					group = t[1], skill = t[2], stat_set = t[3] or got, name = skill and _tc_skill_display_name(skill) or "", id = ge.id,
 					matches = skill ~= nil and skill.activeEffect.grantedEffect.id == ge.id and (not t[3] or got == t[3]),
 					combined_dps = _tc_combined_dps(later), total_dps = _tc_num(later.TotalDPS), average_damage = _tc_num(later.AverageDamage),

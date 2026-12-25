@@ -1,0 +1,149 @@
+"""What a player asks for is read in full, checked before anything is built, and named in the guide. No simulator needed."""
+
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from poe2_mcp import db, draft_preferences, drafting, partners, progression_validation, skill_sources, workflows
+from poe2_mcp.guide_schema import SkillGroupSpec
+
+
+@pytest.fixture(scope="module")
+def conn():
+    with db.connect_db() as c:
+        yield c
+
+
+@pytest.mark.parametrize(("words", "gem", "inside", "reported"), [
+    ("Spell Totem + Commet", "Spell Totem", "Comet", ["Commet"]), ("CoC Comet", "Cast on Critical", "Comet", ["CoC"]),
+    ("fire ball spell totem", "Spell Totem", "Fireball", ["fire ball"]), ("Firestorm Cast on Crit", "Cast on Critical", "Firestorm", ["Cast on Critical"]),
+    ("Cast on Critical Strike", "Cast on Critical", None, ["Cast on Critical Strike"]), ("Ember Fusillade + Demon Form", "Demon Form", "Ember Fusillade", []),
+    ("Ruzhan", "Ruzhan, the Blazing Sword", None, ["Ruzhan"]), ("Shock and Awe", "Shock and Awe", None, []), ("Raise Spectre", "Summon Spectre", None, []),
+])  # fmt: skip
+def test_every_part_of_a_request_is_read_and_each_changed_name_reported(conn, words, gem, inside, reported):
+    main, payload, read = skill_sources.resolve_request(conn, words)
+    assert (main, payload) == (gem, inside)
+    assert all(word in " ".join(read) for word in reported) and bool(read) == bool(reported)
+
+
+@pytest.mark.parametrize(("words", "why"), [
+    ("Spell Totem + qwerty", "'qwerty' in 'Spell Totem \\+ qwerty' is not a skill gem"), ("boneshatter comet", "is not a skill gem"),
+    ("Spell Totem + Comet + Fireball", "names 3 skills"), ("Spell Totem + Comet + Heavy Swing", "support gem"), ("minions", "is not a skill gem"),
+    ("concoction", "Did you mean: Acidic Concoction"),
+])  # fmt: skip
+def test_a_part_that_names_no_skill_is_refused_and_not_left_out(conn, words, why):
+    with pytest.raises(ValueError, match=why):
+        skill_sources.resolve_request(conn, words)
+
+
+def test_a_misspelt_payload_argument_is_read_and_reported_too(conn):
+    skill = drafting._read_skill(conn, "Spell Totem", 88, "Commet")
+    assert skill["payload"] == "Comet" and "Commet" in drafting._name_resolved(skill)
+
+
+def test_only_a_gem_the_character_can_cut_is_socketed(conn):
+    with pytest.raises(ValueError, match="not a gem a player can cut: it is granted by the Blood Mage passive"):
+        drafting._read_skill(conn, "Spell Totem + Exsanguinate", 88, None, "Sorceress")
+    with pytest.raises(ValueError, match="Comet can first be used at level"):
+        drafting._read_skill(conn, "Spell Totem + Comet", 15)
+    with pytest.raises(ValueError, match="meta gem itself"):
+        drafting._read_skill(conn, "Spell Totem", 88, "Cast on Critical")
+
+
+def test_a_skill_used_with_a_form_needs_a_source_the_same_character_can_have(conn):
+    used = drafting._read_skill(conn, "Demon Form + Exsanguinate", 88, None, "Witch", "Infernalist")["used_with"]
+    assert used["grant"]["kind"] == "base" and used["grant"]["ascendancy" if "ascendancy" in used["grant"] else "name"] != "Blood Mage"
+    with pytest.raises(ValueError, match="needs the ascendancy Smith of Kitava, not Infernalist|needs a Warrior"):
+        drafting._read_skill(conn, "Demon Form + Manifest Weapon", 88, None, "Witch", "Infernalist")
+    with pytest.raises(ValueError, match="not used by the player directly"):
+        drafting._read_skill(conn, "Demon Form", 88, "Spell Totem", "Witch")
+    with pytest.raises(ValueError, match="is a unique, which the player does not want"):
+        drafting._read_skill(conn, "Thundergod's Wrath", 88, None, "Warrior", None, True)
+
+
+@pytest.mark.parametrize(("words", "meant"), [
+    ("Unarmed", True), ("hollow palm", True), ("no weapon", True), ("no weapons, please", True), ("bare hands", True), ("fists", True),
+    ("no weapon preference", False), ("no weapon swap", False), ("Quarterstaff or fists", False), ("quarterstaff or unarmed", False), ("not unarmed", False), ("", False),
+])  # fmt: skip
+def test_only_a_request_for_bare_hands_is_read_as_one(words, meant):
+    assert draft_preferences.asks_unarmed(words) is meant
+
+
+def test_bare_hands_are_refused_for_a_skill_that_needs_a_weapon(conn):
+    palm = drafting._read_skill(conn, "Ice Strike", 88)
+    skill_sources.bare_hands(palm)
+    assert palm["hollow_palm"]
+    for name in ("Boneshatter", "Manifest Weapon"):
+        with pytest.raises(ValueError, match="bare hands"):
+            skill_sources.bare_hands(drafting._read_skill(conn, name, 88, None, "Warrior"))
+
+
+def test_start_here_keeps_bare_hands_for_every_later_step():
+    hints = workflows.start_here("endgame_guide", class_name="Monk", weapon_type="Unarmed")["preferences"]
+    assert hints["discover_builds"]["weapon_type"] == hints["draft_stage"]["weapon_type"] == "Unarmed"
+    assert draft_preferences.resolve_weapon(hints["guide"]["requested_weapon"], db.weapon_class) == "None"  # what the guide check compares with
+
+
+@pytest.mark.parametrize("exported", ["Spectre: Vaal Guard", "Spectre: {0}"])
+def test_a_guide_for_a_bound_monster_finds_its_gem_in_the_export(exported):
+    found = []
+    check = SimpleNamespace(add=lambda *a, **k: found.append(a))
+    group = SimpleNamespace(gems=[SimpleNamespace(name=exported)], enabled=True)
+    snap = SimpleNamespace(groups=[group])
+    for listed in ("Spectre: Vaal Guard", "Summon Spectre"):
+        progression_validation._Validator.check_weapon_set(check, SkillGroupSpec(label="x", gems=[listed]), snap, "stages[0].skills[0]")
+    assert not found
+    progression_validation._Validator.check_weapon_set(check, SkillGroupSpec(label="x", gems=["Tamed Companion"]), snap, "stages[0].skills[0]")
+    assert [f[1] for f in found] == ["skill_not_exported"]
+    assert progression_validation.bound_gem(exported) in progression_validation._UNCUT_EXCEPTIONS
+
+
+def test_a_guide_lists_the_item_its_main_skill_comes_from_first():
+    gear = [{"slot": "Helmet", "target_base": "Hood", "priority_stats": ["Life"]}, {"slot": "Weapon 1", "target_base": "Hammer", "priority_stats": ["Damage"]}]
+    unique = {"kind": "unique", "name": "Mjolner", "slot": "Weapon", "item_class": "One Hand Mace"}
+    out = skill_sources.with_granting_items(gear, [unique, {"kind": "passive", "name": "Living Weapon", "ascendancy": "Smith of Kitava"}])
+    assert out[0]["slot"] == "Weapon 1" and out[0]["unique_option"] == "Mjolner" and out[0]["priority_stats"][0].startswith("Grants the main skill")
+    assert [e["slot"] for e in out] == ["Weapon 1", "Helmet"]
+    assert skill_sources.with_granting_items([], [{**unique, "kind": "base", "name": "Offering Wand"}])[0]["target_base"] == "Offering Wand"
+
+
+def test_a_spell_gets_a_spell_to_fill_the_time_and_an_attack_an_attack(conn, monkeypatch):
+    asked = []
+    monkeypatch.setattr(skill_sources, "_source_rows", lambda c, n, b, skill, *a: asked.append(skill) or [])
+    for skill in ({"gem": "Cast on Dodge", "payload": "Tornado"}, {"gem": "Boneshatter"}):
+        partners._damaging(None, conn, "b", skill, 88, frozenset(), {"Quarterstaff"}, {})
+    assert (asked[0]["fed_by"], asked[0]["fixed_weapon"]) == ({"spell"}, "Wand")
+    assert (asked[1]["fed_by"], asked[1]["fixed_weapon"]) == (set(), "Quarterstaff")
+
+
+def _options(**extra):
+    row = {"id": "x", "name": "Guard", "spirit": 200.0, "reservation": 60, "areas": ["Aggorat"], "skills": [{"index": 1, "id": "a", "name": "Strike", "dps": 100.0, "speed": 1.0}], **extra}
+    return SimpleNamespace(call=lambda *a, **k: {"results": [row]})
+
+
+def test_a_spirit_limit_decides_how_many_spectres_are_counted():
+    assert skill_sources.monsters(_options(), "b", 1, "Spectre")[0]["score"] == 300
+    assert skill_sources.monsters(_options(), "b", 1, "Spectre", None, 130)[0]["score"] == 200
+    assert skill_sources.monsters(_options(), "b", 1, "Spectre", None, 50) == []
+
+
+def test_stopping_a_stuck_simulator_says_why(caplog):
+    from poe2_mcp.pob_client import _ACTION_TIMEOUTS, PoB2Client
+
+    client = PoB2Client()
+    client._proc = SimpleNamespace(pid=1, poll=lambda: 0, stdin=None, stdout=None, stderr=None)
+    with caplog.at_level(logging.WARNING):
+        client._kill_locked("no answer to 'minion_options' within 600 s")
+    assert "minion_options" in caplog.text and _ACTION_TIMEOUTS["minion_options"] >= 600
+
+
+def test_the_life_a_form_burns_is_not_a_reason_the_skill_cannot_be_paid_for():
+    from poe2_mcp import feel_audit
+
+    offense, defense = {"speed": 1.0, "life_cost": 10}, {"net_life_regen": -163, "life_regen": 0, "mana_regen": 50}
+    assert feel_audit.sustained_dps_estimate(offense, defense, 1000, "combined_dps", 88)["sustained_dps"] == 0
+    formed = feel_audit.sustained_dps_estimate(offense, {**defense, "in_timed_form": True}, 1000, "combined_dps", 88)
+    assert formed["sustained_dps"] == 1000 and "shortens the form" in " ".join(formed["assumptions"])

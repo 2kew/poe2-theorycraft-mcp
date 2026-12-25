@@ -444,10 +444,11 @@ class _Case:
         stats, first = _set_stats(fact), human[0]
         loss, more = _num(stats.get("demon_form_life_loss_per_minute_per_stack")) / 60, _num(stats.get("demon_form_spell_damage_+%_final_per_stack")) / 100
         life, regen = _num(first.get("life")), max(0.0, _num(first.get("life_regen")))
+        spent = _num(first.get("life_spent"))  # by casting: it comes out of the same Life
         left, held, stacks = life - 1, 0.0, []
         while left > 0 and held < 120:
             stack = min(10.0, held + 1)
-            drain = max(0.0, loss * stack - regen)
+            drain = max(0.0, loss * stack - regen + spent)
             step = min(1.0, left / drain) if drain else 1.0
             left, held = left - drain * step, held + step
             stacks.append((stack, step))
@@ -471,7 +472,7 @@ class _Case:
             return {**row, **{k: _num(row.get(k)) * share(row) for k in ("combined_dps", "average_damage", "ignite_dps", "bleed_dps")}}
 
         self.form = up * ramp + (1 - up) * usual
-        self.note("limit", f"{fact['name']} runs out", self.form, f"{fact['name']}: {loss:.1f} Life lost per second for each Demonflame, one more every second up to 10; the {wait:.0f} s cooldown starts when it ends",
+        self.note("limit", f"{fact['name']} runs out", self.form, f"{fact['name']}: {loss:.1f} Life lost per second for each Demonflame, one more every second up to 10" + (f", and {spent:.0f} for casting" if spent else "") + f"; the {wait:.0f} s cooldown starts when it ends",
                   f"{life:,.0f} Life last {held:.1f} s, so it is up {up:.0%} of the time at {ramp:.0%} of the damage PoB2 shows, and the rest is human form at {usual:.0%}: x {self.form:.2f}")
         self.assumptions.append(f"Your Life is full again each time {fact['name']} is ready.")
         self.rows, self.others = {i: scaled(r) for i, r in self.rows.items()}, [scaled(r) for r in self.others]

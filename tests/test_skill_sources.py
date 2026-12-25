@@ -140,6 +140,27 @@ def test_a_trigger_names_what_sets_it_off_and_its_limited_rate():
     assert "Energy" in row["trigger"]["how_often"] and "Energy" in row["trigger"]["note"]
 
 
+def test_a_unique_boss_is_refused_as_a_spectre():
+    with pytest.raises(ValueError, match="Bind Spectre cannot be used"):
+        drafting.rank_main_skills(get_pob_client(), db.connect_db(), "Witch", 88, main_skill="Spectre: Mighty Silverfist")
+
+
+def test_bare_hands_rank_quarterstaff_skills_and_the_concoctions_a_class_can_have():
+    out = drafting.rank_main_skills(get_pob_client(), db.connect_db(), "Ranger", 60, weapon_type="hollow palm")
+    names = {r["skill"] for r in out["skills"]}
+    assert out["weapon_type"] == "Unarmed" and {r["weapon"] for r in out["skills"]} == {"Unarmed"}
+    assert "Ice Strike" in names and any("Concoction" in n for n in names) and "Boneshatter" not in names
+
+
+def test_discovery_offers_bare_hands_drafts_and_repeats_a_name_it_had_to_read():
+    from poe2_mcp import discovery
+
+    out = discovery.discover(get_pob_client(), db.connect_db(), "Monk", 88, weapon_type="Unarmed", ascendancy="Invoker")
+    assert out["ok"] and all(f["draft_args"]["weapon_type"] == "Unarmed" for f in out["finalists"])
+    typo = discovery.discover(get_pob_client(), db.connect_db(), "Sorceress", 88, main_skill="Spell Totem + Commet")
+    assert "Commet" in typo["skill_name_resolved"] and typo["finalists"][0]["draft_args"]["payload"] == "Comet"
+
+
 def test_the_strongest_spectre_can_be_obtained_and_says_where():
     row = _rank("Summon Spectre", "Witch")
     monster = row["monster"]

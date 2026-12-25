@@ -62,8 +62,15 @@ def asks_for_shield(text: str | None) -> bool:
 
 
 def asks_unarmed(text: str | None) -> bool:
-    """Whether the player's words ask for bare hands ('unarmed', 'hollow palm', 'no weapon')."""
-    return bool(re.search(r"\bunarmed\b|\bhollow palm\b|\bbare[- ]?(?:hands?|fists?|handed)\b|\bno weapons?\b|\bfists?\b", str(text or ""), re.I))
+    """Whether the player's words ask for bare hands ('unarmed', 'hollow palm', 'no weapon'). 'No weapon preference' does not, and
+    neither does a choice such as 'quarterstaff or fists', which names a weapon too."""
+    words = str(text or "")
+    if re.search(r"\b(?:not|never|don'?t) (?:\w+ ){0,2}(?:unarmed|hollow palm|bare|fists?)", words, re.I):
+        return False
+    weapon = weapon_from_words(re.sub(r"\bno weapons?\b", "", words, flags=re.I))
+    if re.search(r"\bunarmed\b|\bhollow palm\b", words, re.I):
+        return not (weapon and re.search(r"\bor\b|/", words, re.I))
+    return not weapon and bool(re.search(r"\bbare[- ]?(?:hands?|fists?|handed)\b|\bfists?\b|\bno weapons?\b(?=\s*(?:$|[,.;!)]|at all\b|builds?\b))|\bwithout (?:a |any )?weapons?\b(?=\s*(?:$|[,.;!)]))", words, re.I))
 
 
 def shield_main_hand(text: str | None) -> str | None:
@@ -89,7 +96,9 @@ def needs_shield(gem: Any) -> bool:
 
 
 def resolve_weapon(text: str, strict: Any) -> str:
-    """The game data's weapon class for what the player wrote. `strict` is db.weapon_class, tried first so its own names and errors stay."""
+    """The game data's weapon class for what the player wrote, "None" for bare hands. `strict` is db.weapon_class, tried first so its own names and errors stay."""
+    if asks_unarmed(text):
+        return "None"
     try:
         return strict(text)
     except ValueError:

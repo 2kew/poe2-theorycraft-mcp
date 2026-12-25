@@ -119,19 +119,12 @@ def _read_skill(
 ) -> dict[str, Any]:
     """The skill as the draft needs it. skill_sources.plan adds its kind, what grants it, and what is socketed in it."""
     asked = name
-    name, payload = skill_sources.split_request(conn, name, payload)
+    name, payload, read_as = skill_sources.resolve_request(conn, name, payload)
     row = conn.execute(
         "SELECT name, weapon_types, gem_type, availability, tags_json, skill_types_json, description, stats_text FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' "
         "ORDER BY unique_triggered, availability != 'craftable', availability = 'retired_or_unavailable' LIMIT 1",
         (name.strip().lower(),),
     ).fetchone()
-    if row is None:
-        names = [r[0] for r in conn.execute("SELECT name FROM gems WHERE gem_type != 'Support' AND unique_triggered = 0 ORDER BY availability != 'craftable', name")]
-        close = draft_preferences.closest_skill_names(name, names)
-        if len(close) != 1:
-            hint = f" Did you mean: {', '.join(close)}?" if close else ""
-            raise ValueError(f"'{name}' is not a skill gem.{hint} Find one with search_gems.")
-        return {**_read_skill(conn, close[0], level, payload, class_name, ascendancy, no_uniques), "asked_as": asked}
     try:
         source = skill_sources.plan(conn, row, level, payload, class_name, ascendancy, no_uniques)
     except ValueError as exc:
@@ -144,7 +137,13 @@ def _read_skill(
         )
     shield = draft_preferences.needs_shield(row)
     return {"name": row["name"], "weapon_types": _weapons_of(row["weapon_types"], row["tags_json"], row["gem_type"]), "minion": row["gem_type"] == "Minion",
-            "attack": row["gem_type"] == "Attack" or shield, "shield": shield, "setup_requirement": draft_preferences.setup_requirement(row["description"]), **source}  # fmt: skip
+            "attack": row["gem_type"] == "Attack" or shield, "shield": shield, "setup_requirement": draft_preferences.setup_requirement(row["description"]), **source,
+            **({"asked_as": asked, "read_as": read_as} if read_as else {})}  # fmt: skip
+
+
+def _name_resolved(skill: dict[str, Any]) -> str:
+    """Every name in the request that was read as another one, for the player to check."""
+    return " ".join([*skill["read_as"], "Check that this is what the player meant."])
 
 
 def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], weapon_type: str | None, level: int, price: str, stage: str) -> str | None:
@@ -786,6 +785,9 @@ def _guide_stage(
         profile.update(dps=None, method="Unverified. Measure a complete cycle.",
                        assumptions=["Extraction timing or incoming-hit frequency unknown."])
     unknown = {**profile, "dps": None, "method": "not modeled in PoB2"}
+    needed = (skill or {}).get("grants") or ([skill["grant"]] if (skill or {}).get("grant") else [])
+    if needed:
+        skills[0]["notes"] = f"Granted by {' and '.join(skill_sources.describe_grant(g) for g in needed)}. {skills[0].get('notes') or ''}".strip()
     out: dict[str, Any] = {
         "stage_id": f"{stage}-{stats['character'].get('level')}".replace("_", "-"),
         "label": _LABELS[stage],
@@ -795,10 +797,10 @@ def _guide_stage(
         "build_id": build_id,
         "skills": skills,
         "damage_profiles": {"ordinary": profile},
-        "gear_priorities": [
+        "gear_priorities": skill_sources.with_granting_items([
             {"slot": e["slot"], "target_base": e["base"], "priority_stats": e["mods"], **({"rune_or_soul_core": e["rune"]} if e.get("rune") else {})}
             for e in gear["equipped"] if e["mods"]
-        ],
+        ], needed),
         "passive_milestones": [t["passive"] for t in taken if not t.get("ascendancy")],
         "ascendancy_order": ascendancy_order,
         "damage_gaps": [
@@ -938,11 +940,14 @@ def rank_main_skills(
     limits = normalize_limits(player_limits)
     asked = _read_skill(conn, main_skill, level, payload, class_name, ascendancy, bool(limits.get("no_uniques"))) if main_skill.strip() else None
     locked = asked["name"] if asked else ""
-    for named in filter(None, (locked, asked and asked["kind"] == "carrier" and asked.get("payload"))):
+    for named in filter(None, (locked, asked and asked["kind"] in ("carrier", "state") and asked.get("payload"))):
         if reason := excluded_skill(named, limits, conn):
             raise ValueError(reason)
-    if asked and draft_preferences.asks_unarmed(weapon_type):
-        asked["hollow_palm"], weapon_type = not asked.get("unarmed"), None
+    unarmed = draft_preferences.asks_unarmed(weapon_type)
+    if unarmed:
+        weapon_type = None
+        if asked:
+            skill_sources.bare_hands(asked)
     if asked and (not skill_sources.is_plain(asked) or asked.get("fed_by") or asked["kind"] != "direct"):
         style = draft_preferences.resolve_playstyle(playstyle)
         row = skill_sources.rank_alone(client, conn, class_name, level, asked, ascendancy, weapon_type, limits)
@@ -952,7 +957,7 @@ def rank_main_skills(
             row["clears_packs"] = True
         found = row["damage"] > 0
         return {
-            "level": level, **({"weapon_type": weapon} if weapon_type else {}), **({"playstyle": style} if style else {}),
+            "level": level, **({"skill_name_resolved": _name_resolved(asked)} if asked.get("read_as") else {}), **({"weapon_type": weapon} if weapon_type or unarmed else {}), **({"playstyle": style} if style else {}),
             "skills": [row] if found else [], "shortlist": [row["skill"]] if found else [], "special": True,
             "not_measurable": [] if found else [f"{row['skill']}: PoB2 measures no damage for it. draft_stage still builds it and says what is missing."],
             "how_to_read": "Damage of this skill alone against one target, with what it needs in place, an ordinary rare weapon of this level and no supports or passives. "
@@ -989,6 +994,9 @@ def rank_main_skills(
         sceptre = conn.execute("SELECT name FROM bases WHERE item_class = 'Sceptre' AND req_level <= ? AND req_str = 0 ORDER BY req_level DESC LIMIT 1", (max(level, 1),)).fetchone()
         if sceptre:
             bases["Sceptre"] = _typical_weapon(conn, sceptre["name"], level)
+        if unarmed:
+            bases = {}  # Hollow Palm Technique lets bare hands use Quarterstaff skills
+            skill_sources.take_hollow_palm(client, conn, build_id, level)
         usual = set(gearing._CLASS_ATTRIBUTES.get(class_name.strip().title(), ("str", "dex", "int")))
         shield_raw = _typical_shield(conn, level)
         wearing_shield = False
@@ -1004,6 +1012,8 @@ def rank_main_skills(
             if (shield_only and not shield) or (shield and not shield_raw):
                 continue
             named = _weapons_of(gem["weapon_types"], gem["tags_json"], gem["gem_type"])
+            if unarmed and not {"Staff", "Quarterstaff"} & set(named):
+                continue
             kinds = [w for w in named if w in bases]
             if gem["gem_type"] == "Minion" and not kinds and "Sceptre" in bases:
                 kinds = ["Sceptre"]  # minions are measured with a sceptre, so a Sceptre filter keeps them
@@ -1016,7 +1026,7 @@ def rank_main_skills(
                     kinds.append(wanted)
             if (locked or wanted in ("Wand", "Sceptre")) and wanted in bases and gem["gem_type"] == "Spell" and not named:
                 kinds = [wanted]
-            if progression_validation.best_gem_level(gem["name"], level) is None or (named and not kinds) or (wanted and wanted not in kinds):
+            if progression_validation.best_gem_level(gem["name"], level) is None or (named and not kinds and not unarmed) or (wanted and wanted not in kinds):
                 continue
             tags = json.loads(gem["tags_json"])
             if only and only not in tags and only != str(gem["gem_type"]).lower():
@@ -1024,7 +1034,7 @@ def rank_main_skills(
             # A warcry is pressed now and then to empower the main skill; it is not one itself. A minion with a warcry command is still a minion.
             if (gem["gem_type"] == "Warcry" or "warcry" in tags and gem["gem_type"] != "Minion") and only != "warcry":
                 continue
-            if not locked and not wanted and not only and not {a for a, word in _ATTRIBUTE_TAGS.items() if word in tags} <= usual:
+            if not locked and not wanted and not unarmed and not only and not {a for a, word in _ATTRIBUTE_TAGS.items() if word in tags} <= usual:
                 continue  # its attribute requirement would cost this class far too much
             shield = shield or shield_asked
             if shield != wearing_shield:
@@ -1052,7 +1062,7 @@ def rank_main_skills(
                 allow = max(0, level - 20)
                 short = {k: v for k, v in (res[best].get("unmet") or {}).items() if k.lower() not in usual and v > allow}
             else:
-                dps, weapon = float(stats["offense"].get("combined_dps") or 0), "any"
+                dps, weapon = float(stats["offense"].get("combined_dps") or 0), "Unarmed" if unarmed else "any"
                 short = {}
                 hits = float(stats["offense"].get("hit_speed") or 0) / (float(stats["offense"].get("speed") or 0) or 1)
             if dps <= 0:
@@ -1077,7 +1087,7 @@ def rank_main_skills(
     special: list[dict[str, Any]] = []
     if not locked and not wanted and not shield_asked:
         # Skills the ascendancy grants, and for a totem or minion request the ones that need a socketed skill or a monster.
-        names = skill_sources.granted_by(conn, ascendancy) if ascendancy and level >= _ASCENDANCY_FROM_LEVEL else []
+        names = skill_sources.weaponless(conn) if unarmed else skill_sources.granted_by(conn, ascendancy) if ascendancy and level >= _ASCENDANCY_FROM_LEVEL else []
         if only == "minion":
             names += list(_BOUND_MINIONS)
         elif only == "totem":
@@ -1087,16 +1097,19 @@ def rank_main_skills(
                 continue
             try:
                 row = skill_sources.rank_alone(client, conn, class_name, level, _read_skill(conn, name, level, None, class_name, ascendancy, bool(limits.get("no_uniques"))), ascendancy, None, limits)
-            except (RuntimeError, ValueError):
-                unmeasured.append(name)
+            except (RuntimeError, ValueError, KeyError, StopIteration, TimeoutError):
+                if not unarmed:  # most characters cannot have a concoction, so that is no news
+                    unmeasured.append(name)
                 continue
             if row["damage"] > 0:
                 special.append({**row, "weapon": _WEAPON_LABELS.get(row["weapon"], row["weapon"])})
             else:
                 unmeasured.append(name)
         special.sort(key=lambda r: -r["damage"])
+        if unarmed:
+            rows, special = sorted([*rows, *special], key=lambda r: (bool(r.get("attributes_missing")), bool(r.get("needs_resource")), -r["damage"])), []
     others: list[dict[str, Any]] = []
-    if not locked and not wanted and not only and usual_weapons:
+    if not locked and not wanted and not unarmed and not only and usual_weapons:
         # Minions and skills that need no weapon suit every class.
         others = [r for r in rows if r["weapon"] not in usual_weapons and r["weapon"] != "any" and not r.get("minions")]
         rows = [r for r in rows if r["weapon"] in usual_weapons or r["weapon"] == "any" or r.get("minions")]
@@ -1111,7 +1124,8 @@ def rank_main_skills(
     unusual = wanted and usual_weapons and wanted not in usual_weapons and wanted not in ("Wand", "Sceptre")
     return {
         "level": level,
-        **({"weapon_type": wanted} if wanted else {}),
+        **({"skill_name_resolved": _name_resolved(asked)} if asked and asked.get("read_as") else {}),
+        **({"weapon_type": "Unarmed"} if unarmed else {"weapon_type": wanted} if wanted else {}),
         **({"off_hand": "Shield"} if shield_asked else {}),
         **({"playstyle": style} if style else {}),
         "skills": rows[: max(1, min(int(top), 40))],
@@ -1448,12 +1462,12 @@ def draft_stage(
     known_ascendancy = ascendancy or (str(earlier.get("ascendancy_name") or "") if earlier.get("ascendancy_name") not in (None, "", "None") else None)
     skill = _read_skill(conn, main_skill, level, payload, class_name or earlier.get("class_name"), known_ascendancy, bool(limits.get("no_uniques")))
     if draft_preferences.asks_unarmed(weapon_type):
-        if not skill.get("unarmed") and not {"Staff", "Quarterstaff"} & set(skill["weapon_types"]):
-            raise ValueError(f"{skill['name']} cannot be used with bare hands. Hollow Palm Technique works with Quarterstaff skills, and concoctions need no weapon.")
-        skill["hollow_palm"], weapon_type = not skill.get("unarmed"), None
-    if not known_ascendancy and (skill.get("grant") or {}).get("ascendancy"):
-        ascendancy = skill["grant"]["ascendancy"]
-        skill["notes"] = [f"No ascendancy was given: {ascendancy} was chosen, because it grants {skill['name']}."]
+        skill_sources.bare_hands(skill)
+        weapon_type = None
+    resolved = _name_resolved(skill) if skill.get("read_as") else ""
+    if not known_ascendancy and (giver := next((s for s in (skill, skill.get("used_with") or {}) if (s.get("grant") or {}).get("ascendancy")), None)):
+        ascendancy = giver["grant"]["ascendancy"]
+        skill["notes"] = [f"No ascendancy was given: {ascendancy} was chosen, because it grants {giver['name']}."]
     for name in [skill["name"], *([skill["payload"]] if skill.get("payload") else []), *(f["name"] for f in factors if f["kind"] == "support")]:
         if reason := excluded_skill(name, limits, conn):
             raise ValueError(reason)
@@ -1500,7 +1514,7 @@ def draft_stage(
         weapon = _arm(client, conn, build_id, wielder, weapon_type or skill.get("source_weapon"), level, price, stage)
         if skill.get("source"):
             skill_sources.quiet_plain_attack(client, build_id)
-    except (RuntimeError, ValueError):
+    except Exception:  # whatever went wrong, no half-made build stays behind
         client.call("delete_session", build_id=build_id)
         raise
     milestones = []
@@ -1510,7 +1524,7 @@ def draft_stage(
             milestones = discovery_setup.seed(client, conn, build_id, factors, level, held)
             if any(f.get("slot") == "Weapon 1" for f in factors):
                 weapon = client.call("get_stats", build_id=build_id)["stats"]["equipment"]["Weapon 1"]["base_name"]
-        except (RuntimeError, ValueError):
+        except Exception:
             client.call("delete_session", build_id=build_id)
             raise
     # Weapons and passives can grant skills of their own, which moves the others to another index.
@@ -1693,8 +1707,8 @@ def draft_stage(
         out["changed_for_mana"] = notes
     if unpaid:
         out["changed_for_spirit"] = unpaid
-    if skill.get("asked_as"):
-        out["skill_name_resolved"] = f"'{skill['asked_as']}' is not a gem name, so {skill['name']} was drafted. Check that it is the skill the player meant."
+    if resolved:
+        out["skill_name_resolved"] = resolved
     if limits:
         guide_stage["player_limits"] = out["player_limits"] = limits
         if spirit_limit is not None:

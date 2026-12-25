@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 from collections import deque
 import json
+import logging
 import os
 import queue
 import subprocess
@@ -33,11 +34,13 @@ _CHECKPOINT_ACTIONS = frozenset(
 )
 
 # Long-running actions get a larger default deadline than ordinary requests.
+_LOG = logging.getLogger(__name__)
 _ACTION_TIMEOUTS = {
     "dump_game_data": 900.0,
     "eval_supports": 900.0,
     "eval_passives": 900.0,
     "eval_uniques": 900.0,
+    "minion_options": 600.0,  # measures every monster of a kind with each of its skills
 }
 
 
@@ -223,7 +226,7 @@ class PoB2Client:
             resp_line = self._stdout_q.get(timeout=deadline)
         except queue.Empty:
             tail = self._stderr_snippet()
-            self._kill_locked()
+            self._kill_locked(f"no answer to '{action}' within {deadline:g} s")
             raise TimeoutError(
                 f"PoB2 worker timed out after {deadline}s during '{action}'. stderr:\n{tail}"
             )
@@ -257,9 +260,11 @@ class PoB2Client:
             except Exception:
                 pass
 
-    def _kill_locked(self) -> None:
+    def _kill_locked(self, why: str = "it did not start") -> None:
         """Hard-stop a hung worker (no graceful shutdown handshake: it is not reading stdin)."""
         proc = self._proc
+        if proc is not None:
+            _LOG.warning("Stopping the PoB2 worker (pid %s): %s. Builds go on from their last checkpoint.", proc.pid, why)
         self._proc = None
         self._stdout_q = None
         if proc is not None and proc.poll() is None:
