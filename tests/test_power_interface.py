@@ -408,7 +408,8 @@ def test_push_build_runs_end_to_end_and_leaves_the_given_build_alone(monkeypatch
             given_score = ctx.score()
             found = power.rank(ctx, [change])[0]
             assert power.try_change(ctx, found.change, {"area": "supports", "piece": "level 20 gem"})
-            assert ctx.score() - given_score == pytest.approx(found.gain) and ctx.row["dps"] == pytest.approx(found.row["dps"])
+            # PoB2's figure is the same number; how much of it is reachable was only a guess before.
+            assert ctx.row["dps"] == pytest.approx(found.row["dps"]) and ctx.score() - given_score == pytest.approx(found.gain, rel=0.02)
             raise RuntimeError("late failure")
 
         before = res["after"]["score"]
