@@ -20,14 +20,17 @@ _INFUSION = r"(Fire|Cold|Lightning)[ -]Infusion"
 _ON_KILL_RE = re.compile(r"\bkill|destroyed|Corpse", re.I)
 _NEEDS_MORE_RE = re.compile(r"Parried|Shocked|Primed|current Rage|when you", re.I)
 _TRIED = 8
+_TOO_LITTLE = 0.1  # of the whole build: a source that lets the main skill deal less than this has not made it work
 _AS_GOOD = 0.85  # of the best partner's result for the main skill: among those the one that adds most itself is taken
 # What the reachable damage reports as missing -> the skill that supplies it and the tags it needs.
-_MISSING: tuple[tuple[str, str, frozenset[str]], ...] = (
+# No tags: the skills are found by their own text in `candidates`.
+_MISSING: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     (r"damaging Skill you use yourself", "strikes", frozenset()),
     (r"Attack of your own that fires a Projectile", "shots", frozenset({"attack", "projectile"})),
     (r"Fire Spell you cast yourself", "calls", frozenset({"fire", "spell"})),
     (r"from another attack|from strikes with other", "builder", frozenset({"attack", "melee"})),
-    (r"^another skill while", "filler", frozenset()),
+    (r"^another skill (?:while|between)", "filler", frozenset()),
+    (r"Slam, a Warcry or Shield Charge", "shatter", None),
 )
 _SHIELDS = {"Shield", "Buckler", "Targe", "Crest Shield", "Tower Shield"}
 _FUEL = 10  # Skeletons kept as corpses for a boss
@@ -74,6 +77,8 @@ def need_of(row: Any) -> dict[str, Any] | None:
 
 def candidates(conn: sqlite3.Connection, row: Any, need: dict[str, Any], level: int, held: set[str], blocked: Any) -> list[dict[str, Any]]:
     """Skills that supply it, the ones that also work on a lone boss first. `damage` marks a partner chosen by what it deals."""
+    from poe2_mcp import drafting
+
     rows = [r for r in _rows(conn, level, held, blocked, need["kind"] == "charges") if r["name"] != row["name"]]
     found: list[dict[str, Any]] = []
     if need["kind"] == "charges":
@@ -83,7 +88,16 @@ def candidates(conn: sqlite3.Connection, row: Any, need: dict[str, Any], level: 
                 if said and not re.search(r"active_skill_requires_X_", str(r["stats_text"] or "")):
                     grade = 2 if _ON_KILL_RE.search(said) else 1 if _NEEDS_MORE_RE.search(said) else 0
                     found.append({"name": r["name"], "grade": grade, "text": said, "charge": charge, "row": r})
+        # A support can turn a skill into a source: every Perfectly Timed release, of a skill that has such a thing.
+        for s in conn.execute("SELECT * FROM gems WHERE gem_type = 'Support' AND availability = 'craftable' AND stats_text LIKE 'chance_to_gain_%_charge_on_perfect_timing_hit%' ORDER BY name"):
+            charge = str(s["stats_text"]).split("chance_to_gain_")[1].split("_")[0].title()
+            if charge in need["charges"] and drafting._support_usable(s["name"], level):
+                found += [{"name": r["name"], "with": s["name"], "grade": 0, "text": f"{r['name']} with {s['name']}: {_says(s, f'{charge} Charge')}", "charge": charge, "row": r}
+                          for r in rows if "PerfectTiming" in json.loads(r["skill_types_json"] or "[]")]
         return sorted(found, key=lambda f: (f["grade"], not f["row"]["weapon_types"], f["name"]))
+    if need["kind"] == "shatter":
+        return [{"name": r["name"], "grade": 0, "text": "", "row": r, "damage": True} for r in rows
+                if r["name"] == "Shield Charge" or {"Slam", "Warcry"} & set(json.loads(r["skill_types_json"] or "[]")) or {"slam", "warcry"} & set(json.loads(r["tags_json"] or "[]"))]
     if need["kind"] == "whirlwind":
         found = [{"name": r["name"], "grade": int("Charge" in str(r["description"])), "text": said, "row": r} for r in rows if (said := _says(r, r"kicks? up a Whirlwind"))]
         return sorted(found, key=lambda f: (f["grade"], f["name"]))
@@ -104,9 +118,9 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
     kind = need["kind"]
     if kind == "charges":
         charge = f"{best['charge']} Charges"
-        boss = f"Use it whenever you are out of {charge}, then {main}." if best["named"] else f"It gives none that can be counted on against a lone boss, so save your {charge} for the boss or find another source."
+        boss = f"Use it whenever you are out of {charge}, then {main}." if best.get("works") else f"It gives none that can be counted on against a lone boss, so save your {charge} for the boss or find another source."
         if best["spirit"]:
-            return f"{main} cannot be used without {need['what']}. {best['text']}", f"Switch it on once. {best['text']}", "Stays on." if best["named"] else boss
+            return f"{main} cannot be used without {need['what']}. {best['text']}", f"Switch it on once. {best['text']}", "Stays on." if best.get("works") else boss
         return f"{main} cannot be used without {need['what']}. {best['text']}", f"Use it to get {charge}, then {main}.", boss
     if kind == "strikes":
         return f"{main} only strikes when you use a damaging Skill yourself.", f"This is the button you press on every pack: {main} strikes each time.", f"Keep using it on the boss: {main} strikes each time."
@@ -114,6 +128,11 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
         return f"The totems of this build only use {main} when you fire an Attack Projectile yourself.", f"Keep firing it at the pack: each shot makes the totems use {main}.", f"Keep firing it at the boss: the totems only use {main} while you do."
     if kind == "calls":
         return f"{main} only come when you cast a Fire Spell.", f"Cast it on every pack; each cast calls {main}.", f"Keep casting it: {main} vanish after a few seconds."
+    if kind == "shatter":
+        return (f"{main} deals its damage when the wall is shattered, and only a Slam, a Warcry or Shield Charge does that at once.",
+                f"Raise {main} in front of the pack, then use {partner} to shatter it.", f"Raise {main} next to the boss, then use {partner} to shatter it, and repeat.")
+    if kind == "filler" and "between" in need["what"]:
+        return f"{main} only goes off when you dodge roll, so another skill has to deal damage in between.", f"Use it between two dodge rolls: {main} goes off by itself.", "Use it all the time between two dodge rolls."
     if kind == "filler":
         return f"{main} has a cooldown, so another skill has to deal damage while it comes back.", f"Use it between two uses of {main}.", f"Use it all the time, and {main} whenever it is ready."
     if kind == "builder":
@@ -135,7 +154,7 @@ def _missing(reach: dict[str, Any]) -> dict[str, Any] | None:
     needs = str(reach.get("needs") or "")
     if charges := re.search(r"((?:Power|Frenzy|Endurance)(?: or (?:Power|Frenzy|Endurance))*) Charges", needs):
         return {"kind": "charges", "what": needs, "charges": charges.group(1).split(" or ")}
-    return next(({"kind": kind, "what": needs, "tags": tags} for pattern, kind, tags in _MISSING if re.search(pattern, needs)), None)
+    return next(({"kind": kind, "what": needs, **({} if tags is None else {"tags": tags})} for pattern, kind, tags in _MISSING if re.search(pattern, needs)), None)
 
 
 def default_attacks(stats: dict[str, Any]) -> set[str]:
@@ -195,6 +214,8 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
         need = _missing({"needs": "an Attack of your own that fires a Projectile"})  # so far only the weapon's plain shot does it
     if not need and any(x["factor"] == "waits for its cooldown" for x in reach.get("limits") or []):
         need = _missing({"needs": f"another skill while {main} is on cooldown"})
+    if not need and any(x["factor"] == "dodge rolls" for x in reach.get("limits") or []) and not set(reach.get("split") or {}) - default_attacks(stats) - {reach.get("main_skill")}:
+        need = _missing({"needs": "another skill between two dodge rolls"})
     if not need:
         return []
     notes = skill.setdefault("notes", [])
@@ -208,7 +229,7 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     options = (_damaging(client, conn, build_id, skill, level, need["tags"], held, limits or {}) if "tags" in need else
                [c for c in candidates(conn, row, need, level, held, blocked) if c["name"] != skill.get("payload")])
     if options and options[0].get("damage") and "tags" not in need:
-        options = _strongest(client, build_id, options, level)
+        options = _strongest(client, build_id, options, level) or options
     most = (limits or {}).get("max_buttons")
     if not (skill.get("weapon_base") or skill.get("fixed_weapon") or skill.get("copies_weapon")) and (most is None or len(drafting.stats_buttons(stats)) + 2 <= most):
         for o in options:
@@ -219,18 +240,20 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
         notes.append(f"{main} needs {need['what']}, and no skill gem for this weapon and level supplies it. Get it from a passive, an item or another weapon, or choose another main skill.")
         return []
     best = options[0]
+    works = best["works"] = best["named"] >= _TOO_LITTLE * best["whole"] and best["named"] > 0
 
     def put(one: dict[str, Any], why: str) -> dict[str, Any]:
-        made = client.call("set_skill_group", build_id=build_id, group_index=None, gems=[{"name": one["name"], "level": one["level"]}], label="Partner",
+        link = _gems(one)
+        made = client.call("set_skill_group", build_id=build_id, group_index=None, gems=link, label="Partner",
                            set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
         supports: list[str] = []
-        if one.get("damage"):
+        if one.get("damage") or one.get("with"):
             index = int(made.get("group_index") or drafting._index_of(client, build_id, one["name"]))
-            supports = drafting._link(client, conn, build_id, [{"name": one["name"], "level": one["level"]}], index, level, stage, extra=True, excluded=excluded)
+            supports = drafting._link(client, conn, build_id, link, index, level, stage, extra=True, excluded=excluded)
         drafting._reselect(client, build_id, drafting._index_of(client, build_id, skill["name"]))
         if supports:
-            supports = drop_harmful(client, build_id, skill["name"], [{"name": one["name"], "level": one["level"]}], supports, level)
-        return {"supports": supports, "role": "Partner", "skill": one["name"], "gem_level": one["level"], "spirit": round(one["spirit"]), "damage_pct": 0.0, "toughness_pct": 0.0, "note": why}
+            supports = drop_harmful(client, build_id, skill["name"], link, supports, level)
+        return {"supports": [*([one["with"]] if one.get("with") else []), *supports], "role": "Partner", "skill": one["name"], "gem_level": one["level"], "spirit": round(one["spirit"]), "damage_pct": 0.0, "toughness_pct": 0.0, "note": why}
 
     why, packs, boss = _how(main, need, best["name"], best)
     if brings := best.get("brings"):
@@ -240,7 +263,7 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
         boss = f"Hold Parry as the boss strikes. The moment you have parried a hit, use {best['name']} for {best['charge']} Charges, then {main}."
     skill["partner"] = {"skill": best["name"], "why": why, "packs": packs, "boss": boss, "first": need["kind"] not in ("limited", "detonate", "filler"),
                         "damage": bool(best.get("damage")), "kind": need["kind"]}
-    if need["kind"] == "charges" and best["named"]:
+    if need["kind"] == "charges" and works:
         skill["partner"]["main_step"] = f"Use it as soon as {best['name']} has given you {best['charge']} Charges, and again each time you have built them up."
     elif need["kind"] == "filler":
         skill["partner"]["main_step"] = f"Use it every time its cooldown is over, with {best['name']} in between."
@@ -249,19 +272,30 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     if others := [o["name"] for o in options[1:4]]:
         skill["partner"]["alternatives"] = others
     out = [put(best, why)]
-    if need["kind"] == "charges" and not best["named"]:
-        elsewhere = [f"{r['name']} ({r['weapon_types'].replace(', ', ' or ')})" for r in conn.execute("SELECT * FROM gems WHERE gem_type = 'Attack' AND availability = 'craftable' AND weapon_types != '' ORDER BY name")
-                     if any((said := _says(r, rf"(?:grant\w*|gain)\b[^.]*\b{c} Charge")) and not _ON_KILL_RE.search(said) for c in need["charges"]) and not held & set(str(r["weapon_types"]).split(", "))
-                     and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"])]
+    if need["kind"] == "charges" and not works:
+        weapons = {w for (types,) in conn.execute("SELECT DISTINCT weapon_types FROM gems WHERE weapon_types != ''") for w in str(types).split(", ")}
+        elsewhere = [f"{o['name']}{' with ' + o['with'] if o.get('with') else ''} ({o['row']['weapon_types'].replace(', ', ' or ')})" for o in candidates(conn, row, need, level, weapons, blocked)
+                     if o["grade"] < 2 and o["row"]["weapon_types"] and not held & set(str(o["row"]["weapon_types"]).split(", "))] if row else []
         notes.append(f"With this weapon nothing gives {need['what']} on a lone boss at a rate that can be counted on, so {main} is for packs here."
                      + (f" These do not need a kill, with another weapon: {', '.join(elsewhere)}." if elsewhere else ""))
         # The build still needs something to press on the boss.
         own = _on_a_boss(client, build_id, skill, [o for o in _damaging(client, conn, build_id, skill, level, frozenset(), held, limits or {}) if o["name"] != best["name"]][:_TRIED], level, spirit_limit)
+        own.sort(key=lambda o: -o["whole"])
         if own:
-            text = f"{main} has no charges on a lone boss, so this is what you use there."
+            text = f"{main} has {'too few' if best['named'] else 'no'} charges on a lone boss, so this is what you use there."
             out.append(put(own[0], text))
             skill["partner"]["on_a_boss"] = own[0]["name"]
     return out
+
+
+def _gems(option: dict[str, Any]) -> list[dict[str, Any]]:
+    """The skill, and the support without which it supplies nothing."""
+    return [{"name": option["name"], "level": option["level"]}, *([{"name": option["with"], "level": 1}] if option.get("with") else [])]
+
+
+def _whole(reach: dict[str, Any]) -> float:
+    """What the build deals to a lone boss at best: its loop, or another of its skills used alone."""
+    return max(float(reach.get("reachable_boss_dps") or 0), float((reach.get("better_without") or {}).get("dps") or 0))
 
 
 def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[dict[str, Any]], level: int, spirit_limit: float | None, wear: Any = None) -> list[dict[str, Any]]:
@@ -281,7 +315,7 @@ def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[
             gem_level = drafting._level_within_attributes(client, build_id, o["name"], level)
             if gem_level is None:
                 continue
-            made = client.call("set_skill_group", build_id=work, group_index=index, gems=[{"name": o["name"], "level": gem_level}], label="Partner",
+            made = client.call("set_skill_group", build_id=work, group_index=index, gems=_gems({**o, "level": gem_level}), label="Partner",
                                set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
             index = int(made.get("group_index") or index or drafting._index_of(client, work, o["name"]))
             stats = client.call("get_stats", build_id=work)["stats"]
@@ -290,7 +324,7 @@ def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[
                 continue
             reach = headline.measure(client, work, stats)
             low = (reach.get("main_skill_range") or [0])[0]
-            out.append({**o, "level": gem_level, "spirit": spirit, "named": float(reach.get("main_skill_dps") or 0) if low else 0.0, "whole": float(reach.get("reachable_boss_dps") or 0)})
+            out.append({**o, "level": gem_level, "spirit": spirit, "named": float(reach.get("main_skill_dps") or 0) if low else 0.0, "whole": _whole(reach)})
     finally:
         client.call("delete_session", build_id=work)
     peak = max((o["named"] for o in out), default=0)
@@ -309,7 +343,7 @@ def drop_harmful(client: Any, build_id: str, main: str, link: list[Any], support
     def reached(kept: list[str]) -> float:
         drafting._set_skill(client, build_id, drafting._index_of(client, build_id, name), [*link, *kept], level, main=False)
         got = headline.measure(client, build_id, client.call("get_stats", build_id=build_id)["stats"])
-        return float(got.get("main_skill_dps") or 0) + float(got.get("reachable_boss_dps") or 0)  # the main skill counts twice
+        return float(got.get("main_skill_dps") or 0) + _whole(got)  # the main skill counts twice
 
     kept, best = list(supports), reached(supports)
     while kept:

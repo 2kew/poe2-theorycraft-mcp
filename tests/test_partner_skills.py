@@ -58,7 +58,7 @@ def test_a_draft_brings_the_partner_and_puts_it_before_the_main_skill():
         assert d["boss_damage"]["skill"] == "Twister" and "whirlwind" in " ".join([d["boss_damage"]["what_you_do"], *d["boss_damage"]["what_limits_it"]]).lower()
         step = next(s for s in d["how_to_play"]["bossing"] if s["skill"] == "Whirling Slash")
         assert step["detail"].startswith("Optional") == ("Whirling Slash" not in d["boss_damage"]["what_you_do"])  # the steps say what the number rests on
-        assert d["measured"]["damage"] == d["boss_damage"]["dps"] == d["damage_budget"]["graded_value"]
+        assert d["measured"]["damage"] == d["boss_damage"]["dps"] and d["measured"]["whole_build_damage"] == d["damage_budget"]["graded_value"]
         assert not partner.get("include_in_full_dps") and d["guide_stage"]["damage_profiles"]["ordinary"]["skill"].startswith("Twister")
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
@@ -75,8 +75,9 @@ def test_damage_that_repeats_without_a_pause_is_graded_on_what_one_boss_takes(sk
     d = server.draft_stage(skill, 88, class_name)
     try:
         profiles, boss = d["guide_stage"]["damage_profiles"], d["boss_damage"]
-        assert 0 < boss["dps"] < 0.6 * profiles["ordinary"]["dps"] and profiles["rotation"]["dps"] == round(boss["dps"])
-        assert "Estimate" in profiles["rotation"]["method"] and d["damage_budget"]["graded_value"] == boss["dps"]
+        whole = boss.get("whole_build", boss)["dps"]
+        assert 0 < boss["dps"] < 0.6 * profiles["ordinary"]["dps"] and profiles["rotation"]["dps"] == round(whole)
+        assert "Estimate" in profiles["rotation"]["method"] and d["damage_budget"]["graded_value"] == whole
         assert any("boss_damage" in a for a in profiles["ordinary"]["assumptions"])
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
@@ -165,6 +166,19 @@ def test_a_charge_source_that_needs_a_parry_gets_a_weapon_that_brings_one(conn):
     unique = {"Weapon 1": {"rarity": "UNIQUE"}}
     assert partners.brings_parry(conn, {**bare, "attributes": strong, "equipment": unique}, {"Two Hand Sword"}, 88) is None
     assert partners.brings_parry(conn, {"skills": [{"gems": [{"name": "Parry"}]}], "attributes": strong}, {"Two Hand Sword"}, 88) is None
+
+
+def test_a_perfectly_timed_skill_with_its_support_supplies_endurance_charges(conn):
+    row = _row(conn, "Ancestral Warrior Totem")
+    found = lambda held, level=88: {c["name"]: c.get("with") for c in partners.candidates(conn, row, partners.need_of(row), level, held, lambda _: False)}
+    assert found({"Two Hand Mace"})["Perfect Strike"] == "Perfected Endurance" and "Perfect Strike" not in found({"Wand"})
+    assert partners._gems({"name": "Perfect Strike", "with": "Perfected Endurance", "level": 9}) == [{"name": "Perfect Strike", "level": 9}, {"name": "Perfected Endurance", "level": 1}]
+
+
+def test_a_wall_brings_something_that_shatters_it(conn):
+    need = partners._missing({"needs": "a Slam, a Warcry or Shield Charge"})
+    names = {c["name"] for c in partners.candidates(conn, _row(conn, "Shield Wall"), need, 88, {"One Hand Mace", "Tower Shield"}, lambda _: False)}
+    assert {"Shield Charge", "Seismic Cry", "Earthquake"} <= names and "Shield Wall" not in names
 
 
 def test_a_shield_skill_is_not_offered_without_a_shield(conn):

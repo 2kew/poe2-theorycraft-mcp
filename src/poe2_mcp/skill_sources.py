@@ -312,6 +312,8 @@ def names_the_measured_skill(conn: sqlite3.Connection, stats: dict[str, Any], as
     known = {shown, _plain_name(first)} if carried or monster else {shown}
     if carried:
         known |= {_plain_name(used.get("gem")), _plain_name(used.get("name"))}
+    elif str(used.get("gem") or "") == first if used else sum(not g.get("support") for g in main["gems"]) == 1:
+        known.add(_plain_name(first))  # one gem, and PoB2 names its part: Artillery Ballista shoots Ballista Bolts
     if monster:
         known |= {_plain_name(monster.group(2)), monster.group(1).lower()}
     for part in str(asked).split("+"):
