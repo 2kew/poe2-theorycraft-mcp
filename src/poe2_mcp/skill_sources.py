@@ -673,7 +673,7 @@ def _all_tags(conn: sqlite3.Connection, name: str) -> set[str]:
 
 def _choose_payload(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, weapon_type: str | None, limits: dict[str, Any]) -> None:
     """The socketed skill: the one asked for, checked, or the strongest legal one. For a trigger also the skill that sets it off."""
-    from poe2_mcp import drafting
+    from poe2_mcp import drafting, partners
     from poe2_mcp.player_limits import excluded_skill
 
     row = conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
@@ -695,6 +695,7 @@ def _choose_payload(client: Any, conn: sqlite3.Connection, build_id: str, skill:
 
     tried: list[dict[str, Any]] = []
     if trigger:
+        partners.add_minions_that_die(client, conn, build_id, skill, row, level, lambda n: excluded_skill(n, limits, conn), limits.get("spirit"))
         # Energy comes from the skill that sets it off, and the payload decides how much is needed. So the payloads are compared with
         # the source that gives most, and then the sources with the payload that won.
         skill["link"] = [skill["gem"], asked or names[0]]
@@ -976,11 +977,21 @@ def shown(skill: dict[str, Any], offence: dict[str, Any]) -> tuple[str, list[str
     extra = [a.rstrip(".") for a in skill.get("assumptions") or []]
     if (count := float(minion.get("count") or 1)) > 1:
         extra.append(minion.get("kept_up") or f"{count:g} of them, all attacking the same enemy")
+    if _helps_only(offence):
+        extra.append(f"None of it is {gems[-1]}'s, which deals no damage: it is all your other minions'")
     if trigger := offence.get("trigger"):
         extra.append(trigger_text(trigger, gems[-1]).rstrip("."))
         if trigger.get("other_skills_dps"):
             extra.append(f"{trigger.get('triggered_dps', 0):,.0f} of it is {gems[-1]} and {trigger['other_skills_dps']:,.0f} the skill that sets it off")
     return label, gems, extra
+
+
+_ON_COMMAND_RE = re.compile(r"will only act when you Command", re.I)
+
+
+def _helps_only(offence: dict[str, Any]) -> bool:
+    """A minion with no damage of its own, such as Navira: what PoB2 adds up is the other minions'."""
+    return bool(offence.get("minion")) and not float(offence["minion"].get("dps_each") or 0) and float(offence.get("combined_dps") or 0) > 0
 
 
 def report(conn: sqlite3.Connection, skill: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
@@ -1013,7 +1024,9 @@ def report(conn: sqlite3.Connection, skill: dict[str, Any], stats: dict[str, Any
     if skill.get("source") and (lasts := float((offence.get("trigger") or {}).get("kept_up_share", 1))) < 0.9:
         out["mana"] = f"Mana lasts for about {lasts:.0%} of the uses of {skill['source']['name']} in a long fight, so the damage and the triggers drop to about that share."
     notes = list(skill.get("notes") or [])
-    if skill.get("minion") and skill.get("grant") and not skill.get("several") and not skill.get("source"):
+    if skill.get("minion") and _helps_only(offence):
+        notes.insert(0, f"{skill['gem']} deals no damage: all the damage shown is your other minions'. Keep it as a helper and draft the build around one of them, or around an attack or spell of your own (rank_main_skills).")
+    elif skill.get("minion") and skill.get("grant") and not skill.get("several") and not skill.get("source"):
         notes.append(f"There is only one {skill['gem']}, and it fights beside you. Attack with a skill of your own too: rank_main_skills finds one for the same weapon, and its damage comes on top.")
     if notes:
         out["about_this_skill"] = notes
@@ -1043,7 +1056,10 @@ def fix_rotation(conn: sqlite3.Connection, steps: dict[str, list[dict[str, Any]]
     elif source:
         first = [(source, f"Cast it on every pack; each cast calls {main}.", f"Keep casting it: {main} vanish after a few seconds."), (main, "Switch it on once.", "")]
     elif minion:
-        first = [(skill["name"], "Summon it once; it fights on its own.", "Point your minions at the boss and stay alive.")]
+        text = conn.execute("SELECT description FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill["gem"],)).fetchone()
+        first = [(skill["name"], "Summon it once, then Command it onto each pack: it does nothing by itself.", "Command it onto the boss every time it is ready.")
+                 if text and _ON_COMMAND_RE.search(str(text["description"])) else
+                 (skill["name"], "Summon it once; it fights on its own.", "Point your minions at the boss and stay alive.")]
     elif skill.get("unarmed"):
         first = [(skill["name"], "Throw it at packs. It uses charges of your Mana Flask, so watch the flask.", "Throw it at the boss between dodges while the Mana Flask has charges.")]
     if state:

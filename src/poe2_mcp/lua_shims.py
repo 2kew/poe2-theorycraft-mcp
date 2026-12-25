@@ -840,9 +840,28 @@ end
 -- PoB2 has no rate for some triggers and then shows the damage as if the skill were cast back to back. Energy bounds the real
 -- rate, so estimate it from the meta gem's own numbers and one stated assumption. Nil when PoB2 has a rate or nothing triggers it.
 -- Returns { rate, share (of PoB2's uses), energy_per_s, needed, assumption }.
+-- How often your Persistent Minions can die at most: each one again as soon as it has revived. Returns deaths a second and the minions counted.
+local function _tc_minion_deaths()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local rate, bodies = 0, 0
+	for _, active in ipairs(env and env.player and env.player.activeSkillList or {}) do
+		local mods, cfg = active.skillModList, active.skillCfg
+		if mods and mods:Flag(cfg, "RevivingMinion") then
+			local base = mods:Override(cfg, "BaseReviveTime") or (active.skillTypes[SkillType.CreatesCompanion] and data.misc.CompanionRevivalTimeBase or data.misc.MinionRevivalTimeBase)
+			local gem, group = active.activeEffect and active.activeEffect.srcInstance, active.socketGroup
+			local count = math.max(1, _tc_num(group and group.groupCount or gem and gem.count, 1))
+			rate, bodies = rate + count * calcLib.mod(mods, cfg, "MinionRevivalSpeed") / math.max(0.1, _tc_num(base, 1)), bodies + count
+		end
+	end
+	return rate, bodies
+end
 local TC_ENERGY = {
-	["Cast on Minion Death"] = { stat = "cast_on_minion_death_gain_1_energy_per_X_minion_relative_defensiveness_%", per_s = function(v) return 100 / v end,
-		assumes = "one of your minions dies every second and is as tough as an ordinary minion" },
+	["Cast on Minion Death"] = { stat = "cast_on_minion_death_gain_1_energy_per_X_minion_relative_defensiveness_%", per_s = function(v) return 100 / v * (_tc_minion_deaths()) end,
+		assumes = function()
+			local rate, bodies = _tc_minion_deaths()
+			if bodies == 0 then return "you have no minion that revives, so none can die and it never fires. Add Skeletons" end
+			return string.format("each of your %d reviving minions dies as soon as it is back (one death every %.1f s) and is as tough as an ordinary minion. Fewer deaths mean less damage", bodies, 1 / rate)
+		end },
 	["Barrier Invocation"] = { stat = "barrier_invocation_gain_1_energy_per_X_energy_shield_damage_taken_when_hit", per_s = function(v, out) return _tc_num(out.EnergyShield) / v / 10 end,
 		assumes = "hits take your whole Energy Shield once every 10 seconds" },
 	["Reaper's Invocation"] = { stat = "melee_kill_invocation_gain_X_centienergy_per_monster_power_on_melee_kill", per_s = function(v) return v / 100 end,
@@ -905,7 +924,8 @@ local function _tc_trigger_estimate(out)
 	if needed <= 0 then needed = 100 end
 	local rate = energy / needed
 	local lasting = _tc_lasting_share(out, skill, rate)
-	return { by = name, rate = rate, share = lasting or (uses > 0 and math.min(1, rate / uses)) or 0, energy_per_s = energy, needed = needed, assumption = rule.assumes }
+	return { by = name, rate = rate, share = lasting or (uses > 0 and math.min(1, rate / uses)) or 0, energy_per_s = energy, needed = needed,
+		assumption = type(rule.assumes) == "function" and rule.assumes() or rule.assumes }
 end
 
 -- What PoB2 counts too much for a skill it has a trigger rate for: a storm or a damage-over-time area is shown as if one were

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from poe2_mcp import db, partners, server
+from poe2_mcp import db, partners, server, skill_sources
 from poe2_mcp.pob_client import get_pob_client
 
 
@@ -55,6 +55,9 @@ def test_a_draft_brings_the_partner_and_puts_it_before_the_main_skill():
             assert order.index("Whirling Slash") < order.index("Twister")
         groups = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["skills"]
         partner = next(g for g in groups if g["gems"] and g["gems"][0]["name"] == "Whirling Slash")
+        estimate = d["partner"]["on_one_boss"]
+        assert estimate["dps"] > d["guide_stage"]["damage_profiles"]["ordinary"]["dps"] and "full Whirlwind" in estimate["how"]
+        assert d["damage_budget"]["value"] < estimate["dps"]  # an estimate never buys a better grade
         assert not partner.get("include_in_full_dps") and d["guide_stage"]["damage_profiles"]["ordinary"]["skill"].startswith("Twister")
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
@@ -93,3 +96,51 @@ def test_a_one_handed_weapon_never_leaves_the_other_hand_empty():
         assert worn.get("Weapon 1") and worn.get("Weapon 2")
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_corpses_for_a_boss_stay_within_the_players_spirit_limit():
+    d = server.draft_stage("Detonate Dead", 88, "Witch", player_limits={"spirit": 60})
+    try:
+        assert d["measured"]["spirit_free"] >= 0 and "partner" not in d
+        assert any("lone boss leaves none" in n and "Spirit does not cover" in n for n in d["about_this_skill"])
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_a_trigger_that_needs_dying_minions_brings_them_and_goes_off_no_faster_than_they_revive():
+    d = server.draft_stage("Cast on Minion Death", 88, "Witch", ascendancy="Lich", payload="Firestorm")
+    try:
+        assert d["partner"]["skill"].startswith("Skeletal") and d["measured"]["spirit_free"] >= 0
+        assert d["trigger"]["estimated"] and "dies as soon as it is back" in d["trigger"]["how_often"]
+        stats = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]
+        assert 0 < stats["offense"]["trigger"]["triggers_per_s"] < 0.5
+        for g in stats["skills"]:  # without them it never fires
+            if g["gems"] and g["gems"][0]["name"] == d["partner"]["skill"]:
+                get_pob_client().call("remove_skill_group", build_id=d["build_id"], group_index=g["index"])
+        offence = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["offense"]
+        assert offence["trigger"]["triggers_per_s"] == 0
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_a_minion_that_only_heals_is_not_credited_with_the_damage_of_the_others(conn):
+    offence = {"minion": {"count": 1, "dps_each": 0}, "combined_dps": 5000}
+    skill = {"kind": "direct", "gem": "Navira, the Last Mirage", "name": "Navira, the Last Mirage", "link": ["Navira, the Last Mirage"], "minion": True, "grant": None}
+    assert "deals no damage" in skill_sources.report(conn, skill, {"offense": offence})["about_this_skill"][0]
+    assert any("other minions" in a for a in skill_sources.shown(skill, offence)[2])
+    offence["minion"]["dps_each"] = 5000
+    assert not skill_sources.shown(skill, offence)[2]
+
+
+@pytest.mark.parametrize(("name", "words"), [("Kelari, the Tainted Sands", "Command it"), ("Ruzhan, the Blazing Sword", "fights on its own")])
+def test_a_djinn_that_waits_for_a_command_is_commanded(conn, name, words):
+    steps = {"mapping": [], "bossing": []}
+    skill = {"kind": "direct", "gem": name, "name": name, "link": [name], "minion": True, "grant": {"x": 1}}
+    skill_sources.fix_rotation(conn, steps, skill, {"offense": {"minion": {"count": 1}}}, ["s"])
+    assert words in steps["mapping"][0]["detail"]
+
+
+def test_charges_from_a_corpse_are_not_promised_on_a_lone_boss(conn):
+    row = _row(conn, "Spell Totem")
+    best = next(c for c in partners.candidates(conn, row, partners.need_of(row), 88, {"Wand"}, lambda _: False) if c["name"] == "Profane Ritual")
+    assert "none against a lone boss" in partners._how("Spell Totem", partners.need_of(row), "Profane Ritual", best)[2]

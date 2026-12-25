@@ -91,7 +91,7 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
     kind = need["kind"]
     if kind == "charges":
         charge = f"{best['charge']} Charges"
-        boss = (f"It gives none against a lone boss, so save your {charge} for the boss or find another source." if best["grade"] == 2 else
+        boss = (f"It gives none against a lone boss, so save your {charge} for the boss or find another source." if best["grade"] == 2 or re.search("corpse", best["text"], re.I) else
                 f"Use it whenever you are out of {charge}, then {main}.")
         return f"{main} cannot be used without {need['what']}. {best['text']}", f"Use it to get {charge}, then {main}.", boss
     if kind == "whirlwind":
@@ -107,10 +107,12 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
 
 
 def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, stage: str, blocked: Any, room: bool,
-        excluded: frozenset[str]) -> list[dict[str, Any]]:
+        excluded: frozenset[str], spirit_limit: float | None = None) -> list[dict[str, Any]]:
     """Put the partner in the build, as entries like the ones for buffs. A need nothing can meet is said in the skill's notes."""
     from poe2_mcp import drafting
 
+    if skill.get("partner_added"):
+        return skill["partner_added"]
     if skill.get("source") or skill.get("state") or skill["kind"] == "monster":
         return []  # those come with the skill they need
     row = conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
@@ -119,11 +121,11 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
         return []
     notes = skill.setdefault("notes", [])
     main = skill["gem"]
+    if need["kind"] == "corpse":
+        return _corpses(client, conn, build_id, skill, level, blocked, spirit_limit)  # reserves Spirit, takes no button
     if not room:
         notes.append(f"{main} needs {need['what']}, and the limit of buttons leaves no room for a skill that supplies it.")
         return []
-    if need["kind"] == "corpse":
-        return _corpses(client, conn, build_id, skill, level, blocked)
     worn = client.call("get_stats", build_id=build_id)["stats"].get("equipment") or {}
     held = {drafting._class_of(conn, str(worn[s].get("base_name"))) for s in ("Weapon 1", "Weapon 2") if worn.get(s)}
     options = [c for c in candidates(conn, row, need, level, held, blocked) if c["name"] != skill.get("payload")]
@@ -146,6 +148,8 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
                             "damage": bool(best.get("damage")) and (need_of(best["row"]) or {}).get("kind") != "detonate"}
         if need["kind"] == "detonate":
             skill.setdefault("assumptions", []).append(f"Every {main} goes off as fast as it is cast. In a fight only one at a time does, after {best['name']} has dealt enough damage: see partner.on_one_boss")
+        if need["kind"] == "whirlwind" and (most := re.search(r"_max_stages = (\d+)", str(best["row"]["stats_text"] or ""))):
+            skill["partner"]["stages"] = int(most.group(1))
         others = [o["name"] for o in options if o["name"] != best["name"]][:3]
         if others:
             skill["partner"]["alternatives"] = others
@@ -169,41 +173,69 @@ def _strongest(client: Any, build_id: str, options: list[dict[str, Any]], level:
     return sorted((o for o in options if o["dps"] > 0), key=lambda o: -o["dps"])
 
 
-def _corpses(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, blocked: Any) -> list[dict[str, Any]]:
+def _skeletons(conn: sqlite3.Connection, level: int, blocked: Any) -> list[str]:
+    """Reviving Skeletons this character can cut, the cheapest first."""
+    return [r["name"] for r in conn.execute("SELECT * FROM gems WHERE gem_type = 'Minion' AND availability = 'craftable' ORDER BY spirit_cost, name")
+            if re.search(r"Reviving Skelet", str(r["description"])) and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"])]
+
+
+def _put(client: Any, build_id: str, name: str, level: int, spirit_limit: float | None, most: int, keep: float = 0) -> tuple[str, int, float] | None:
+    """The gem, up to `most` times while the Spirit allows and `keep` of it stays free. Returns name, level and Spirit, or None."""
+    from poe2_mcp import drafting
+
+    gem_level = drafting._level_within_attributes(client, build_id, name, level)
+    if gem_level is None:
+        return None
+    index, paid = None, 0.0
+    for count in range(1, 1 + most):
+        stats = client.call("set_skill_group", build_id=build_id, group_index=index, gems=[{"name": name, "level": gem_level, "count": count}], label="Partner",
+                            set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
+        group = next(g for g in reversed(stats["skills"]) if g.get("gems") and g["gems"][0]["name"] == name)
+        if drafting._spirit_left(stats, spirit_limit) < keep:
+            if index is None:
+                client.call("remove_skill_group", build_id=build_id, group_index=group["index"])
+                return None
+            client.call("set_skill_group", build_id=build_id, group_index=index, gems=[{"name": name, "level": gem_level, "count": count - 1}], label="Partner",
+                        set_as_main=False, include_in_full_dps=False, main_active_skill=1)
+            break
+        index, paid = group["index"], float(group.get("spirit_reserved") or 0)
+    return name, gem_level, paid
+
+
+def add_minions_that_die(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], row: Any, level: int, blocked: Any, spirit_limit: float | None) -> None:
+    """A trigger that goes off when your minions die needs minions, before anything can be compared with it."""
+    if skill.get("partner_added") or not re.search(r"your (?:Persistent )?Minions is Killed", str(row["description"])):
+        return
+    keep = float(row["spirit_cost"] or 0)
+    found = next((p for name in _skeletons(conn, level, blocked)[:3] if (p := _put(client, build_id, name, level, spirit_limit, _FUEL, keep))), None)
+    if not found:
+        skill.setdefault("notes", []).append(f"{skill['gem']} goes off when your minions die, and this character has no Spirit or gem for any, so it does nothing yet.")
+        return
+    name, gem_level, spirit = found
+    why = f"{skill['gem']} goes off when your reviving minions die, so it needs some that are easy to kill and come back."
+    skill["partner"] = {"skill": name, "why": why, "packs": f"Summon them once. Lead them into the pack: each one that dies charges {skill['gem']}, and it revives by itself.",
+                        "boss": "Let them stand next to the boss and die. Never protect or heal them.", "first": True, "damage": False}
+    skill["partner_added"] = [{"supports": [], "role": "Minion", "skill": name, "gem_level": gem_level, "spirit": round(spirit), "damage_pct": 0.0, "toughness_pct": 0.0, "note": why}]
+
+
+def _corpses(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, blocked: Any, spirit_limit: float | None) -> list[dict[str, Any]]:
     """Kills leave corpses, a lone boss does not. There Reviving Minions can stand in for them, where a gem allows that and the Spirit is there."""
     from poe2_mcp import drafting
 
     main = skill["gem"]
-    without = f"{main} needs {'a corpse for every use'}: in packs the kills supply them, but a lone boss leaves none, so the damage PoB2 shows does not hold there."
+    without = f"{main} needs a corpse for every use: in packs the kills supply them, but a lone boss leaves none, so the damage PoB2 shows does not hold there."
     stand_in = next((r for r in conn.execute("SELECT * FROM gems WHERE gem_type = 'Buff' AND availability = 'craftable' ORDER BY name")
                      if re.search(r"Minions can be used in place of Corpses", str(r["description"])) and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"])), None)
-    skeletons = [r["name"] for r in conn.execute("SELECT * FROM gems WHERE gem_type = 'Minion' AND availability = 'craftable' ORDER BY spirit_cost, name")
-                 if re.search(r"Reviving Skelet", str(r["description"])) and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"])]
+    skeletons = _skeletons(conn, level, blocked)
     if stand_in is None or not skeletons:
         skill.setdefault("notes", []).append(without)
         return []
     added: list[tuple[str, int, float]] = []
 
     def put(name: str) -> bool:
-        """The gem, and as many of a Skeleton as the Spirit allows: each one is a corpse more in every revive time."""
-        gem_level = drafting._level_within_attributes(client, build_id, name, level)
-        if gem_level is None:
-            return False
-        index, paid = None, 0.0
-        for count in range(1, 1 + (_FUEL if name in skeletons else 1)):
-            stats = client.call("set_skill_group", build_id=build_id, group_index=index, gems=[{"name": name, "level": gem_level, "count": count}], label="Partner",
-                                set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
-            group = next(g for g in reversed(stats["skills"]) if g.get("gems") and g["gems"][0]["name"] == name)
-            if float(stats["defense"].get("spirit_unreserved") or 0) < 0:
-                if index is None:
-                    client.call("remove_skill_group", build_id=build_id, group_index=group["index"])
-                    return False
-                client.call("set_skill_group", build_id=build_id, group_index=index, gems=[{"name": name, "level": gem_level, "count": count - 1}], label="Partner",
-                            set_as_main=False, include_in_full_dps=False, main_active_skill=1)
-                break
-            index, paid = group["index"], float(group.get("spirit_reserved") or 0)
-        added.append((name, gem_level, paid))
-        return True
+        if found := _put(client, build_id, name, level, spirit_limit, _FUEL if name in skeletons else 1):
+            added.append(found)
+        return found is not None
 
     granted = any(str((g.get("gems") or [{}])[0].get("name") or "").startswith("Skeletal") for g in client.call("get_stats", build_id=build_id)["stats"]["skills"])
     fits = put(stand_in["name"]) and (any([put(name) for name in skeletons[:1]]) or granted)
@@ -235,6 +267,8 @@ def measure(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[st
         return
     if partner.get("corpses"):
         _corpse_estimate(client, build_id, skill, stats)
+    if partner.get("stages"):
+        _whirlwind_estimate(client, conn, build_id, skill, stats)
     if not partner["damage"]:
         return
     work = client.call("clone_build", source_build_id=build_id)["build_id"]
@@ -252,6 +286,29 @@ def measure(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[st
         cycle = 1 / speed + needed / partner["damage_alone"]
         _estimate(partner, min(full, (full / speed + needed) / cycle),
                   f"One cycle: cast {skill['gem']}, then {partner['skill']} deals the {needed:,.0f} damage that sets it off (from the ailment threshold of the enemy), about {cycle:.1f} s in all with cast time included")
+
+
+def _whirlwind_estimate(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], stats: dict[str, Any]) -> None:
+    """PoB2 shows the skill without a Whirlwind, repeated without a pause. The real loop builds one first and then uses it up."""
+    from poe2_mcp import drafting
+
+    partner, stages = skill["partner"], skill["partner"]["stages"]
+    row = conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
+    lasts = re.search(r"base_skill_effect_duration = (\d+)", str(row["stats_text"] or ""))
+    speed = float(stats["offense"].get("speed") or 0)
+    work = client.call("clone_build", source_build_id=build_id)["build_id"]
+    try:
+        fed = float(client.call("set_config", build_id=work, config={"whirlwindStages": stages})["stats"]["offense"].get("combined_dps") or 0)
+        drafting._reselect(client, work, drafting._index_of(client, work, partner["skill"]))
+        offence = client.call("get_stats", build_id=work)["stats"]["offense"]
+    finally:
+        client.call("delete_session", build_id=work)
+    builds, own = float(offence.get("speed") or 0), float(offence.get("combined_dps") or 0)
+    if speed and builds and lasts and fed > float(stats["offense"].get("combined_dps") or 0):
+        setup, cast = stages / builds, 1 / speed
+        share = min(1.0, float(lasts.group(1)) / 1000 / (setup + cast))
+        _estimate(partner, fed * share + own * setup / (setup + cast),
+                  f"One loop with cast time included: {stages} uses of {partner['skill']} ({setup:.1f} s), then {skill['gem']} through the full Whirlwind, which PoB2 puts at {fed:,.0f} while it lasts ({share:.0%} of the loop). The extra ones it splits into are not counted")
 
 
 def _corpse_estimate(client: Any, build_id: str, skill: dict[str, Any], stats: dict[str, Any]) -> None:
@@ -290,8 +347,11 @@ def rotation_profile(stage: dict[str, Any], skill: dict[str, Any]) -> None:
         stage["damage_profiles"]["rotation"] = {**ordinary, "dps": found["dps"], "method": found["how"], "assumptions": ["A lone boss, with nothing else to kill", *ordinary["assumptions"][:1]]}
 
 
-def graded(skill: dict[str, Any]) -> dict[str, Any]:
+def graded(skill: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
+    """An estimate may lower the grade PoB2's number gives, never raise it."""
     found = (skill.get("partner") or {}).get("on_one_boss")
+    if found and found["dps"] >= float(stats["offense"].get("combined_dps") or 0):
+        return {}
     return {"guide_dps": (float(found["dps"]), "Estimated DPS on a lone boss")} if found else {}
 
 

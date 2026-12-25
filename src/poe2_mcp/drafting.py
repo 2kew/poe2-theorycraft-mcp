@@ -1457,7 +1457,7 @@ def draft_stage(
         skill_sources.more_copies(client, build_id, _index_of(client, build_id, skill["name"]), skill, supports, level, spirit_limit)
     minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage, spirit_limit, buttons) if skill.get("minion") else []
     pressed = len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"]))
-    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded)
+    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded, spirit_limit)
     auras, fitting = _add_auras(client, conn, build_id, level, stage, wielder["weapon_types"], spirit_limit, limits)
     need_button = skill["name"] == "Blade Vortex"
     full = buttons is not None and len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"])) + need_button >= buttons
@@ -1518,7 +1518,7 @@ def draft_stage(
     curses = measure_curses(client, build_id, stats)
     setup = measure_setup(client, build_id, stats, curses, coverage=coverage)
     partners.measure(client, conn, build_id, skill, stats)
-    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=setup.get("without_setup", curses.get("without_curses")), **partners.graded(skill))
+    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=setup.get("without_setup", curses.get("without_curses")), **partners.graded(skill, stats))
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
     granted = _granted_skills(conn, stats, [skill["name"], skill["gem"], *[a["skill"] for a in auras]])
     first_level = min(level, previous + 1) if previous else 1
