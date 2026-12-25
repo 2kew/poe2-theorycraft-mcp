@@ -315,7 +315,7 @@ def test_live_plasma_is_refused_by_the_simulator_for_its_charge_and_its_cost(pob
     assert "charge each shot" in said and "Load skill" in said and "paying per second" not in said
 
 
-def test_live_fragmentation_rounds_forecasts_a_best_case_and_says_so(pob: Any) -> None:
+def test_live_fragmentation_rounds_pay_the_mana_pob2_measures(pob: Any) -> None:
     from poe2_mcp.profiles import build_progression_config
 
     bid = pob.call("create_build", class_name="Mercenary", level=1, name="integrity-crossbow")["build_id"]
@@ -327,12 +327,11 @@ def test_live_fragmentation_rounds_forecasts_a_best_case_and_says_so(pob: Any) -
         out = forecast(pob, bid, {"kind": "boss", "target_life": 300, "seconds": 60, "active_seconds": 4, "period_seconds": 4}, trials=1)
     finally:
         pob.call("delete_session", build_id=bid)
-    assert out["costs_unverified"] == ["Fragmentation Rounds"] == out["measured"]["costs_unverified"]
-    assert out["warnings"][0].startswith("Best case for mana only")
-    assert any("Load skill" in w and "mana positive" in w for w in out["warnings"])
-    assert out["profile"]["mana_cost"] == 0  # PoB2's reading is kept, only flagged
-    assert out["prediction"]["end_mana"] is None and out["prediction"]["mana_basis"]["status"] == "best_case_mana"
-    assert all(alt["mana_basis"]["costs_unverified"] == ["Fragmentation Rounds"] for alt in out["alternatives"].values())
+    # Before 0.28 PoB2 read 0 mana for every crossbow shot, and the forecast was only a best case.
+    assert out["profile"]["mana_cost"] > 0
+    assert "costs_unverified" not in out and "costs_unverified" not in out["measured"]
+    assert not any("Load skill" in w for w in out["warnings"])
+    assert out["prediction"]["end_mana"] is not None
 
 
 def _group(client: Any, build_id: str, name: str) -> int:

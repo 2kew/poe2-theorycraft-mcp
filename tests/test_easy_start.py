@@ -618,8 +618,8 @@ def test_one_quest_gives_one_of_its_rewards():
     build_id = server.create_build("Monk", level=70, name="Pillars")["build_id"]
     server.set_custom_mods(build_id, mods=["12% increased Cooldown Recovery Rate"], group_title="Campaign Quest Rewards")
     assert "custom_modifiers_active" not in str(server.get_build_stats(build_id))
-    with pytest.raises(ValueError, match="set_custom_mods"):
-        server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "+5 to all Attributes"})
+    refused = server.set_config(build_id, config={"questInterlude 2QimahSeven Pillars": "+5 to all Attributes"})
+    assert refused["error"] == "invalid_config_input" and "set_custom_mods" in refused["message"]
     server.set_custom_mods(build_id, mods=["25% increased Stun Threshold"], group_title="Campaign Quest Rewards", mode="replace")
     assert "custom_modifiers_active" not in str(server.get_build_stats(build_id))
     server.set_config(build_id, config={"questAct 3Venom CryptsVenom Draught": "25% increased Mana Regeneration Rate"})

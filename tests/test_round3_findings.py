@@ -103,9 +103,9 @@ def test_plain_sword_finds_both_kinds_of_sword(conn: sqlite3.Connection) -> None
     assert one and two and names == one | two
 
 
-def test_no_sword_uniques_is_said_plainly() -> None:
-    with pytest.raises(ValueError, match="no sword uniques"):
-        server.search_uniques(slot="One Hand Sword")
+def test_no_claw_uniques_is_said_plainly() -> None:
+    with pytest.raises(ValueError, match="no claw uniques"):
+        server.search_uniques(slot="Claw")
     assert server.search_uniques(slot="Amulet", limit=1)
 
 
@@ -221,8 +221,8 @@ def test_a_league_list_outage_is_retried_later_and_does_not_pin_the_league(monke
 
 def test_a_query_that_mentions_swords_keeps_what_it_found() -> None:
     assert server.search_uniques(query="sword")  # items whose text mentions swords
-    with pytest.raises(ValueError, match="no dagger uniques"):
-        server.search_uniques(query="dagger")
+    with pytest.raises(ValueError, match="no flail uniques"):
+        server.search_uniques(query="flail")
 
 
 def test_points_are_not_spent_on_a_tree_that_did_not_load(monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection) -> None:

@@ -212,7 +212,7 @@ def test_skill_charged_in_stages_is_not_read_as_dps(builds: list[str]) -> None:
     bid = _new(builds, "Duelist", level=90)
     server.equip_item(bid, raw_text="Rarity: RARE\nBig\nBalanced Longsword\nItem Level: 82\n", simulation_only=True)
     server.set_skill_setup(bid, ["Worldcutter"])
-    assert "does not model the stages" in server.get_build_stats(bid)["damage_not_counted"]["counted_on_every_use"][0]
+    assert "measured at 1 of 3 stages" in server.get_build_stats(bid)["damage_not_counted"]["counted_on_every_use"][0]
     server.set_skill_setup(bid, ["Rending Dash"])
     assert "counted_on_every_use" not in server.get_build_stats(bid).get("damage_not_counted", {})
 
