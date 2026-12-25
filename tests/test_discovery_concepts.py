@@ -11,9 +11,10 @@ from pathlib import Path
 import pytest
 
 from poe2_mcp import db, discovery_concepts as dc
+from poe2_mcp.item_classes import SHIELDS
 
 REQUIRED = ("id", "skill", "family", "title", "hypothesis", "requirements", "evidence", "test", "discovery_score")
-_WEAPON_CLASSES = {"Bow", "Crossbow", "Spear", "Staff", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Claw", "Dagger", "Flail",
+_WEAPON_CLASSES = {"Bow", "Crossbow", "Spear", "Quarterstaff", "Staff", "Talisman", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Claw", "Dagger", "Flail",
                    "One Hand Axe", "One Hand Mace", "One Hand Sword", "Wand", "Sceptre"}  # fmt: skip
 
 
@@ -100,7 +101,7 @@ def test_shadow_dagger_gives_many_distinct_evidence_backed_concepts(live: sqlite
     assert {c["skill"] for c in concepts} <= {r["skill"] for r in rows}
     primaries = [c["intervention"]["entity_key"] for c in concepts[1:] if c.get("intervention")]
     assert len(primaries) == len(set(primaries))  # one concept per intervention
-    assert _unique_classes(live, res) <= {"Dagger"} | ({c for c in ("Amulet", "Belt", "Body Armour", "Boots", "Gloves", "Helmet", "Ring", "Jewel", "Charm", "Shield", "Focus", "Flask")})
+    assert _unique_classes(live, res) <= {"Dagger"} | ({c for c in ("Amulet", "Belt", "Body Armour", "Boots", "Gloves", "Helmet", "Ring", "Jewel", "Charm", *SHIELDS, "Focus", "Flask")})
     for c in concepts:
         for i in c.get("interventions") or []:
             if i["kind"] == "ascendancy_passive":
@@ -120,7 +121,7 @@ def test_big_hammer_clear_keeps_the_weapon_and_class(live: sqlite3.Connection) -
     assert len(res["concepts"]) >= 10
     classes = _unique_classes(live, res)
     assert not (classes & _WEAPON_CLASSES) - {"Two Hand Mace"}
-    assert not classes & {"Shield", "Focus", "Quiver"}  # a two-handed weapon leaves no off hand
+    assert not classes & {*SHIELDS, "Focus", "Quiver"}  # a two-handed weapon leaves no off hand
     for c in res["concepts"]:
         for i in c.get("interventions") or []:
             if i["kind"] == "ascendancy_passive":
@@ -173,7 +174,7 @@ def test_implicit_weapon_and_charge_owner():
     ctx = object.__new__(dc._Context)
     ctx.weapon = ""
     ctx.level = 85
-    ctx.pool = {"entities": {"off": {"kind": "unique", "item_class": "Shield"}}}
+    ctx.pool = {"entities": {"off": {"kind": "unique", "item_class": "Tower Shield"}}}
     profile = {"weapon_types": ["Two Hand Mace"]}
     assert not ctx.entity_ok("off", profile)
     assert ctx.entity_ok("off", {"weapon_types": ["Dagger"]})

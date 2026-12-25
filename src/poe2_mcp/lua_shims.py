@@ -1482,7 +1482,10 @@ local function _tc_collect_stats_table()
 		end
 	end
 
+	if build.tcQuestNote then table.insert(warnings, build.tcQuestNote) end
+
 	return {
+		quest_note = build.tcQuestNote,
 		character = {
 			name = build.buildName or "Unnamed build",
 			level = build.characterLevel or 1,
@@ -1626,11 +1629,11 @@ local TC_QUEST_BY_KEY = {}
 for _, quest in ipairs(TC_QUEST_REWARDS) do TC_QUEST_BY_KEY[quest.key] = quest end
 
 -- The rewards a build has when only the old config inputs say so (see quest_rewards.py): the fixed ones unless switched
--- off, and the options that were picked. `level` leaves out rewards a character of that level has not reached.
-function _tc_default_quests(spec, inputs, level)
+-- off, and the options that were picked. `reach` leaves out rewards from areas above that level.
+function _tc_default_quests(spec, inputs, reach)
 	for _, quest in ipairs(TC_QUEST_REWARDS) do
 		local value = inputs[quest.key]
-		if value == nil and not quest.options then value = not level or level >= quest.level + 3 end
+		if value == nil and not quest.options then value = not reach or quest.level <= reach end
 		TC_SetQuest(spec, quest, value)
 	end
 end
@@ -1644,7 +1647,11 @@ function _tc_set_inputs(config)
 		if v == dkjson.null then v = nil end
 		if quest and quest.node then
 			if v == nil and not quest.options then v = true end
-			if not TC_SetQuest(build.spec, quest, v) and v and v ~= "None" then table.insert(missing, quest.label) end
+			if TC_SetQuest(build.spec, quest, v) then
+				if not quest.options then build.tcQuestNote = nil end  -- the fixed rewards are now what the caller says
+			elseif v and v ~= "None" then
+				table.insert(missing, quest.label)
+			end
 			changed = true
 		else
 			build.configTab.input[k] = v
@@ -1655,24 +1662,127 @@ function _tc_set_inputs(config)
 	return missing
 end
 
--- Builds saved before PoB2 put the quest rewards in the tree hold them as config inputs, or hold nothing when they had
--- every fixed reward. Allocate their nodes. Returns what the player should know, or nil.
-local function _tc_load_quests()
+-- A character is taken to have done the quests of areas at least this many levels below it. When the file's own numbers
+-- count a reward, only areas this many levels above the character rule it out.
+local TC_QUEST_DONE_BELOW, TC_QUEST_REACH_ABOVE = 3, 6
+
+local function _tc_saved_number(xml_text, name)
+	for tag in tostring(xml_text or ""):gmatch("<PlayerStat%s[^>]*>") do
+		if tag:match('%sstat="([^"]*)"') == name then return tonumber(tag:match('%svalue="([^"]*)"')) end
+	end
+end
+
+-- Which of two results the saved number belongs to: "file" or "none", or nil when it does not say.
+local function _tc_quest_match(saved, with, without, slack)
+	if not saved or math.abs(with - without) <= 2 * slack then return nil end
+	local is_with, is_without = math.abs(with - saved) <= slack, math.abs(without - saved) <= slack
+	if is_with == is_without then return nil end
+	return is_with and "file" or "none"
+end
+
+-- Until 0.27 PoB2 held the quest rewards as config inputs. It counted every fixed one at any level and saved only those
+-- switched off; an option was saved when picked. Since 0.28 a reward counts when its node is in the tree, and leftover
+-- inputs do nothing. So a file without such nodes counted either what its inputs say or nothing, and its saved Spirit
+-- (or Life) tells which. Allocate the nodes to match. Returns what the player should know, or nil.
+local function _tc_load_quests(xml_text)
 	local inputs = build.configTab.input
-	local told, note = false, nil
-	for _, quest in ipairs(TC_QUEST_REWARDS) do told = told or inputs[quest.key] ~= nil end
+	local level = _tc_num(build.characterLevel, 1)
+	local told, picked, any_on = false, false, false
+	local has_nodes, open, active, note = false, {}, false, nil
+	for _, quest in ipairs(TC_QUEST_REWARDS) do
+		local value = inputs[quest.key]
+		-- Only a fixed reward says something about the others: an option is saved whether or not they count.
+		if value ~= nil and not quest.options then told = true end
+		if value and value ~= "None" then picked = true end
+		if picked or (value == nil and not quest.options) then any_on = true end  -- a fixed reward the file leaves out was on
+	end
 	for _, spec in ipairs(build.treeTab.specList or {}) do
 		if not (spec.nodes[TC_QUEST_REWARDS[1].node] or {}).isQuestReward then
 			if spec == build.spec then
 				note = "This build uses the older passive tree " .. tostring(spec.treeVersion) .. ", where PoB2 has no campaign quest rewards, so their Spirit, resistances and life are not counted."
 			end
-		elseif not TC_HasQuestNodes(spec) then
-			_tc_default_quests(spec, inputs, not told and _tc_num(build.characterLevel, 1) or nil)
+		elseif TC_HasQuestNodes(spec) then
+			has_nodes = true
+		else
+			table.insert(open, spec)
+			active = active or spec == build.spec
+		end
+	end
+	local function set(from, reach)
+		for _, spec in ipairs(open) do
+			_tc_default_quests(spec, from, reach)
 			spec:BuildAllDependsAndPaths()
-			if not told and spec == build.spec and TC_HasQuestNodes(spec) then
+		end
+	end
+	local function measure()
+		build.configTab:BuildModList()
+		_tc_flush()
+		local out = build.calcsTab and build.calcsTab.mainOutput or {}
+		return { spirit = _tc_num(out.Spirit), life = _tc_num(out.Life) }
+	end
+	local none = function() set({}, 0) end
+	local assumed = function() set(inputs, not told and level - TC_QUEST_DONE_BELOW or nil) end
+
+	if has_nodes then
+		-- Saved by 0.28, which counts nothing for these trees.
+		none()
+		if active and any_on then
+			note = "This build has campaign quest rewards in another of its passive trees, but none in this one, so none are counted here, as in the file. Check that this is the tree the character uses."
+			inputs = {}
+		end
+	elseif #open > 0 and not active then
+		assumed()
+	elseif active and any_on then
+		local saved_spirit, saved_life = _tc_saved_number(xml_text, "Spirit"), _tc_saved_number(xml_text, "Life")
+		local with, without, verdict, unsure
+		if saved_spirit or saved_life then
+			none()
+			without = measure()
+			set(inputs)
+			with = measure()
+			verdict = _tc_quest_match(saved_spirit, with.spirit, without.spirit, 2)
+				or _tc_quest_match(saved_life, with.life, without.life, math.max(2, 0.004 * _tc_num(saved_life)))
+			if not verdict and not told and saved_spirit and with.spirit ~= without.spirit then
+				unsure = true
+				verdict = math.abs(with.spirit - saved_spirit) <= math.abs(without.spirit - saved_spirit) and "file" or "none"
+			end
+		end
+		local numbers = with and string.format("Spirit is %d with them and %d without, and the file was saved with %s", with.spirit, without.spirit,
+			saved_spirit and string.format("%d", saved_spirit) or "no Spirit value")
+		if verdict == "none" then
+			none()
+			inputs = {}  -- its options were not counted either
+			if unsure then
+				note = "It is not clear whether this file counted the fixed campaign quest rewards: " .. numbers .. ". The closer total is kept, so none are counted here. Compare maximum Spirit with the game."
+			else
+				note = "This file was saved without the campaign quest rewards" .. (picked and ", although it names some" or "") .. ": " .. numbers
+					.. ". None are counted here either. If the character has done those quests, its real Spirit, life and resistances are higher: switch the rewards on."
+			end
+		elseif told then
+			set(inputs)
+		elseif verdict == "file" then
+			local early = {}
+			for _, quest in ipairs(TC_QUEST_REWARDS) do
+				if quest.node and not quest.options and quest.level > level + TC_QUEST_REACH_ABOVE then table.insert(early, quest.label) end
+			end
+			set(inputs, level + TC_QUEST_REACH_ABOVE)
+			if unsure then
+				note = "It is not clear whether this file counted the fixed campaign quest rewards: " .. numbers .. ". The closer total is kept, so they are counted here. Compare maximum Spirit with the game."
+			else
+				note = "This file does not list the campaign quest rewards, but its saved numbers count every fixed one, so they are counted here: " .. numbers .. "."
+			end
+			if #early > 0 then
+				note = note .. string.format(" Left out, because a level %d character cannot have them yet: %s. The total here is lower than the file's for that reason.", level, table.concat(early, ", "))
+			end
+		else
+			assumed()
+			if TC_HasQuestNodes(build.spec) then
 				note = "This build does not say which campaign quest rewards the character has. The fixed ones its level can have are counted; check them."
 			end
 		end
+	end
+	if inputs ~= build.configTab.input then
+		for _, quest in ipairs(TC_QUEST_REWARDS) do build.configTab.input[quest.key] = nil end
 	end
 	-- One reward has no node: count a pick saved by an older PoB2 as custom modifiers, as it was counted there.
 	for _, quest in ipairs(TC_QUEST_REWARDS) do
@@ -1715,6 +1825,7 @@ function tc_new_build(payload_json)
 	if args.name and args.name ~= "" then
 		build.buildName = tostring(args.name)
 	end
+	build.tcQuestNote = nil
 	_tc_default_quests(build.spec, {})
 	_tc_set_inputs(type(args.config) == "table" and args.config or {})
 	build.configTab:BuildModList()
@@ -1795,11 +1906,12 @@ function tc_load_xml(xml_text, name)
 		app.promptMsg = nil
 		return _tc_err("PoB2 could not load this build: " .. msg)
 	end
-	local quest_note = _tc_load_quests()
+	-- The note stays on the build: tc_save_xml writes it into a comment, which the worker strips from pasted builds.
+	build.tcQuestNote = nil
+	local quest_note = _tc_load_quests(xml_text)
+	build.tcQuestNote = tostring(xml_text or ""):match("<!%-%- tc%-quest%-note (.-) %-%->") or quest_note
 	_tc_flush()
-	local stats = _tc_collect_stats_table()
-	if quest_note then table.insert(stats.warnings, quest_note) end
-	return _tc_ok(stats)
+	return _tc_ok(_tc_collect_stats_table())
 end
 
 -- The comment tc_load_xml reads: the live character's passives PoB2's tree cannot link, still allocated.
@@ -1823,6 +1935,7 @@ function tc_save_xml()
 		return _tc_err("Failed to serialize build XML")
 	end
 	local keep = _tc_keep_comment()
+	if build.tcQuestNote then keep = keep .. "<!-- tc-quest-note " .. build.tcQuestNote:gsub("%-%-+", "-") .. " -->\n" end
 	if keep ~= "" then
 		-- After the XML declaration, which has to come first.
 		local decl = xml_text:match("^<%?xml.-%?>\r?\n?") or ""
@@ -3607,6 +3720,237 @@ function tc_skill_windows(payload_json)
 		enemy = build.configTab and build.configTab.input and build.configTab.input.enemyIsBoss or nil,
 		rows = rows,
 	})
+end
+
+-- Everything reachable_damage.py needs about the build's skills. `facts` lists every enabled skill with its game stats
+-- (each stat set at the gem's own level and quality), cooldown, stored uses, cast time, types and supports; that part
+-- costs no calculation. `lines` are the passive and item lines about gaining charges. `measure` = {{group, skill, stat_set,
+-- stages}, ...} (stages may be left out), or "main" for every stat set of the main skill, is one calculation per row plus
+-- one to put the build back. Nothing in the build changes.
+function tc_reach_facts(payload_json)
+	local args = dkjson.decode(payload_json or "{}") or {}
+	_tc_flush()
+	local groups = build.skillsTab.socketGroupList or {}
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	if not env then return _tc_err("PoB2 has not calculated this build.") end
+	local alt = env.useAltGemQualityStats
+	local type_names = {}
+	-- PoB2 has two names for some types (Damage and Hit are both 7): always take the first by alphabet.
+	for name, id in pairs(SkillType) do
+		if not type_names[id] or name < type_names[id] then type_names[id] = name end
+	end
+	local main_idx = build.mainSocketGroup or 1
+
+	local function numbers(effect, ge, set)
+		local ok, stats = pcall(calcLib.buildSkillInstanceStats, effect, ge, set, alt)
+		local out = {}
+		for k, v in pairs(ok and type(stats) == "table" and stats or {}) do
+			if type(v) == "number" then out[tostring(k)] = v end
+		end
+		return out
+	end
+	-- displaySkillList is rebuilt from the calculation, so it is what a player can select in PoB2.
+	local function fact(gi, grp, k, act)
+		local ae = act.activeEffect
+		local ge = ae and ae.grantedEffect
+		if not ge then return nil end
+		local types, sets, supports = {}, {}, {}
+		for id, on in pairs(act.skillTypes or ge.skillTypes or {}) do
+			if on and type_names[id] then table.insert(types, type_names[id]) end
+		end
+		table.sort(types)
+		for i, set in ipairs(ge.statSets or {}) do
+			sets[i] = { index = i, label = tostring(set.label or ge.name), stats = numbers(ae, ge, set) }
+		end
+		for _, eff in ipairs(act.effectList or {}) do
+			local sge = eff.grantedEffect
+			if sge and sge.support then
+				table.insert(supports, { name = sge.name, stats = sge.statSets and sge.statSets[1] and numbers(eff, sge, sge.statSets[1]) or {} })
+			end
+		end
+		local data_, mods, cfg = act.skillData or {}, act.skillModList, act.skillCfg
+		local cooldown = _tc_num(data_.cooldown)
+		if cooldown > 0 and mods and type(calcSkillCooldown) == "function" then
+			local ok, value = pcall(calcSkillCooldown, mods, cfg, data_)
+			if ok and tonumber(value) then cooldown = tonumber(value) end
+		end
+		local src = ae.srcInstance
+		return {
+			group = gi, skill = k, name = _tc_skill_display_name(act), base_name = ge.name, id = ge.id, types = types, sets = sets,
+			supports = supports, stat_set = tonumber(ae.statSet and ae.statSet.index) or 1, level = tonumber(ae.level),
+			cast_time = tonumber(ge.castTime), cooldown = cooldown > 0 and cooldown or nil,
+			stored_uses = cooldown > 0 and (_tc_num(data_.storedUses, 1) + (mods and mods:Sum("BASE", cfg, "AdditionalCooldownUses") or 0)) or nil,
+			duration = tonumber(data_.duration), duration_mod = mods and calcLib.mod(mods, cfg, "Duration") or 1,
+			triggered = (data_.triggered or (act.skillFlags or {}).triggered) and true or false,
+			is_main = gi == main_idx and k == (grp.mainActiveSkill or 1),
+			in_full_dps = grp.includeInFullDPS == true, source = grp.source, count = src and src.count or nil,
+			stages = src and src.skillStageCount or nil, weapon_set = not build.skillsTab:IsSocketGroupInAllWeaponSets(grp) and build.skillsTab:GetSocketGroupWeaponSet(grp) or nil,
+			minion = act.minion and act.minion.minionData and act.minion.minionData.name or nil,
+			-- which charge it gives is only in its text
+			charge_text = (act.skillTypes or ge.skillTypes or {})[SkillType.GeneratesCharges] and ge.description or nil,
+		}
+	end
+
+	local facts = {}
+	for gi, grp in ipairs(groups) do
+		if grp.enabled ~= false then
+			for k, act in ipairs(grp.displaySkillList or {}) do
+				local f = fact(gi, grp, k, act)
+				if f then table.insert(facts, f) end
+			end
+		end
+	end
+
+	local lines = {}
+	local function keep(line)
+		line = tostring(line or "")
+		if (line:lower():find("gain") and (line:find("Power Charge") or line:find("Frenzy Charge") or line:find("Endurance Charge") or line:find("Flask Charges")))
+			or line:lower():find("charges per second") or line:find("Infusion Remnants instead") then table.insert(lines, line) end
+	end
+	-- Only the lines of the chosen variant, with their rolled value: "(1-2) charges per Second" at 0.5 is 1.5.
+	local function keepMod(item, mod)
+		if not mod.line or mod.disabled or not item:CheckModLineVariant(mod) then return end
+		keep(mod.range and mod.line:find("%(") and itemLib.applyRange(mod.line, mod.range, mod.valueScalar) or mod.line)
+	end
+	for _, node in pairs(build.spec.allocNodes or {}) do
+		for _, line in ipairs(node.sd or {}) do keep(line) end
+	end
+	for _, item in pairs((env.player or {}).itemList or {}) do
+		for _, list in ipairs({ item.enchantModLines or {}, item.runeModLines or {}, item.implicitModLines or {}, item.explicitModLines or {} }) do
+			for _, mod in ipairs(list) do keepMod(item, mod) end
+		end
+	end
+	-- Flasks are not in itemList. Only a Mana Flask pays for flask skills.
+	for _, slot in ipairs({ "Flask 1", "Flask 2" }) do
+		local used = build.itemsTab and build.itemsTab.slots and build.itemsTab.slots[slot]
+		local item = used and build.itemsTab.items[used.selItemId or 0]
+		if item and tostring(item.baseName or ""):find("Mana") then
+			for _, list in ipairs({ item.implicitModLines or {}, item.explicitModLines or {} }) do
+				for _, mod in ipairs(list) do keepMod(item, mod) end
+			end
+		end
+	end
+	table.sort(lines)
+
+	local enemyDB = env.enemyDB
+	local enemy, conditions = {}, {}
+	for _, name in ipairs({ "Shocked", "Ignited", "Chilled", "Frozen", "Poisoned", "Bleeding", "Cursed", "Marked", "Stunned", "HeavyStunned", "ArmourFullyBroken",
+		"HasFireExposure", "HasColdExposure", "HasLightningExposure", "Intimidated", "Withered", "Immobilised", "Pinned" }) do
+		if enemyDB and enemyDB:Flag(nil, "Condition:" .. name) then table.insert(conditions, name) end
+	end
+	enemy.boss = build.configTab.input.enemyIsBoss
+	enemy.conditions = conditions
+	enemy.level = env.enemyLevel
+	enemy.withered_stacks = enemyDB and enemyDB:Sum("BASE", nil, "Multiplier:WitheredStack") or 0
+	enemy.taken_inc = enemyDB and enemyDB:Sum("INC", nil, "DamageTaken") or 0
+	enemy.shock = _tc_num((build.calcsTab.mainOutput or {}).CurrentShock)
+	local pout = build.calcsTab.mainOutput or {}
+	enemy.ailment_threshold = _tc_num(pout.EnemyAilmentThreshold, _tc_num((data.monsterAilmentThresholdTable or {})[env.enemyLevel]))
+	local charges = {
+		power = _tc_num(pout.PowerCharges), power_max = _tc_num(pout.PowerChargesMax), frenzy = _tc_num(pout.FrenzyCharges), frenzy_max = _tc_num(pout.FrenzyChargesMax),
+		endurance = _tc_num(pout.EnduranceCharges), endurance_max = _tc_num(pout.EnduranceChargesMax), rage = _tc_num(pout.Rage), rage_max = _tc_num(pout.MaximumRage),
+	}
+
+	-- A skill of the other weapon set makes PoB2 show that set, and a main skill allowed in both would then stay in it.
+	local item_set = build.itemsTab and build.itemsTab.activeItemSet or {}
+	local saved = { main = build.mainSocketGroup, groups = {}, gems = {}, weapon_set = item_set.weaponSet }
+	for i, grp in ipairs(groups) do
+		saved.groups[i] = grp.mainActiveSkill or false
+		for _, gem in ipairs(grp.gemList or {}) do
+			-- Measure on copies and put the very same tables back: nil stays nil (an empty table is saved as statSetIndex="nil"),
+			-- and a copied table would be written out in another order.
+			table.insert(saved.gems, { gem = gem, statSet = gem.statSet, statSetCalcs = gem.statSetCalcs,
+				stages = gem.skillStageCount or false, stagesCalcs = gem.skillStageCountCalcs or false })
+		end
+	end
+	local targets = {}
+	local main_grp = groups[main_idx]
+	if args.measure == "main" and main_grp then
+		local k = main_grp.mainActiveSkill or 1
+		local act = main_grp.displaySkillList and main_grp.displaySkillList[k]
+		local ge = act and act.activeEffect and act.activeEffect.grantedEffect
+		for ss = 1, math.max(1, #((ge and ge.statSets) or {})) do table.insert(targets, { main_idx, k, ss }) end
+	elseif type(args.measure) == "table" then
+		targets = args.measure
+	end
+	local rows = {}
+	local function measure()
+		for _, s in ipairs(saved.gems) do
+			s.gem.statSet = s.statSet and copyTable(s.statSet, true)
+			s.gem.statSetCalcs = s.statSetCalcs and copyTable(s.statSetCalcs, true)
+		end
+		for _, t in ipairs(targets) do
+			local grp = groups[t[1]]
+			local act = grp and grp.displaySkillList and grp.displaySkillList[t[2]]
+			local ge = act and act.activeEffect and act.activeEffect.grantedEffect
+			local src = act and act.activeEffect and act.activeEffect.srcInstance
+			if ge then
+				build.mainSocketGroup = t[1]
+				item_set.weaponSet = saved.weapon_set
+				grp.mainActiveSkill = t[2]
+				if src and t[3] then
+					src.statSet = src.statSet or {}
+					src.statSetCalcs = src.statSetCalcs or {}
+					src.statSet[ge.id] = t[3]
+					src.statSetCalcs[ge.id] = t[3]
+				end
+				if src and t[4] then
+					src.skillStageCount = t[4]
+					src.skillStageCountCalcs = t[4]
+				end
+				_tc_flush()
+				local out = build.calcsTab.mainOutput or {}
+				local menv = build.calcsTab.mainEnv
+				local skill = menv and menv.player.mainSkill
+				local got = tonumber(skill and skill.activeEffect.statSet and skill.activeEffect.statSet.index) or 1
+				local later = _tc_sustained_output()
+				table.insert(rows, {
+					group = t[1], skill = t[2], stat_set = t[3] or got, name = skill and _tc_skill_display_name(skill) or "", id = ge.id,
+					matches = skill ~= nil and skill.activeEffect.grantedEffect.id == ge.id and (not t[3] or got == t[3]),
+					combined_dps = _tc_combined_dps(later), total_dps = _tc_num(later.TotalDPS), average_damage = _tc_num(later.AverageDamage),
+					average_hit = _tc_hand_stat(later, "AverageHit"), speed = _tc_num(out.Speed), hit_speed = _tc_num(out.HitSpeed or out.Speed),
+					cast_rate = _tc_num(out.CastRate or (out.MainHand and out.MainHand.CastRate) or out.Speed),
+					cooldown = _tc_num(out.Cooldown) > 0 and _tc_num(out.Cooldown) or nil, stored_uses = tonumber(out.StoredUses),
+					duration = _tc_num(out.Duration) > 0 and _tc_num(out.Duration) or nil, reload = _tc_num(out.ReloadTime) > 0 and _tc_num(out.ReloadTime) or nil,
+					trap_cooldown = _tc_num(out.TcTrapCooldown) > 0 and _tc_num(out.TcTrapCooldown) or nil, trap_uses = out.TcTrapUses,
+					projectiles = tonumber(out.ProjectileCount or (out.MainHand and out.MainHand.ProjectileCount)), time_hitting = _tc_time_hitting(out, skill),
+					dot_dps = _tc_num(later.TotalDotDPS or later.TotalDot), skill_dot = _tc_num(later.TotalDot), minion_dps = out.Minion and _tc_num(out.Minion.CombinedDPS) or nil,
+					poison_dps = _tc_num(later.TotalPoisonDPS or later.PoisonDPS), poison_duration = tonumber(out.PoisonDuration), poison_chance = _tc_num(out.PoisonChance), poison_limit = tonumber(out.PoisonStacksMax),
+					poison_one = _tc_num(out.PoisonStacks) > 0 and _tc_num(later.PoisonDPS) or nil, poison_stacks = tonumber(out.PoisonStacks),
+					bleed_dps = _tc_num(later.TotalBleedDPS or later.BleedDPS), bleed_duration = tonumber(out.BleedDuration),
+					ignite_dps = _tc_num(later.TotalIgniteDPS or later.IgniteDPS), ignite_duration = tonumber(out.IgniteDuration),
+					shock_chance = _tc_hand_stat(out, "ShockChanceOnHit") * (1 - _tc_num(out.CritChance) / 100) + _tc_hand_stat(out, "ShockChanceOnCrit") * _tc_num(out.CritChance) / 100, freeze_buildup = _tc_num(out.FreezeBuildupAvg), stun_buildup = _tc_num(out.HeavyStunBuildupAvg),
+					stages = t[4], shock_now = _tc_num(out.CurrentShock), shock_max = tonumber(out.MaximumShock), shock_mod = tonumber(out.ShockEffectMod),
+					hit_chance = _tc_num(out.HitChance), crit_chance = _tc_num(out.CritChance), perfect_timing = tonumber(out.PerfectTiming),
+					trigger_rate = tonumber(out.SkillTriggerRate), trigger_source = tonumber(out.SkillTriggerRate) and skill and tostring(skill.infoMessage or ""):match("'s Trigger: (.+)$") or nil, totem_limit = tonumber(out.ActiveTotemLimit), shows_average = _tc_shows_average(),
+					mana_cost = _tc_num(out.ManaCost), radius_m = _tc_num(out.AreaOfEffectRadiusMetres), action_speed = _tc_num(out.ActionSpeedMod, 1),
+					phys_share = (function()
+						local h = later.MainHand or later
+						local total = 0
+						for _, kind in ipairs({ "Physical", "Lightning", "Cold", "Fire", "Chaos" }) do total = total + _tc_num(h[kind .. "HitAverage"]) end
+						return total > 0 and _tc_num(h.PhysicalHitAverage) / total or 0
+					end)(),
+				})
+			end
+		end
+	end
+	local ok, err = true, nil
+	if #targets > 0 then
+		ok, err = pcall(measure)
+		build.mainSocketGroup = saved.main
+		item_set.weaponSet = saved.weapon_set
+		for i, grp in ipairs(groups) do grp.mainActiveSkill = saved.groups[i] or nil end
+		for _, s in ipairs(saved.gems) do
+			s.gem.statSet = s.statSet
+			s.gem.statSetCalcs = s.statSetCalcs
+			s.gem.skillStageCount = s.stages or nil
+			s.gem.skillStageCountCalcs = s.stagesCalcs or nil
+		end
+		_tc_flush()
+	end
+	if not ok then return _tc_err("Measuring the skills failed: " .. tostring(err)) end
+	return _tc_ok({ facts = facts, rows = rows, lines = lines, enemy = enemy, charges = charges, level = build.characterLevel, main_group = main_idx,
+		dual_wield = env.player and env.player.modDB and env.player.modDB.conditions and env.player.modDB.conditions.DualWielding == true or false })
 end
 
 -- Supports with a damage stat PoB2 ignores, so a ranking by measured damage undervalues them.

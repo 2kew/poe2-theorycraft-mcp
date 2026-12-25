@@ -791,6 +791,8 @@ def _base_ascendancy(conn: sqlite3.Connection, ascendancy: str) -> str:
 
 
 def _current_pob2_head() -> str | None:
+    if not (POB2_DIR / ".git").exists():
+        return None  # a copied folder: git would answer for the project around it
     try:
         res = subprocess.run(
             ["git", "-C", str(POB2_DIR), "rev-parse", "--short", "HEAD"],
@@ -853,6 +855,12 @@ def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
 
     warnings: list[str] = []
     status = "fresh"
+    from poe2_mcp import health
+
+    pob2 = health.pob2_state(POB2_DIR)
+    if missing := health.missing_item_classes(conn):
+        status = "stale_index"
+        warnings.append(f"The index was built from an older PoB2: it has no {', '.join(missing)}. Run sync_latest_patch.")
     if not db_matches_head:
         status = "stale_index"
         warnings.append(
@@ -870,8 +878,15 @@ def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
             "The index lacks the current list of removed gems and anoint recipes. Run sync_latest_patch."
         )
 
+    if pob2["state"] == "outdated":
+        status = "stale_pob2"  # first of all: a rebuilt index would still be the old one
+        warnings.insert(0, f"vendor/pob2 ({pob2['head'] or 'unknown version'}) is older than the PoB2 this version of the project needs. Run sync_latest_patch.")
+    # A checkout someone chose is not replaced by the tested one: only its index is rebuilt.
+    keeps = pob2["state"] in ("newer", "chosen")
+
     freshness = {
         "status": status,
+        "pob2_checkout": pob2["state"],
         "db_pob2_commit": db_commit,
         "vendor_pob2_head": live_head,
         "db_matches_pob2_head": db_matches_head,
@@ -883,7 +898,7 @@ def get_patch_info(conn: sqlite3.Connection) -> dict[str, Any]:
         "client_matches_snapshot": bool(client_fresh.get("client_matches_snapshot")),
         "db_matches_snapshot": db_matches_snapshot,
         "warnings": warnings,
-        "recommended_action": None if status == "fresh" else "Call `sync_latest_patch()`. It rebuilds the index.",
+        "recommended_action": None if status == "fresh" else f"Call `sync_latest_patch({'pull_pob2=False' if keeps else ''})`. It rebuilds the index.",
     }
 
     return {
@@ -1082,11 +1097,11 @@ def search_uniques(
     where = ["1=1"]
     params: list[Any] = []
     if slot:
-        if slot.strip().lower() in ("shield", "shields"):
+        if item_classes.singular(slot) == "shield":
             where.append(f"u.item_class IN {item_classes.SHIELD_SQL}")
         else:
             where.append("(LOWER(u.slot) LIKE ? OR LOWER(u.item_class) LIKE ?)")
-            s = f"%{slot.strip().lower()}%"
+            s = f"%{item_classes.singular(slot)}%"
             params.extend([s, s])
 
     expr = _build_fts_expr(query)
@@ -1108,6 +1123,8 @@ def search_uniques(
         sql = f"SELECT u.* FROM uniques u WHERE {' AND '.join(where)} ORDER BY u.name LIMIT ?"
         rows = conn.execute(sql, [*params, limit]).fetchall()
     rows = _exact_first(_exact_name_rows(conn, "uniques", "u", query, where, params), rows, limit)
+    if not rows and (one := item_classes.singular(query)) != " ".join(query.split()).lower():
+        return search_uniques(conn, one, slot, limit)  # "bucklers": the texts say Buckler
 
     return [
         {
@@ -1295,8 +1312,8 @@ def search_bases_and_runes(
         where = ["1=1"]
         params: list[Any] = []
         if slot_or_type:
-            kind_of_item = slot_or_type.strip().lower()
-            if item_classes.is_shield(kind_of_item.removesuffix("s")) or item_classes.is_quarterstaff(kind_of_item.replace(" ", "")):
+            kind_of_item = item_classes.singular(slot_or_type)
+            if item_classes.is_shield(kind_of_item) or item_classes.is_quarterstaff(kind_of_item.replace(" ", "")):
                 classes = item_classes.classes_for(kind_of_item.replace("quarter staff", "quarterstaff"))
                 where.append(f"b.item_class IN ({', '.join('?' * len(classes))})")
                 params.extend(classes)
@@ -1319,6 +1336,11 @@ def search_bases_and_runes(
         else:
             sql = f"SELECT b.* FROM bases b WHERE {' AND '.join(where)} ORDER BY b.req_level DESC, b.name LIMIT ?"
             rows = conn.execute(sql, [*params, limit]).fetchall()
+        if not rows and (one := item_classes.singular(query)) != " ".join(query.split()).lower():
+            again = search_bases_and_runes(conn, one, "bases", slot_or_type, limit, max_level)  # "quarterstaves"
+            if again["bases"]:
+                out.update(again)
+                return {**out, **search_bases_and_runes(conn, query, "runes", slot_or_type, limit, max_level)} if kind == "all" else out
         if not rows and (words := f"{query} {slot_or_type or ''}".lower().strip()):
             classes = [c for (c,) in conn.execute("SELECT DISTINCT item_class FROM bases ORDER BY item_class")]
             out["no_match"] = (

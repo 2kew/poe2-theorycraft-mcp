@@ -20,6 +20,7 @@ from mcp.types import CallToolResult, TextContent
 from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
+from poe2_mcp.item_classes import singular
 from poe2_mcp.pob_client import get_pob_client
 
 
@@ -30,7 +31,7 @@ START: call `start_here` first. A player with a character or a problem (dying, l
 
 RULES
 1. Every gem, item, passive, oil and number comes from a tool result in this conversation. PoE1 knowledge and memories of older PoE2 patches are wrong here.
-2. Call `get_patch_info` once. If it returns `setup_problems`, tell the player how to fix them first. If `freshness.status` is not "fresh", call `sync_latest_patch`.
+2. Call `get_patch_info` once. If it returns `setup_problems`, tell the player how to fix them first. If `freshness.status` is not "fresh", do its `recommended_action` once.
 3. PoB2's DPS is not the whole build. Read `damage_not_counted` in `get_build_stats`, look each mechanic up with `explain_keywords`, estimate it (`estimate_impale_combo`, `simulate_mechanic_hypothesis`), and say what a number leaves out.
 4. For new guides call `discover_builds` before `draft_stage` (creative by default, standard for quick builds, discovery for unusual interactions). Compare different mechanisms against a benchmark. Use `test_interaction` for pivotal effects.
 5. Before you recommend or publish a build, run `find_upgrades` on it. It finds weak items, missing anoints, empty slots and better supports by measuring them.
@@ -358,7 +359,7 @@ def search_uniques(
         # "Sword" as the slot means the item class, and so does a whole query that found nothing. A query that found
         # items (one whose text mentions swords) keeps them. Some weapon classes have no uniques in PoB2's data at all.
         for asked, decides in ((slot, True), (query, not slot)):
-            word = re.sub(r"^(?:one|two)[- ]hand(?:ed)? ", "", str(asked or "").strip().lower()).removesuffix("s")
+            word = singular(re.sub(r"^(?:one|two)[- ]hand(?:ed)? ", "", str(asked or "").strip().lower()))
             if not decides or word not in ("sword", "axe", "mace", "dagger", "claw", "flail", "spear", "bow", "crossbow", "wand", "staff", "sceptre"):
                 continue
             if not conn.execute("SELECT 1 FROM uniques WHERE LOWER(item_class) LIKE ? LIMIT 1", (f"%{word}%",)).fetchone():
@@ -981,7 +982,14 @@ def get_build_stats(
     counts once. `include_item_mods` adds the stats on every equipped item.
 
     `damage_not_counted` lists the damage PoB2 leaves out of the DPS shown, by mechanic. Read it before quoting or
-    comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove."""
+    comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove.
+
+    `reachable_damage` is what the main skill can keep up on a lone boss from an empty start: charges, corpses, Glory,
+    cooldowns and placement limits taken off, the skill's own second hit, stages and Shock added, each with its arithmetic.
+    Compare builds on `reachable_boss_dps`, not on combined_dps, and give its `range` when `confidence` is "estimated",
+    or `range_decided_by` when that is there: then one unknown thing decides the number and the range says little.
+    `needs` names something the skill cannot work without and this build lacks (corpses, charges): fix that first. With
+    `confidence` "none" the game data cannot settle it: say so, and do not present combined_dps as what the build deals."""
     client = get_pob_client()
     if not 0 < active_seconds <= period_seconds < float("inf"):
         raise ValueError("Use a positive active_seconds at most period_seconds.")
@@ -1018,6 +1026,7 @@ def get_build_stats(
                 "Measure setup time, timed extractions and blade uptime before comparing it to ordinary attacks.")
         else:
             quote["note"] = "Duplicity requires incoming hits. Its snapshot cannot establish sustained damage."
+    out["reachable_damage"] = _reachable(client, build_id, res["stats"])
     out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing} if missing else {"note": "Nothing: PoB2 counts every damage line it found on this build."}
     from poe2_mcp.skill_windows import measure_window
     window = measure_window(client, build_id, res["stats"], active_seconds=active_seconds, period_seconds=period_seconds)
@@ -1028,6 +1037,16 @@ def get_build_stats(
         out["dps_to_quote"]["note"] = note
         out["damage_not_counted"]["note"] = note
     return out
+
+
+def _reachable(client: Any, build_id: str, stats: dict[str, Any]) -> dict[str, Any]:
+    """The reachable damage, or why it could not be worked out: PoB2 failing on one odd skill must not hide the stats."""
+    from poe2_mcp.reachable_damage import reachable_damage
+
+    try:
+        return reachable_damage(client, build_id, stats)
+    except Exception as exc:  # reported to the caller, not swallowed
+        return {"sheet_dps": (stats.get("offense") or {}).get("combined_dps"), "reachable_boss_dps": None, "confidence": "none", "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
@@ -1745,7 +1764,10 @@ def audit_build_feel(
     `stage_type` selects the score targets: campaign_early, campaign_late, early_maps, endgame or pinnacle. Names such as
     'act1' or 'maps' are mapped to one of these; anything else is an error.
     `active_buttons` is the number of core buttons in the rotation. Leave out optional movement skills.
-    `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded instead of PoB2's number.
+    `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded. Otherwise the damage
+    the main skill can keep up on a lone boss is graded (`reachable_damage` in the reply), not PoB2's back-to-back number.
+    If the skill needs something the build lacks (corpses, charges), only what the rest of the build deals is graded. If
+    nothing says how often the skill is ready, damage is left ungraded and `overall_score` and `grade` are null: say why.
     Sustain covers the selected skill only. Use `estimate_rotation_cost` for the whole rotation.
     """
     try:
@@ -1758,9 +1780,11 @@ def audit_build_feel(
             "error": "invalid_combat_sim_result",
             "message": "combat_sim_result has no 'bottleneck_diagnosis'. Pass the whole simulate_combat_loop result.",
         }
-    res = get_pob_client().call("get_stats", build_id=build_id)
+    client = get_pob_client()
+    res = client.call("get_stats", build_id=build_id)
+    reachable = None if rotation_dps else _reachable(client, build_id, res["stats"])
     with _conn() as conn:
-        return feel_audit.audit_build_feel(
+        report = feel_audit.audit_build_feel(
             res["stats"],
             stage_type=stage_type,
             active_buttons=active_buttons,
@@ -1770,7 +1794,9 @@ def audit_build_feel(
             combat_sim_result=combat_sim_result,
             mandatory_uniques=mandatory_uniques,
             conn=conn,
+            reachable=reachable,
         )
+    return {**report, "reachable_damage": reachable} if reachable else report
 
 
 @mcp.tool()
@@ -2201,7 +2227,6 @@ def sync_latest_patch(
     if pull_pob2:
         try:
             steps["pob2_sync"] = {"ok": True, "branch": branch, "head": checkout_pob2(branch)}
-            rotation_cost.crossbow_shot_data.cache_clear()
         except Exception as exc:
             steps["pob2_sync"] = {"ok": False, "error": str(exc)}
 
@@ -2230,10 +2255,13 @@ def sync_latest_patch(
                 "reason": "client_not_detected" if not fresh.get("client_detected") else "snapshot_already_fresh",
             }
 
+    health.clear_data_caches()  # the item tables are read from PoB2's files, which may be others now
     info = build_index(use_existing_dump=False)
     steps["index_rebuild"] = {"ok": True, "patch_info": info}
+    health.clear_data_caches()  # and the rest from the index
     return {
-        "ok": True,
+        # False when PoB2 could not be updated: calling again does not help until the error in steps is dealt with.
+        "ok": steps.get("pob2_sync", {}).get("ok", True),
         "steps": steps,
         "patch_info": info,
     }

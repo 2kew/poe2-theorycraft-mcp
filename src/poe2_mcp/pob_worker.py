@@ -427,6 +427,8 @@ class PoB2Runtime:
             if not params.get("keep_unlinked"):
                 # Only a live refresh (or this server's own saved file of one) may keep passives PoB2 cannot link.
                 xml_text = re.sub(r"<!-- tc-keep-unlinked [\d,:;]+ -->\r?\n?", "", xml_text)
+                # This server's own note about a build it opened: a pasted file must not write one.
+                xml_text = re.sub(r"<!-- tc-quest-note .*? -->\r?\n?", "", xml_text, flags=re.S)
             build_id = params.get("build_id") or self._unused_build_id(lambda: f"build_{uuid.uuid4().hex[:8]}")
             stats = self._call("tc_load_xml", xml_text, params.get("name") or build_id)
             self.active_build_id = build_id
@@ -579,6 +581,10 @@ class PoB2Runtime:
         if action == "skill_windows":
             # Reads timings and alternate stat sets; the Lua side restores the build, and nothing is saved.
             return {"build_id": build_id, **self._call("tc_skill_windows", json.dumps(params))}
+
+        if action == "reach_facts":
+            # Reads every skill's game data and measures the named ones; the Lua side restores the build, nothing is saved.
+            return {"build_id": build_id, **self._call("tc_reach_facts", json.dumps(params))}
 
         if action == "unmapped_support_stats":
             return self._call("tc_unmapped_support_stats")
