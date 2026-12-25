@@ -864,7 +864,7 @@ local TC_ENERGY = {
 		end },
 	["Barrier Invocation"] = { stat = "barrier_invocation_gain_1_energy_per_X_energy_shield_damage_taken_when_hit", per_s = function(v, out) return _tc_num(out.EnergyShield) / v / 10 end,
 		assumes = "hits take your whole Energy Shield once every 10 seconds" },
-	["Reaper's Invocation"] = { stat = "melee_kill_invocation_gain_X_centienergy_per_monster_power_on_melee_kill", per_s = function(v) return v / 100 end,
+	["Reaper's Invocation"] = { needs_kills = true, stat = "melee_kill_invocation_gain_X_centienergy_per_monster_power_on_melee_kill", per_s = function(v) return v / 100 end,
 		assumes = "one ordinary monster dies to your melee attacks every second. A lone boss gives no Energy" },
 	["Spellslinger"] = { stat = "spellslinger_invocation_gain_X_centienergy_per_10ms_base_cast_time", per_s = function(v, out, skill)
 			return v * math.max(1, _tc_num(out.Speed) * _tc_num(skill.activeEffect.grantedEffect.castTime, 1)) end,
@@ -924,7 +924,7 @@ local function _tc_trigger_estimate(out)
 	if needed <= 0 then needed = 100 end
 	local rate = energy / needed
 	local lasting = _tc_lasting_share(out, skill, rate)
-	return { by = name, rate = rate, share = lasting or (uses > 0 and math.min(1, rate / uses)) or 0, energy_per_s = energy, needed = needed,
+	return { by = name, needs_kills = rule.needs_kills, rate = rate, share = lasting or (uses > 0 and math.min(1, rate / uses)) or 0, energy_per_s = energy, needed = needed,
 		assumption = type(rule.assumes) == "function" and rule.assumes() or rule.assumes }
 end
 
@@ -2250,6 +2250,14 @@ local function _tc_find_minion(name, prefer)
 	if ids[1] then return ids[1], build.data.spectres[ids[1]].name end
 end
 
+-- The cooldown a minion's skill has in the game data. Without one, PoB2 repeats the skill as fast as the minion attacks or casts.
+function _tc_minion_cooldown(act)
+	local effect = act and act.activeEffect
+	local levels = effect and effect.grantedEffect.levels or {}
+	local seconds = _tc_num((levels[effect and effect.level or 1] or levels[1] or {}).cooldown)
+	return seconds > 0 and seconds or nil
+end
+
 -- Measure the minion skills of one skill group: of its own minion, or with `kind` of every monster a player can bind for a companion
 -- or spectre. Nothing is kept. args: group_index, kind, name (only monsters called that), all_skills.
 function tc_minion_options(payload_json)
@@ -2308,7 +2316,8 @@ function tc_minion_options(payload_json)
 			row.name = row.name or (active and active.minionData and active.minionData.name) or nil
 			row.spirit = _tc_num(out.Spirit)
 			table.insert(row.skills, { index = i, id = ge and ge.id, name = ge and ge.name, dps = _tc_num(out.Minion and out.Minion.CombinedDPS),
-				speed = _tc_num(out.Minion and out.Minion.Speed), triggered = used and used.skillTypes[SkillType.Triggered] or nil })
+				speed = _tc_num(out.Minion and out.Minion.Speed), triggered = used and used.skillTypes[SkillType.Triggered] or nil,
+				cooldown = _tc_minion_cooldown(used), cast_time = ge and tonumber(ge.castTime) })
 			i = i + 1
 		end
 		table.insert(rows, row)
@@ -3795,7 +3804,8 @@ end
 -- Everything reachable_damage.py needs about the build's skills. `facts` lists every enabled skill with its game stats
 -- (each stat set at the gem's own level and quality), cooldown, stored uses, cast time, types and supports; that part
 -- costs no calculation. `lines` are the passive and item lines about gaining charges. `measure` = {{group, skill, stat_set,
--- stages}, ...} (stages may be left out), or "main" for every stat set of the main skill, is one calculation per row plus
+-- stages, changed}, ...} (the last two may be left out or false; `changed` is a config input to set for that row only, or
+-- {minion_skill = n} for another skill of the minion), or "main" for every stat set of the main skill, is one calculation per row plus
 -- one to put the build back. Nothing in the build changes.
 function tc_reach_facts(payload_json)
 	local args = dkjson.decode(payload_json or "{}") or {}
@@ -3845,6 +3855,12 @@ function tc_reach_facts(payload_json)
 			if ok and tonumber(value) then cooldown = tonumber(value) end
 		end
 		local src = ae.srcInstance
+		local minion_skills = act.minion and act.minion.activeSkillList and {} or nil
+		for i, own in ipairs(minion_skills and act.minion.activeSkillList or {}) do
+			local oge = own.activeEffect.grantedEffect
+			minion_skills[i] = { index = i, id = oge.id, name = oge.name, cooldown = _tc_minion_cooldown(own), cast_time = tonumber(oge.castTime), triggered = own.skillTypes[SkillType.Triggered] or nil }
+		end
+		local revives = mods and mods:Flag(cfg, "RevivingMinion")
 		return {
 			group = gi, skill = k, name = _tc_skill_display_name(act), base_name = ge.name, id = ge.id, types = types, sets = sets,
 			supports = supports, stat_set = tonumber(ae.statSet and ae.statSet.index) or 1, level = tonumber(ae.level),
@@ -3856,6 +3872,9 @@ function tc_reach_facts(payload_json)
 			in_full_dps = grp.includeInFullDPS == true, source = grp.source, count = src and src.count or nil,
 			stages = src and src.skillStageCount or nil, weapon_set = not build.skillsTab:IsSocketGroupInAllWeaponSets(grp) and build.skillsTab:GetSocketGroupWeaponSet(grp) or nil,
 			minion = act.minion and act.minion.minionData and act.minion.minionData.name or nil,
+			minion_skills = minion_skills, minion_skill = minion_skills and (tonumber(src and src.skillMinionSkill) or 1) or nil,
+			revive_s = revives and (_tc_num(mods:Override(cfg, "BaseReviveTime") or (act.skillTypes[SkillType.CreatesCompanion] and data.misc.CompanionRevivalTimeBase or data.misc.MinionRevivalTimeBase))
+				/ math.max(0.01, calcLib.mod(mods, cfg, "MinionRevivalSpeed"))) or nil,
 			-- which charge it gives is only in its text
 			charge_text = (act.skillTypes or ge.skillTypes or {})[SkillType.GeneratesCharges] and ge.description or nil,
 		}
@@ -3875,7 +3894,7 @@ function tc_reach_facts(payload_json)
 	local function keep(line)
 		line = tostring(line or "")
 		if (line:lower():find("gain") and (line:find("Power Charge") or line:find("Frenzy Charge") or line:find("Endurance Charge") or line:find("Flask Charges")))
-			or line:lower():find("charges per second") or line:find("Infusion Remnants instead") then table.insert(lines, line) end
+			or line:lower():find("charges per second") or line:find("Infusion Remnants instead") or line:find("Totems only use Skills when") or line:find("have two Companions") then table.insert(lines, line) end
 	end
 	-- Only the lines of the chosen variant, with their rolled value: "(1-2) charges per Second" at 0.5 is 1.5.
 	local function keepMod(item, mod)
@@ -3923,10 +3942,11 @@ function tc_reach_facts(payload_json)
 
 	-- A skill of the other weapon set makes PoB2 show that set, and a main skill allowed in both would then stay in it.
 	local item_set = build.itemsTab and build.itemsTab.activeItemSet or {}
-	local saved = { main = build.mainSocketGroup, groups = {}, gems = {}, weapon_set = item_set.weaponSet }
+	local saved = { main = build.mainSocketGroup, groups = {}, gems = {}, weapon_set = item_set.weaponSet, minion = {} }
 	for i, grp in ipairs(groups) do
 		saved.groups[i] = grp.mainActiveSkill or false
 		for _, gem in ipairs(grp.gemList or {}) do
+			saved.minion[gem] = { gem.skillMinionSkill, gem.skillMinionSkillCalcs }
 			-- Measure on copies and put the very same tables back: nil stays nil (an empty table is saved as statSetIndex="nil"),
 			-- and a copied table would be written out in another order.
 			table.insert(saved.gems, { gem = gem, statSet = gem.statSet, statSetCalcs = gem.statSetCalcs,
@@ -3944,6 +3964,12 @@ function tc_reach_facts(payload_json)
 		targets = args.measure
 	end
 	local rows = {}
+	local function put_config_back()
+		if not saved.config then return end
+		for name, old in pairs(saved.config) do build.configTab.input[name] = old[1] end
+		saved.config = nil
+		build.configTab:BuildModList()
+	end
 	local function measure()
 		for _, s in ipairs(saved.gems) do
 			s.gem.statSet = s.statSet and copyTable(s.statSet, true)
@@ -3968,13 +3994,32 @@ function tc_reach_facts(payload_json)
 					src.skillStageCount = t[4]
 					src.skillStageCountCalcs = t[4]
 				end
+				local other = type(t[5]) == "table" and t[5] or {}
+				if src and other.minion_skill then
+					src.skillMinionSkill, src.skillMinionSkillCalcs = other.minion_skill, other.minion_skill
+				elseif next(other) then
+					saved.config = {}
+					for name, value in pairs(other) do
+						saved.config[name] = { build.configTab.input[name] }
+						build.configTab.input[name] = value
+					end
+					build.configTab:BuildModList()
+				end
 				_tc_flush()
 				local out = build.calcsTab.mainOutput or {}
 				local menv = build.calcsTab.mainEnv
 				local skill = menv and menv.player.mainSkill
 				local got = tonumber(skill and skill.activeEffect.statSet and skill.activeEffect.statSet.index) or 1
 				local later = _tc_sustained_output()
+				local rated = _tc_trigger_estimate(later)
+				local env_ = build.calcsTab.mainEnv
+				local dodge = skill and tostring(skill.infoMessage or ""):find("Cast on Dodge") and _tc_num(calcLib.val(env_.modDB, "DodgeRollTime", { skillCond = { DodgeRolledRecently = true } }))
+					/ math.sqrt(math.max(0.01, calcLib.mod(env_.modDB, { skillCond = { DodgeRolledRecently = true } }, "DodgeRollSpeed") * _tc_num(out.MovementSpeedMod, 1))) / _tc_num(out.ActionSpeedMod, 1) or nil
+				put_config_back()
+				if src then src.skillMinionSkill, src.skillMinionSkillCalcs = saved.minion[src] and saved.minion[src][1], saved.minion[src] and saved.minion[src][2] end
 				table.insert(rows, {
+					changed = t[5] or nil, roll_time = dodge, trigger_estimated = rated and true or nil, trigger_by = rated and rated.by or nil, trigger_assumes = rated and rated.assumption or nil, trigger_needs_kills = rated and rated.needs_kills or nil,
+					life = _tc_num(out.LifeUnreserved, _tc_num(out.Life)), life_regen = _tc_num(out.LifeRegenRecovery), minion_speed = out.Minion and _tc_num(out.Minion.Speed) or nil,
 					group = t[1], skill = t[2], stat_set = t[3] or got, name = skill and _tc_skill_display_name(skill) or "", id = ge.id,
 					matches = skill ~= nil and skill.activeEffect.grantedEffect.id == ge.id and (not t[3] or got == t[3]),
 					combined_dps = _tc_combined_dps(later), total_dps = _tc_num(later.TotalDPS), average_damage = _tc_num(later.AverageDamage),
@@ -3992,7 +4037,7 @@ function tc_reach_facts(payload_json)
 					shock_chance = _tc_hand_stat(out, "ShockChanceOnHit") * (1 - _tc_num(out.CritChance) / 100) + _tc_hand_stat(out, "ShockChanceOnCrit") * _tc_num(out.CritChance) / 100, freeze_buildup = _tc_num(out.FreezeBuildupAvg), stun_buildup = _tc_num(out.HeavyStunBuildupAvg),
 					stages = t[4], shock_now = _tc_num(out.CurrentShock), shock_max = tonumber(out.MaximumShock), shock_mod = tonumber(out.ShockEffectMod),
 					hit_chance = _tc_num(out.HitChance), crit_chance = _tc_num(out.CritChance), perfect_timing = tonumber(out.PerfectTiming),
-					trigger_rate = tonumber(out.SkillTriggerRate), trigger_source = tonumber(out.SkillTriggerRate) and skill and tostring(skill.infoMessage or ""):match("'s Trigger: (.+)$") or nil, totem_limit = tonumber(out.ActiveTotemLimit), shows_average = _tc_shows_average(),
+					trigger_rate = rated and rated.rate or tonumber(out.SkillTriggerRate), trigger_source = tonumber(out.SkillTriggerRate) and skill and tostring(skill.infoMessage or ""):match("'s Trigger: (.+)$") or nil, totem_limit = tonumber(out.ActiveTotemLimit), shows_average = _tc_shows_average(),
 					mana_cost = _tc_num(out.ManaCost), radius_m = _tc_num(out.AreaOfEffectRadiusMetres), action_speed = _tc_num(out.ActionSpeedMod, 1),
 					phys_share = (function()
 						local h = later.MainHand or later
@@ -4010,7 +4055,9 @@ function tc_reach_facts(payload_json)
 		build.mainSocketGroup = saved.main
 		item_set.weaponSet = saved.weapon_set
 		for i, grp in ipairs(groups) do grp.mainActiveSkill = saved.groups[i] or nil end
+		put_config_back()
 		for _, s in ipairs(saved.gems) do
+			s.gem.skillMinionSkill, s.gem.skillMinionSkillCalcs = saved.minion[s.gem][1], saved.minion[s.gem][2]
 			s.gem.statSet = s.statSet
 			s.gem.statSetCalcs = s.statSetCalcs
 			s.gem.skillStageCount = s.stages or nil

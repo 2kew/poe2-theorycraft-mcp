@@ -768,6 +768,128 @@ def test_a_skill_that_hardly_shocks_is_treated_like_one_that_never_does():
 
 
 # -- live PoB2 -------------------------------------------------------------------------------------------------------
+def split(result):
+    return {e["skill"]: e["dps"] for e in result["by_skill"]}
+
+
+def test_the_named_skill_stands_apart_from_what_the_rest_of_the_build_deals():
+    stats = {"living_bomb_base_number_of_bombs_allowed": 1, "living_bomb_damage_threshold_%_of_ailment_threshold": 200, "base_skill_effect_duration": 15_000}
+    got = solve([fact("Living Bomb", ["Spell", "Damage"], stats, main=True), FILLER], [row(60_000, 2, name="Living Bomb"), {**FILLER_ROW, "combined_dps": 4000}])
+    # What sets the bomb off sets its pace; it does not get credit for the bomb's damage, nor the bomb for the filler's.
+    assert split(got) == {"Living Bomb": pytest.approx(30_000 / 5.5, abs=0.1), "Mace Strike": pytest.approx(4000 * 5 / 5.5, abs=0.1)}
+    assert got["named_skill"] == "Living Bomb" and got["named_skill_dps"] == split(got)["Living Bomb"]
+    assert sum(split(got).values()) == pytest.approx(got["reachable_boss_dps"], abs=0.2)
+    low, high = got["named_skill_range"]
+    assert low <= got["named_skill_dps"] <= high
+
+
+def test_a_bomb_is_not_a_filler_to_cast_without_a_pause():
+    bomb = fact("Living Bomb", ["Spell", "Damage"], {"living_bomb_base_number_of_bombs_allowed": 1, "living_bomb_damage_threshold_%_of_ailment_threshold": 200}, group=2, cast_time=0.5)
+    flame = fact("Incinerate", ["Spell", "Damage"], {"flame_blast_fuel_gained_ms_per_mana_spent": 1}, main=True)
+    got = solve([flame, bomb], [row(10_000, 2, name="Incinerate"), row(100_000, 2, group=2, name="Living Bomb")])
+    assert split(got).get("Living Bomb", 0) < 50_000 / 2  # 20,000 damage at 10,000 DPS + 0.5 s: one bomb of 50,000 per 2.5 s at most
+
+
+def _demon(life, regen=0):
+    form = fact("Demon Form", ["Buff"], {"demon_form_life_loss_per_minute_per_stack": 600, "demon_form_spell_damage_+%_final_per_stack": 10}, group=3, cooldown=15, cast_time=0)
+    fire = fact("Fireball", ["Spell", "Damage"], main=True)
+    human = row(10_000, 2, name="Fireball", changed={"inDemonForm": False}, life=life, life_regen=regen)
+    return solve([fire, form], [row(20_000, 2, name="Fireball"), human])
+
+
+def test_a_form_that_burns_life_is_not_always_on():
+    got = _demon(551)
+    # 10 Life a second for each Demonflame: 10 + 20 + ... + 100 = 550 Life last 10 s. Damage ramps from 110% to 200%, so 155 / 200 of what PoB2 shows.
+    up = 10 / 25
+    assert got["named_skill_dps"] == pytest.approx(20_000 * (up * 1.55 / 2 + (1 - up) * 0.5), abs=0.1)
+    assert "runs out" in limit(got, "Demon Form")["factor"]
+    assert _demon(551, regen=1000)["named_skill_dps"] == 20_000  # regeneration that outpaces the loss keeps it on
+
+
+def test_a_mark_that_needs_critical_hits_gives_charges_only_as_often_as_they_come():
+    mark = fact("Sniper's Mark", ["Mark"], {"base_skill_effect_duration": 8000}, group=3, cooldown=6, cast_time=0.5)
+    strike = fact("Eviscerate", ["Attack", "Damage"], {"active_skill_requires_X_frenzy_charges": 3}, main=True)
+    def rate(crit):
+        got = solve([strike, FILLER, mark], [row(50_000, 1, name="Eviscerate", crit_chance=crit), {**FILLER_ROW, "crit_chance": crit}])
+        return got["named_skill_dps"]
+    assert 0 < rate(5) < rate(50)
+    assert rate(100) <= 50_000 / (3 * 6) * 1.01  # never faster than one Mark per cooldown
+
+
+def test_a_recast_grows_one_shard_that_lands_once():
+    shard = fact("Shard of Winter", ["Spell", "Damage"], {"winter_fusillade_maximum_number_of_stages": 10, "base_skill_effect_duration": 1500}, main=True)
+    got = solve([shard], [row(12_000, 5, name="Shard of Winter", duration=1.5)])
+    assert got["named_skill_dps"] == pytest.approx(2400 / 1.7, abs=0.1)  # 0.2 s cast + 1.5 s until it launches
+
+
+@pytest.mark.parametrize("skill, known", [
+    ({"id": "MeleeAtAnimationSpeed", "name": "Basic Attack", "cast_time": 1}, True),
+    ({"id": "SlamOnCooldown", "name": "Slam", "cast_time": 1, "cooldown": 8}, True),
+    ({"id": "GSSonicImpact", "name": "Sonic Projectile", "cast_time": 2}, False),
+    ({"id": "BeastSlam", "name": "Pillar Slam", "cast_time": 1}, False),
+    ({"id": "FireBolt", "name": "Fire Bolt", "cast_time": 1.4}, True),
+])
+def test_how_often_a_monster_uses_a_skill_is_known_only_from_the_data(skill, known):
+    assert rd.rate_known(skill, [{"id": "MeleeAtAnimationSpeed", "name": "Basic Attack", "cast_time": 1}, skill]) is known
+
+
+def _minion_build(name, main_stats, minion_dps, rest, *others, rows=(), **extra):
+    facts = [fact(name, ["Minion"], main_stats, main=True, minion=name, count=1, **extra), *others]
+    data = {"facts": facts, "rows": [row(minion_dps, 1, name=name, minion_dps=minion_dps, **({"minion_speed": 2.0})), *rows], "lines": [], "enemy": {"boss": "Pinnacle"}, "charges": {}}
+    breakdown = [{"name": "Skeletal Sniper", "dps": rest, "count": 1}] if rest else []
+    return rd.model(data, {"offense": {"combined_dps": minion_dps + rest, "main_skill_name": name, "full_dps": rest, "full_dps_breakdown": breakdown, "minion": {"dps_each": minion_dps, "count": 1}}})
+
+
+def test_a_monster_skill_without_a_known_rate_is_a_range_from_its_basic_attack():
+    every = [{"index": 1, "id": "MeleeAtAnimationSpeed", "name": "Basic Attack", "cast_time": 1}, {"index": 2, "id": "GSBoom", "name": "Boom", "cast_time": 1}]
+    basic = row(4000, 1, name="Spectre: Owl", minion_dps=4000, changed={"minion_skill": 1})
+    got = _minion_build("Spectre: Owl", {}, 10_000, 0, rows=[basic], minion_skills=every, minion_skill=2)
+    assert got["named_skill_dps"] == pytest.approx(4000 * 0.85) and got["named_skill_range"][1] == pytest.approx(10_000, rel=0.2)
+    assert "no known rate" in limit(got, "Boom")["factor"]
+
+
+def test_a_djinn_strikes_only_when_the_player_uses_a_damaging_skill():
+    stats = {"active_skill_tracks_number_of_damaging_skills_recently_for_minions": 1}
+    idle = _minion_build("Ruzhan", stats, 8000, 5000)
+    assert idle["named_skill_dps"] == 0 and "damaging Skill" in idle["needs"] and idle["reachable_boss_dps"] > 0
+    fed = _minion_build("Ruzhan", stats, 8000, 0, FILLER, rows=[FILLER_ROW])
+    assert fed["named_skill_dps"] == pytest.approx(8000 * 0.85) and split(fed)["Mace Strike"] == 1000
+
+
+def test_totems_that_wait_for_your_shots_need_a_projectile_attack():
+    line = "Totems only use Skills when you fire an Attack Projectile"
+    totem = fact("Ballista Bolt", ["Attack", "Damage", "Projectile", "SummonsTotem"], main=True)
+    alone = solve([totem, FILLER], [row(3000, 2, name="Ballista Bolt", totem_limit=1), FILLER_ROW], lines=[line])
+    assert alone["named_skill_dps"] == 0 and "Projectile" in alone["needs"]
+    shot = fact("Crossbow Shot", ["Attack", "Damage", "Projectile"], group=2)
+    fed = solve([totem, shot], [row(3000, 2, name="Ballista Bolt", totem_limit=1), row(5000, 1, group=2, name="Crossbow Shot")], lines=[line])
+    assert 0 < fed["named_skill_dps"] <= 1500  # one shot a second lets half of the totem's two attacks a second happen
+
+
+def test_dodging_fills_a_trigger_only_while_rolling():
+    storm = fact("Comet", ["Spell", "Damage"], main=True, triggered=True)
+    gem = fact("Cast on Dodge", ["Meta", "Triggers", "GeneratesEnergy"], skill=2)
+    got = solve([storm, gem], [row(10_000, 0.2, name="Comet", trigger_rate=0.2, roll_time=0.5)])
+    assert got["named_skill_dps"] == pytest.approx(10_000 * 0.2 * 0.5) and got["confidence"] == "estimated"
+
+
+def test_a_trigger_pob2_does_not_rate_is_an_estimate_and_never_the_unlimited_number():
+    slam = fact("Furious Slam", ["Attack", "Damage"], main=True, triggered=True)
+    base = dict(name="Furious Slam", trigger_estimated=True, trigger_by="Feral Invocation", trigger_assumes="every hit gives Energy")
+    got = solve([slam, FILLER], [row(500, 0.05, trigger_rate=0.05, **base), FILLER_ROW])
+    assert got["named_skill_dps"] == pytest.approx(500 * 0.9) and got["confidence"] == "estimated" and "press it" in got["loop"]
+    dead = solve([slam, FILLER], [row(500, 0.05, trigger_rate=0.05, trigger_needs_kills=True, **base), FILLER_ROW])
+    assert dead["named_skill_dps"] == 0 and dead["needs"] == "kills"
+
+
+def test_the_feel_check_grades_the_named_skill_and_shows_the_whole_build_next_to_it():
+    reachable = {"named_skill_dps": 4000.0, "named_skill_range": [3000, 5000], "reachable_boss_dps": 90_000.0, "confidence": "estimated", "loop": "Keep casting.",
+                 "by_skill": [{"skill": "Raging Spirits", "dps": 4000.0}, {"skill": "Ember Fusillade", "dps": 86_000.0}]}
+    stats = {"character": {"level": 60}, "offense": {"combined_dps": 129_000, "main_skill_name": "Raging Spirits"}, "defense": {}}
+    dps = feel_audit.audit_build_feel(stats, stage_type="endgame", reachable=reachable)["dps"]
+    assert dps["graded_value"] == 4000 and dps["whole_build"]["dps"] == 90_000 and "Ember Fusillade 86,000" in dps["note"]
+
+
 @pytest.fixture(scope="module")
 def pob():
     client = PoB2Client()
