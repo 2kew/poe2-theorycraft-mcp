@@ -136,12 +136,12 @@ def test_live_essence_drain_lich_windows() -> None:
         res = sw.measure_window(client, bid, stats)
         timings = {(t["skill"], t["stat_set"]): t for t in res["timings"]}
         assert timings[("Essence Drain", "Damage over Time")]["duration"] == pytest.approx(6.534, abs=1e-3)
-        assert timings[("Essence Drain", "Projectile")]["action_time"] == pytest.approx(0.462, abs=1e-3)
+        assert timings[("Essence Drain", "Projectile")]["action_time"] == pytest.approx(0.449, abs=1e-3)  # PoB2 0.28.1: Potent Incantation no longer slows casting
         assert timings[("Despair", "Despair")]["curse_delay"] == pytest.approx(1.518, abs=1e-3)
-        assert timings[("Despair", "Despair")]["action_time"] == pytest.approx(0.343, abs=1e-3)
+        assert timings[("Despair", "Despair")]["action_time"] == pytest.approx(0.335, abs=1e-3)
         by = {r["rotation"]: r for r in res["rotations"]}
-        assert by["Despair kept up + Essence Drain"]["dot_dps"] == pytest.approx(8736, abs=2)
-        assert by["Essence Drain only, no curse"]["dps"] == pytest.approx(9950, abs=10)
+        assert by["Despair kept up + Essence Drain"]["dot_dps"] == pytest.approx(8861.5, abs=2)  # and a passive that weakens cursed enemies now counts
+        assert by["Essence Drain only, no curse"]["dps"] == pytest.approx(9860, abs=10)
         assert res["best"] == "Despair kept up + Essence Drain"
         # The build itself is untouched: same shown set and headline, and the copy is gone.
         after = client.call("get_stats", build_id=bid)["stats"]["offense"]
