@@ -1548,7 +1548,11 @@ def draft_stage(
         skill_sources.more_copies(client, build_id, _index_of(client, build_id, skill["name"]), skill, supports, level, spirit_limit)
     minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage, spirit_limit, buttons) if skill.get("minion") else []
     pressed = len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"]))
-    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded, spirit_limit, limits)
+    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded, spirit_limit, limits, price)
+    if new := skill.pop("new_weapon", None):  # the partner only works with this one
+        weapon = new["base"] if new["slot"] == "Weapon 1" else weapon
+        gear["equipped"][:] = [*new["equipped"], *(e for e in gear["equipped"] if e["slot"] != new["slot"])]
+        _keep_supports(client, build_id, skill, supports, level)
     if thrown:
         sides += partners.refill_buff(client, conn, build_id, skill, level, lambda name: excluded_skill(name, limits, conn), spirit_limit)
     auras, fitting = _add_auras(client, conn, build_id, level, stage, wielder["weapon_types"], spirit_limit, limits)

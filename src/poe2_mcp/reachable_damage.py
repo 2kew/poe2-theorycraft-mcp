@@ -81,6 +81,7 @@ SHOCK_PERCENT = 20.0  # BaseShockMagnitude
 STUN_AFTER = (500.0, 16.5)  # HeavyStunThresholdModifier %, HeavyStunModifierDuration s
 FREEZE_AFTER = (500.0, 14.0)  # FreezeThresholdModifier %, FreezeModifierDuration s
 FREEZE_USES = 3  # keyword Freeze: consumed "2 additional times from Unique enemies"
+LONG_COOLDOWN = 1.5  # seconds from which another skill is used in between
 UNIQUE_POWER = 20  # keyword Monster Power
 PRIMED_UNIQUE = 0.7  # keyword Primed for Stun: "Unique at 70%"
 IMPALE_SHARE = 0.3  # keyword Impale
@@ -1664,6 +1665,13 @@ def _normal(c: _Case) -> bool:
         c.note("boost", "time left for another skill", spare, f"only one storm at a time, it lasts {life:.0f} s", f"{c.fill_name}: {c.fill_dps:,.0f} x {spare:.2f}")
         others.append(f"{c.fill_name} while the storm lasts")
     limit = _num(row.get("totem_limit"))
+    # A skill with a long cooldown leaves most of the time to another one.
+    wait, use = _num(c.main.get("cooldown")), min(_num(c.main.get("cast_time")) or 0.5, 1.0)
+    if wait >= LONG_COOLDOWN and not limit and not c.optional and not single and (spare := 1 - (c.rate or uses) * use) > 0.5:
+        total += c.fill_dps * spare
+        c.note("boost" if c.fill else "limit", "waits for its cooldown", spare, f"{c.name} has a cooldown of {wait:.1f} s",
+               f"{c.fill_name}: {c.fill_dps:,.0f} x {spare:.2f} of the time" if c.fill else "no other skill of this build deals damage in the meantime")
+        others.append(f"use it whenever it is ready and {c.meanwhile()} in between")
     paid = any("requires_X" in k for f in c.data.get("facts") or [] if f["group"] == c.main.get("group") for k in _set_stats(f))
     if limit and not paid and c.types & {"SummonsTotem", "UsedByTotem"}:
         up = c.guess("totem_uptime")
@@ -1682,7 +1690,8 @@ def _normal(c: _Case) -> bool:
         shown, total = total, total * limit * up + c.fill_dps
         c.note("boost", "totems and your own attack", limit * up, f"PoB2 shows one totem; {limit:g} can stand at once" + (f" while you keep attacking with {c.fill_name}" if c.fill else ""), f"{shown:,.0f} x {limit:g} x {up:.2f} + {c.fill_dps:,.0f}")
     c.dps = total
-    c.loop = f"{c.name} back to back" + (": " + ", ".join(dict.fromkeys(others)) if others else "") + "."
+    ready = [o for o in others if o.startswith("use it whenever")]
+    c.loop = f"{c.name}: {', '.join(dict.fromkeys(others))}." if ready else f"{c.name} back to back" + (": " + ", ".join(dict.fromkeys(others)) if others else "") + "."
     if c.needs and not c.loop.startswith(c.needs):
         c.loop = f"{c.name} needs {c.needs}, and this build has none." + (f" Use {c.fill_name}." if c.fill else "")
     return True

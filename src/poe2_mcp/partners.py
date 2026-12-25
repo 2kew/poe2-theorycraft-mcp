@@ -27,6 +27,7 @@ _MISSING: tuple[tuple[str, str, frozenset[str]], ...] = (
     (r"Attack of your own that fires a Projectile", "shots", frozenset({"attack", "projectile"})),
     (r"Fire Spell you cast yourself", "calls", frozenset({"fire", "spell"})),
     (r"from another attack|from strikes with other", "builder", frozenset({"attack", "melee"})),
+    (r"^another skill while", "filler", frozenset()),
 )
 _SHIELDS = {"Shield", "Buckler", "Targe", "Crest Shield", "Tower Shield"}
 _FUEL = 10  # Skeletons kept as corpses for a boss
@@ -113,6 +114,8 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
         return f"The totems of this build only use {main} when you fire an Attack Projectile yourself.", f"Keep firing it at the pack: each shot makes the totems use {main}.", f"Keep firing it at the boss: the totems only use {main} while you do."
     if kind == "calls":
         return f"{main} only come when you cast a Fire Spell.", f"Cast it on every pack; each cast calls {main}.", f"Keep casting it: {main} vanish after a few seconds."
+    if kind == "filler":
+        return f"{main} has a cooldown, so another skill has to deal damage while it comes back.", f"Use it between two uses of {main}.", f"Use it all the time, and {main} whenever it is ready."
     if kind == "builder":
         return f"{main} needs {need['what']}.", f"Use it until {main} is ready.", f"Use it until {main} is ready, then {main}, then start again."
     if kind == "whirlwind":
@@ -147,8 +150,36 @@ def _damaging(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[
     return [{"name": r["skill"], "grade": 0, "text": "", "damage": True} for r in rows]
 
 
+def brings_parry(conn: sqlite3.Connection, stats: dict[str, Any], held: set[str], level: int) -> tuple[str, str] | None:
+    """(slot, base) of the weapon or buckler that gives this character Parry without changing its kind of weapon. None when it has
+    Parry already, wears a unique there, or nothing fits its attributes."""
+    from poe2_mcp import discovery_concepts
+
+    if any(g.get("name") == "Parry" for group in stats.get("skills") or [] for g in group.get("gems") or []):
+        return None
+    two = held & discovery_concepts._TWO_HAND
+    slot, kinds = ("Weapon 1", sorted(two)) if two else ("Weapon 2", ["Buckler"])
+    if not held or str(((stats.get("equipment") or {}).get(slot) or {}).get("rarity")).upper() == "UNIQUE":
+        return None
+    have = {a: float((stats.get("attributes") or {}).get(a) or 0) for a in ("str", "dex", "int")}
+    rows = conn.execute(
+        f"SELECT name, req_str, req_dex, req_int FROM bases WHERE item_class IN ({','.join('?' * len(kinds))}) AND req_level <= ? AND implicit LIKE '%Grants Skill: Parry%' "
+        "AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name", (*kinds, max(level, 1))).fetchall()
+    return next(((slot, r["name"]) for r in rows if all((r[f"req_{a}"] or 0) <= have[a] for a in have)), None)
+
+
+def _wear(client: Any, conn: sqlite3.Connection, build_id: str, brings: tuple[str, str], price: str, stage: str, level: int) -> list[dict[str, Any]]:
+    from poe2_mcp import gearing
+
+    slot, base = brings
+    if slot == "Weapon 1":
+        return gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=[slot], weapon_base=base, replace=True, stage=stage)["equipped"]
+    client.call("equip_item", build_id=build_id, slot_name=slot, raw_text=gearing._plain(conn, slot, base, level))
+    return gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=[slot], replace=True, stage=stage)["equipped"]
+
+
 def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, stage: str, blocked: Any, room: bool,
-        excluded: frozenset[str], spirit_limit: float | None = None, limits: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        excluded: frozenset[str], spirit_limit: float | None = None, limits: dict[str, Any] | None = None, price: str = "medium") -> list[dict[str, Any]]:
     """Put the partner in the finished build, as entries like the ones for buffs. A need nothing can meet is said in the skill's notes."""
     from poe2_mcp import drafting
 
@@ -162,6 +193,8 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     need = (need_of(row) if row and not comes_along else None) or _missing(reach)
     if not need and any(x["factor"] == "totems wait for your shots" for x in reach.get("limits") or []) and set(reach.get("split") or {}) & default_attacks(stats):
         need = _missing({"needs": "an Attack of your own that fires a Projectile"})  # so far only the weapon's plain shot does it
+    if not need and any(x["factor"] == "waits for its cooldown" for x in reach.get("limits") or []):
+        need = _missing({"needs": f"another skill while {main} is on cooldown"})
     if not need:
         return []
     notes = skill.setdefault("notes", [])
@@ -176,7 +209,12 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
                [c for c in candidates(conn, row, need, level, held, blocked) if c["name"] != skill.get("payload")])
     if options and options[0].get("damage") and "tags" not in need:
         options = _strongest(client, build_id, options, level)
-    options = _on_a_boss(client, build_id, skill, options[:_TRIED], level, spirit_limit)
+    most = (limits or {}).get("max_buttons")
+    if not (skill.get("weapon_base") or skill.get("fixed_weapon") or skill.get("copies_weapon")) and (most is None or len(drafting.stats_buttons(stats)) + 2 <= most):
+        for o in options:
+            if "Parried" in o["text"] and (brings := brings_parry(conn, stats, held, level)):
+                o["brings"] = brings
+    options = _on_a_boss(client, build_id, skill, options[:_TRIED], level, spirit_limit, lambda work, brings: _wear(client, conn, work, brings, price, stage, level))
     if not options:
         notes.append(f"{main} needs {need['what']}, and no skill gem for this weapon and level supplies it. Get it from a passive, an item or another weapon, or choose another main skill.")
         return []
@@ -195,7 +233,12 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
         return {"supports": supports, "role": "Partner", "skill": one["name"], "gem_level": one["level"], "spirit": round(one["spirit"]), "damage_pct": 0.0, "toughness_pct": 0.0, "note": why}
 
     why, packs, boss = _how(main, need, best["name"], best)
-    skill["partner"] = {"skill": best["name"], "why": why, "packs": packs, "boss": boss, "first": need["kind"] not in ("limited", "detonate"),
+    if brings := best.get("brings"):
+        skill["new_weapon"] = {"slot": brings[0], "base": brings[1], "equipped": _wear(client, conn, build_id, brings, price, stage, level)}
+        why += f" {brings[1]} was chosen because it brings Parry."
+    if "Parried" in best["text"] and (brings or any(g.get("name") == "Parry" for group in stats["skills"] for g in group.get("gems") or [])):
+        boss = f"Hold Parry as the boss strikes. The moment you have parried a hit, use {best['name']} for {best['charge']} Charges, then {main}."
+    skill["partner"] = {"skill": best["name"], "why": why, "packs": packs, "boss": boss, "first": need["kind"] not in ("limited", "detonate", "filler"),
                         "damage": bool(best.get("damage"))}
     if need["kind"] == "detonate":
         skill.setdefault("assumptions", []).append(f"Every {main} goes off as fast as it is cast. In a fight only one at a time does, after {best['name']} has dealt enough damage: see boss_damage")
@@ -217,7 +260,7 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     return out
 
 
-def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[dict[str, Any]], level: int, spirit_limit: float | None) -> list[dict[str, Any]]:
+def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[dict[str, Any]], level: int, spirit_limit: float | None, wear: Any = None) -> list[dict[str, Any]]:
     """The options with what the main skill (`named`) and the whole build deal to a lone boss next to each, the one to take first.
     A source the game data gives no rate for counts as nothing: its low end is 0. One that works in packs comes next."""
     from poe2_mcp import drafting
@@ -225,7 +268,12 @@ def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[
     work, out = client.call("clone_build", source_build_id=build_id)["build_id"], []
     try:
         index = None
-        for o in options:
+        for o in sorted(options, key=lambda o: bool(o.get("brings"))):  # those that change the weapon last: the copy keeps it
+            if o.get("brings"):
+                if index:
+                    client.call("remove_skill_group", build_id=work, group_index=index)
+                index = None
+                wear(work, o["brings"])
             gem_level = drafting._level_within_attributes(client, build_id, o["name"], level)
             if gem_level is None:
                 continue

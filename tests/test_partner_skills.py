@@ -147,10 +147,22 @@ def test_charges_from_a_corpse_are_not_promised_on_a_lone_boss(conn):
 
 @pytest.mark.parametrize(("needs", "kind"), [
     ("Power or Endurance Charges", "charges"), ("a damaging Skill you use yourself", "strikes"), ("an Attack of your own that fires a Projectile", "shots"),
-    ("a Fire Spell you cast yourself", "calls"), ("8 Combo from another attack", "builder"), ("kills", None),
+    ("a Fire Spell you cast yourself", "calls"), ("8 Combo from another attack", "builder"), ("another skill while Pounce is on cooldown", "filler"), ("kills", None),
 ])
 def test_what_the_finished_build_lacks_on_a_boss_names_the_partner_it_gets(needs, kind):
     assert (partners._missing({"needs": needs}) or {}).get("kind") == kind
+
+
+def test_a_charge_source_that_needs_a_parry_gets_a_weapon_that_brings_one(conn):
+    strong, bare = {"str": 200, "dex": 200, "int": 50}, {"skills": [], "equipment": {}}
+    assert partners.brings_parry(conn, {**bare, "attributes": strong}, {"Two Hand Sword"}, 88) == ("Weapon 1", "Balanced Longsword")
+    assert partners.brings_parry(conn, {**bare, "attributes": strong}, {"Two Hand Sword"}, 60) == ("Weapon 1", "Flourished Longsword")
+    assert partners.brings_parry(conn, {**bare, "attributes": strong}, {"One Hand Sword"}, 88)[0] == "Weapon 2"
+    assert partners.brings_parry(conn, {**bare, "attributes": strong}, {"Two Hand Mace"}, 88) is None
+    assert partners.brings_parry(conn, {**bare, "attributes": {}}, {"Two Hand Sword"}, 88) is None  # too weak to hold it
+    unique = {"Weapon 1": {"rarity": "UNIQUE"}}
+    assert partners.brings_parry(conn, {**bare, "attributes": strong, "equipment": unique}, {"Two Hand Sword"}, 88) is None
+    assert partners.brings_parry(conn, {"skills": [{"gems": [{"name": "Parry"}]}], "attributes": strong}, {"Two Hand Sword"}, 88) is None
 
 
 def test_a_shield_skill_is_not_offered_without_a_shield(conn):

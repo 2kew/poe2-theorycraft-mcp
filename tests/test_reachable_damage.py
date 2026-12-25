@@ -80,6 +80,15 @@ def test_one_bomb_per_enemy():
     assert got["reachable_boss_dps"] == pytest.approx(30_000 / 5.5 + 4000 * 5 / 5.5, abs=0.1)
 
 
+def test_a_long_cooldown_leaves_the_time_to_another_skill():
+    leap = fact("Pounce", ["Attack", "Damage", "Cooldown"], {}, main=True, cooldown=5.0, cast_time=1.0)
+    alone = solve([leap], [row(8000, 0.2)])
+    assert alone["reachable_boss_dps"] == 8000 and "no other skill" in limit(alone, "waits for its cooldown")["arithmetic"]
+    got = solve([leap, FILLER], [row(8000, 0.2), FILLER_ROW])
+    assert got["reachable_boss_dps"] == pytest.approx(8000 + 1000 * 0.8)  # 0.2 leaps per second of 1 s each
+    assert got["main_skill_dps"] == pytest.approx(8000) and "whenever it is ready" in got["loop"] and "back to back" not in got["loop"]
+
+
 def test_corpse_skill_needs_a_corpse_source():
     dd = fact("Detonate Dead", ["Spell", "Damage", "Area"], {"corpse_explosion_monster_life_%": 10}, main=True)
     got = solve([dd, FILLER], [row(50_000, 2), FILLER_ROW])
