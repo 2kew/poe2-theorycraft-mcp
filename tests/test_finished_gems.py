@@ -79,3 +79,15 @@ def test_two_supports_of_one_family_never_fill_the_sockets(monkeypatch):
     monkeypatch.setattr(drafting, "_set_skill", lambda *a, **k: {"skills": [], "offense": {"combined_dps": 100.0}})
     found = drafting._link(None, db.connect_db(), "b", "Kelari, the Tainted Sands", 1, 88, "endgame")
     assert found[:3] == ["Physical Mastery", "Hulking Minions", "Feeding Frenzy II"] and "Minion Mastery" not in found
+
+
+def test_a_draft_never_links_a_support_whose_life_cost_pob2_leaves_out(monkeypatch):
+    from poe2_mcp import db, optimizer
+
+    seen = []
+    monkeypatch.setattr(optimizer, "optimize_supports", lambda *a, **k: seen.append(k["exclude_supports"]) or {})
+    monkeypatch.setattr(drafting, "_set_skill", lambda *a, **k: {"skills": [], "offense": {}})
+    conn = db.connect_db()
+    drafting._link(None, conn, "b", "Essence Drain", 1, 88, "endgame")
+    takes = {r["name"] for r in conn.execute("SELECT name FROM gems WHERE gem_type = 'Support' AND is_lineage = 0 AND stats_text LIKE '%sacrifice_\\%_life_on_skill_use%' ESCAPE '\\'")}
+    assert takes - {"Sacrificial Offering"} <= seen[0]  # that one supports Offerings, used once in several seconds

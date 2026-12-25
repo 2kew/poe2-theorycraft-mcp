@@ -383,6 +383,8 @@ def _second_weapon(client: PoB2Client, conn: sqlite3.Connection, build_id: str, 
 # Ordinary guide damage assumes no flask use. A charge-consuming support can
 # inflate it for the first few attacks and leave an empty link on a long boss.
 _FLASK_SUPPORTS = frozenset({"Ambrosia I", "Ambrosia II", "Concoct I", "Concoct II"})
+# Extraction takes 10% of the Life at every use, which PoB2 does not count: three casts a second would cost 30% each second.
+_HIDDEN_COST = _FLASK_SUPPORTS | {"Extraction"}
 
 
 def _link(
@@ -398,7 +400,7 @@ def _link(
     # by keyword keeps the ones that fit the skill; `finished` measures them all, for a build that has both.
     found = optimizer.optimize_supports(
         client, conn, build_id, group_index=index, top_n=30, max_candidates=None if finished else 40 if extra else 90, full_dps=False, fill_slots=sockets, progression_profile=profile,
-        exclude_supports=_FLASK_SUPPORTS | excluded,
+        exclude_supports=_HIDDEN_COST | excluded,
     )
     supports = [r["name"] for r in found.get("recommended_added_links") or []]
     # Where PoB2 measures no gain, a support whose damage it does not count is still better than an empty socket.
@@ -512,7 +514,7 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
     options = optimizer._filter_compatible_supports(conn, [g if isinstance(g, str) else str(g["name"]) for g in link], {s.lower() for s in supports}, {s.lower() for s in kept}, True, None, tier)
     lineage, blocked = optimizer._lineage_supports(conn), optimizer.load_conditional_supports(conn)
     exact = optimizer._exact_link_sizes(conn)
-    options = [o for o in options if o not in _FLASK_SUPPORTS and not o.startswith("Lifetap") and o.lower() not in lineage and o.lower() not in blocked and o.lower() not in exact]
+    options = [o for o in options if o not in _HIDDEN_COST and not o.startswith("Lifetap") and o.lower() not in lineage and o.lower() not in blocked and o.lower() not in exact]
     rows = client.call("eval_supports", build_id=build_id, group_index=index, candidates=options, replace_index=weakest["gem_index"])["results"]
     rows = [r for r in rows if r.get("applied", True) and float(r.get("delta_life_cost") or 0) < 1]
     if not rows:

@@ -77,7 +77,7 @@ def _support_candidates(conn, skill, level, blocked=frozenset()):
     profile = profiles.campaign_state(level)[0] if level < 65 else None
     cap = optimizer.resolve_support_tier_cap(None, profile)
     pool = optimizer._filter_compatible_supports(conn, [skill], set(), set(), True, None, cap)
-    return [s for s in pool if s not in drafting._FLASK_SUPPORTS and s not in blocked and drafting._support_usable(s, level)]
+    return [s for s in pool if s not in drafting._HIDDEN_COST and s not in blocked and drafting._support_usable(s, level)]
 
 
 def _ranked(client, conn, class_name, level, limits, **kwargs):
@@ -218,7 +218,7 @@ def _snapshot(client, conn, row, class_name, ascendancy, level, concept, optimiz
     """Measure on a disposable bare character, with the same weapon class as the initial ranking.
 
     `blocked` supports (the player's no_minions / no_totems) are never linked, fitted or used as a comparison."""
-    avoid = drafting._FLASK_SUPPORTS | frozenset(blocked)
+    avoid = drafting._HIDDEN_COST | frozenset(blocked)
     skill = row["skill"]
     bases = drafting._weapon_for(conn, row["weapon"], level)
     build = client.call("create_build", class_name=class_name, ascendancy=ascendancy or None, level=level,

@@ -151,7 +151,7 @@ def test_a_guide_lists_the_item_its_main_skill_comes_from_first():
 
 def test_a_spell_gets_a_spell_to_fill_the_time_and_an_attack_an_attack(conn, monkeypatch):
     asked = []
-    monkeypatch.setattr(skill_sources, "_source_rows", lambda c, n, b, skill, *a: asked.append(skill) or [])
+    monkeypatch.setattr(skill_sources, "_source_rows", lambda c, n, b, skill, *a, **k: asked.append(skill) or [])
     for skill in ({"gem": "Cast on Dodge", "payload": "Tornado"}, {"gem": "Boneshatter"}):
         partners._damaging(None, conn, "b", skill, 88, frozenset(), {"Quarterstaff"}, {})
     assert (asked[0]["fed_by"], asked[0]["fixed_weapon"]) == ({"spell"}, "Wand")
