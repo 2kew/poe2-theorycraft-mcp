@@ -34,7 +34,6 @@ _GEM_FIELDS = ("name", "gem_id", "variant_id", "level", "quality", "count", "ena
 AREAS = ("gear", "anoint", "supports", "passives")
 # Trade league and gaps in the live import. Keep counts and set numbers only for missing equipment.
 BUILD_ORIGIN: dict[str, dict[str, Any]] = {}
-_SUPPORTS_TESTED = 90  # the most fitting ones first; all of them would take half a minute per skill
 _ANOINT_LEVEL = 65  # the oils come from endgame content
 _SUPPORTS_CHECKED = 4  # ranked support changes applied to a copy before they are offered
 # What a player's own words ask about. Only these steer the advice; anything else is answered by the measurements.
@@ -664,7 +663,7 @@ def support_upgrades(
     profile = None if level >= 65 else _campaign_profile(level)
     have = sum(1 for g in group.get("gems") or [] if g.get("support") and g.get("name"))
     found = optimizer.optimize_supports(
-        client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED,
+        client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, full_dps=False,
         max_mana_cost=max_mana_cost, support_sockets=support_review.support_sockets(level, have),
     )
     # The same damage baseline as gear and passives (every skill ticked for Full DPS together, the main one scaled by the

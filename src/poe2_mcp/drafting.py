@@ -273,8 +273,10 @@ def _link(
     """The supports that measure best, with a mana saver in the weakest place when the skill runs dry."""
     _set_skill(client, build_id, index, [skill], level)
     profile = profiles.campaign_state(level)[0] if level < 65 else None
+    # A draft is linked before it has a tree and gear, where a support's own gain says little about the finished build. The cut
+    # by keyword keeps the ones that fit the skill; on a finished build measure them all instead.
     found = optimizer.optimize_supports(
-        client, conn, build_id, group_index=index, top_n=30, max_candidates=40 if extra else 90, fill_slots=_SUPPORT_SOCKETS[stage], progression_profile=profile,
+        client, conn, build_id, group_index=index, top_n=30, max_candidates=40 if extra else 90, full_dps=False, fill_slots=_SUPPORT_SOCKETS[stage], progression_profile=profile,
         exclude_supports=_FLASK_SUPPORTS | excluded,
     )
     supports = [r["name"] for r in found.get("recommended_added_links") or []]
@@ -286,6 +288,10 @@ def _link(
     for row in found.get("unmeasured_supports") or []:
         if len(supports) >= _SUPPORT_SOCKETS[stage]:
             break
+        # Only one grade of a support works on a skill, and the better one comes first.
+        family = optimizer._families(conn, row["name"])
+        if any(family & optimizer._families(conn, s) for s in supports):
+            continue
         if row["name"] not in supports and row["name"] not in loses and row["name"].lower() not in lineage and _support_usable(row["name"], level):
             supports.append(row["name"])
     # A finished stage needs a few supports even when none of them shows a gain in PoB2 (some minions at a low tier cap).
@@ -404,22 +410,16 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
             break
         base = gearing._state(client, build_id)
         weights, hit_matters = gearing._weights("balanced", base, stage)
-        base = client.call("measure_changes", build_id=build_id, changes=[], hit_matters=hit_matters)["baseline"]
+        base, fits = _fit_gems(client, build_id, options, level, hit_matters=hit_matters)
         best: tuple[float, dict[str, Any], dict[str, Any]] | None = None
         fitting = []
-        work = client.call("clone_build", source_build_id=build_id)["build_id"]
-        try:
-            index: int | None = None
-            for name in options:
-                gem_level, row, index = _fit_gem(client, work, index, name, level, hit_matters=hit_matters)
-                if gem_level is None or row["spirit"] < unavailable:
-                    continue
-                gain = 100 * (upgrades.score(row, base, weights) / upgrades.score(base, base, weights) - 1)
-                fitting.append(name)
-                if gain >= _AURA_GAIN and (best is None or gain > best[0]):
-                    best = (gain, {"name": name, "level": gem_level}, row)
-        finally:
-            client.call("delete_session", build_id=work)
+        for name, (gem_level, row) in fits.items():
+            if gem_level is None or row["spirit"] < unavailable:
+                continue
+            gain = 100 * (upgrades.score(row, base, weights) / upgrades.score(base, base, weights) - 1)
+            fitting.append(name)
+            if gain >= _AURA_GAIN and (best is None or gain > best[0]):
+                best = (gain, {"name": name, "level": gem_level}, row)
         if best is None:
             break
         client.call("set_skill_group", build_id=build_id, group_index=None, gems=[best[1]], label="", set_as_main=False, include_in_full_dps=False, main_active_skill=1)
@@ -471,21 +471,14 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         options = [r for r in rows if (allow_active or r["spirit_cost"]) and r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None]
         if not options:
             break
-        base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
+        base, fits = _fit_gems(client, build_id, [r["name"] for r in options], level, full_dps=True)
         best: tuple[float, dict[str, Any], dict[str, Any], float] | None = None
-        work = client.call("clone_build", source_build_id=build_id)["build_id"]
-        try:
-            index: int | None = None
-            for r in options:
-                gem_level, row, index = _fit_gem(client, work, index, r["name"], level, full_dps=True)
-                gem = {"name": r["name"], "level": gem_level}
-                if gem_level is None or row["spirit"] < unavailable:
-                    continue
-                gain = upgrades._pct(row["dps"], base["dps"])
-                if gain >= 5 and (best is None or gain > best[0]):
-                    best = (gain, gem, row, round(free + unavailable - float(row["spirit"])))
-        finally:
-            client.call("delete_session", build_id=work)
+        for name, (gem_level, row) in fits.items():
+            if gem_level is None or row["spirit"] < unavailable:
+                continue
+            gain = upgrades._pct(row["dps"], base["dps"])
+            if gain >= 5 and (best is None or gain > best[0]):
+                best = (gain, {"name": name, "level": gem_level}, row, round(free + unavailable - float(row["spirit"])))
         if best is None:
             break
         client.call("set_skill_group", build_id=build_id, group_index=None, gems=[best[1]], label="", set_as_main=False, include_in_full_dps=True, main_active_skill=1)
@@ -525,18 +518,11 @@ def _add_curse(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
     ) if progression_validation.best_gem_level(r["name"], level) is not None]  # fmt: skip
     if not names:
         return None
-    base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
+    base, fits = _fit_gems(client, build_id, names, level)
     found: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
-    work = client.call("clone_build", source_build_id=build_id)["build_id"]
-    try:
-        index: int | None = None
-        for name in names:
-            gem_level, row, index = _fit_gem(client, work, index, name, level)
-            gain = upgrades._pct(row["dps"], base["dps"])
-            if gem_level is not None and gain >= _CURSE_GAIN:
-                found.append((gain, {"name": name, "level": gem_level}, row))
-    finally:
-        client.call("delete_session", build_id=work)
+    for name, (gem_level, row) in fits.items():
+        if gem_level is not None and (gain := upgrades._pct(row["dps"], base["dps"])) >= _CURSE_GAIN:
+            found.append((gain, {"name": name, "level": gem_level}, row))
     best = None
     # A low gem level of some curses cannot affect enemies above a level, and PoB2 counts it anyway, so check before keeping one.
     for candidate in sorted(found, key=lambda f: -f[0]):
@@ -554,45 +540,38 @@ def _add_curse(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
             "note": "Cast it on rare monsters and bosses before attacking; packs die without it. Put it in the bossing rotation."}
 
 
-def _fit_gem(
-    client: PoB2Client, work: str, index: int | None, name: str, level: int, full_dps: bool = False, hit_matters: bool = False
-) -> tuple[int | None, dict[str, Any], int | None]:
-    """Put the highest level of this gem the character has the attributes for into group `index` of the scratch build `work`.
+def _fit_gems(
+    client: PoB2Client, build_id: str, names: list[str], level: int, full_dps: bool = False, hit_matters: bool = False
+) -> tuple[dict[str, Any], dict[str, tuple[int | None, dict[str, Any]]]]:
+    """(the build as it is, {gem: (level, the build with it)}) with each gem on its own as one more skill, at the highest level the
+    character has the attributes for. The level is None when there is none. The build is not touched.
 
-    Returns (gem level or None, the measurement at that level, the group index). The requirement rises with the gem level, and a
-    few levels lower often need nothing at all, so a big shortfall at the top level is no reason to give up on the gem."""
+    The requirement rises with the gem level, and a few levels lower often need nothing at all, so a big shortfall at the
+    top level is no reason to give up on the gem. All gems are searched together, one call per step."""
 
-    def measure(gem_level: int) -> dict[str, Any]:
-        nonlocal index
-        after = client.call(
-            "set_skill_group", build_id=work, group_index=index, gems=[{"name": name, "level": gem_level}], label="", set_as_main=False,
-            include_in_full_dps=full_dps, main_active_skill=1,
-        )["stats"]  # fmt: skip
-        index = index or after.get("group_index")
-        return client.call("measure_changes", build_id=work, changes=[], hit_matters=hit_matters)["baseline"]
+    def measure(levels: dict[str, int]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        res = client.call("measure_changes", build_id=build_id, hit_matters=hit_matters, changes=[
+            {"groups": [{"gems": [{"name": name, "level": gem_level}], "include_in_full_dps": full_dps}]} for name, gem_level in levels.items()
+        ])  # fmt: skip
+        return res["baseline"], dict(zip(levels, res["results"], strict=True))
 
-    top = min(progression_validation.best_gem_level(name, level) or 1, 20)
-    row = measure(top)
-    if not row["unmet"]:
-        return top, row, index
-    low, high, found, found_row = max(progression_validation.gem_tier(name) or 1, 1), top - 1, None, row
-    while low <= high:
-        mid = (low + high) // 2
-        mid_row = measure(mid)
-        if mid_row["unmet"]:
-            high = mid - 1
-        else:
-            found, found_row, low = mid, mid_row, mid + 1
-    return found, found_row, index
+    tops = {name: min(progression_validation.best_gem_level(name, level) or 1, 20) for name in names}
+    base, rows = measure(tops)
+    out = {name: (None if row["unmet"] else tops[name], row) for name, row in rows.items()}
+    span = {name: (max(progression_validation.gem_tier(name) or 1, 1), tops[name] - 1) for name, (found, _) in out.items() if found is None}
+    while middle := {name: (low + high) // 2 for name, (low, high) in span.items() if low <= high}:
+        for name, row in measure(middle)[1].items():
+            low, high = span[name]
+            if row["unmet"]:
+                span[name] = (low, middle[name] - 1)
+            else:
+                out[name], span[name] = (middle[name], row), (middle[name] + 1, high)
+    return base, out
 
 
 def _level_within_attributes(client: PoB2Client, build_id: str, name: str, level: int) -> int | None:
     """The highest gem level for which the character has the attributes."""
-    work = client.call("clone_build", source_build_id=build_id)["build_id"]
-    try:
-        return _fit_gem(client, work, None, name, level)[0]
-    finally:
-        client.call("delete_session", build_id=work)
+    return _fit_gems(client, build_id, [name], level)[1][name][0]
 
 
 def _granted_skills(conn: sqlite3.Connection, stats: dict[str, Any], known: list[str]) -> list[dict[str, str]]:
