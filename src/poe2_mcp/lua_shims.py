@@ -1595,6 +1595,8 @@ local function _tc_collect_stats_table()
 			usage_limits = #usage_limits > 0 and usage_limits or nil,
 			shows_average_damage = _tc_shows_average(),
 			charged_in_stages = _tc_charged_in_stages(),
+			ailment_threshold = _tc_num(out.EnemyAilmentThreshold),
+			revive_seconds = _tc_num(out.MinionRevivalSpeed),
 			rain_projectiles = _tc_rain_projectiles(out),
 			-- PoB2 shows one totem's damage. With more allowed, the player places them all.
 			totems_allowed = _tc_totems_allowed(out),

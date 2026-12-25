@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, draft_preferences, feel_audit, gearing, guide_preflight, optimizer, profiles, progression_validation, safety, skill_sources, upgrades
+from poe2_mcp import damage_coverage, db, draft_preferences, feel_audit, gearing, guide_preflight, optimizer, partners, profiles, progression_validation, safety, skill_sources, upgrades
 from poe2_mcp.pob_client import PoB2Client
 from poe2_mcp.condition_checks import CYCLE_SKILLS, measure_curses, measure_setup, prepare_draft
 from poe2_mcp.player_limits import normalize_limits, check_limits, stats_buttons, excluded_skill, excluded_supports
@@ -194,9 +194,25 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
     slots = ["Weapon 1"] if kinds else ["Weapon 1", "Weapon 2"]
     gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=slots, weapon_base=base, replace=True, stage=stage)
     # Measured with the main hand already in place, so the second weapon is judged by what it adds.
-    if kinds and _class_of(conn, base) in _DUAL_WIELDED:
-        _second_weapon(client, conn, build_id, base, level, price, stage)
+    if kinds and _class_of(conn, base) in _DUAL_WIELDED and not _second_weapon(client, conn, build_id, base, level, price, stage):
+        _shield_in_empty_hand(client, conn, build_id, level, price, stage)
     return base
+
+
+def _shield_in_empty_hand(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, price: str, stage: str) -> None:
+    """A second weapon that adds too little leaves the hand free, and a shield there costs nothing and blocks. It goes again only if
+    the skill deals less with one."""
+    def damage() -> float:
+        return float(client.call("get_stats", build_id=build_id)["stats"]["offense"].get("combined_dps") or 0)
+
+    if (client.call("get_stats", build_id=build_id)["stats"].get("equipment") or {}).get("Weapon 2"):
+        return
+    before = damage()
+    if not gearing.equip_best_shield(client, conn, build_id):
+        return
+    gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=["Weapon 2"], replace=True, stage=stage)
+    if damage() < 0.97 * before:
+        client.call("unequip_slot", build_id=build_id, slot_name="Weapon 2")
 
 
 def _arm_unarmed(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any]) -> None:
@@ -1440,6 +1456,8 @@ def draft_stage(
     if skill.get("several"):
         skill_sources.more_copies(client, build_id, _index_of(client, build_id, skill["name"]), skill, supports, level, spirit_limit)
     minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage, spirit_limit, buttons) if skill.get("minion") else []
+    pressed = len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"]))
+    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded)
     auras, fitting = _add_auras(client, conn, build_id, level, stage, wielder["weapon_types"], spirit_limit, limits)
     need_button = skill["name"] == "Blade Vortex"
     full = buttons is not None and len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"])) + need_button >= buttons
@@ -1499,7 +1517,8 @@ def draft_stage(
             raise
     curses = measure_curses(client, build_id, stats)
     setup = measure_setup(client, build_id, stats, curses, coverage=coverage)
-    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=setup.get("without_setup", curses.get("without_curses")))
+    partners.measure(client, conn, build_id, skill, stats)
+    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=setup.get("without_setup", curses.get("without_curses")), **partners.graded(skill))
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
     granted = _granted_skills(conn, stats, [skill["name"], skill["gem"], *[a["skill"] for a in auras]])
     first_level = min(level, previous + 1) if previous else 1
@@ -1527,6 +1546,7 @@ def draft_stage(
             guide_stage["skills"].append({"label": f"{before} (until level {need - 1})", "gems": [before], "role": "Leveling", "weapon_set": "Both"})
     how_to_play, upkeep = _rotation(conn, guide_stage, bool(skill.get("minion")))
     skill_sources.fix_rotation(conn, how_to_play, skill, stats, [guide_stage["stage_id"]])
+    partners.fix_rotation(how_to_play, skill, [guide_stage["stage_id"]])
     if source:
         for phase in ("mapping", "bossing"):
             steps = how_to_play[phase]
@@ -1553,6 +1573,7 @@ def draft_stage(
         ],
         "still_to_fix": fixes,
         **skill_sources.report(conn, skill, stats),
+        **partners.report(skill),
         "supports": supports,
         "auras": auras,
         "guide_stage": guide_stage,
@@ -1620,6 +1641,7 @@ def draft_stage(
         )
     prepare_draft(out, curses, setup)
     skill_sources.add_assumptions(guide_stage, skill, stats)
+    partners.rotation_profile(guide_stage, skill)
     if skill["name"] in CYCLE_SKILLS:
         requirement = ("Measure knife hits, extraction timing and blade uptime from zero Impales." if need_button
                        else "Record the incoming hits that enable Duplicity during the measurement.")

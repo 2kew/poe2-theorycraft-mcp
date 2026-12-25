@@ -1,0 +1,95 @@
+"""A main skill that cannot work alone is drafted with the skill it needs."""
+
+from __future__ import annotations
+
+import pytest
+
+from poe2_mcp import db, partners, server
+from poe2_mcp.pob_client import get_pob_client
+
+
+@pytest.fixture(scope="module")
+def conn():
+    with db.connect_db() as c:
+        yield c
+
+
+def _row(conn, name):
+    return conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (name,)).fetchone()
+
+
+def _offered(conn, name, held, level=88, blocked=lambda _: False):
+    row = _row(conn, name)
+    return [c["name"] for c in partners.candidates(conn, row, partners.need_of(row), level, held, blocked)]
+
+
+@pytest.mark.parametrize(("name", "kind"), [
+    ("Eviscerate", "charges"), ("Detonate Dead", "corpse"), ("Living Bomb", "detonate"), ("Incinerate", "fuel"), ("Twister", "whirlwind"), ("Entangle", "limited"),
+])  # fmt: skip
+def test_the_need_of_a_skill_is_read_from_its_own_data(conn, name, kind):
+    assert partners.need_of(_row(conn, name))["kind"] == kind
+
+
+@pytest.mark.parametrize("name", ["Fireball", "Comet", "Ice Strike", "Lightning Arrow", "Boneshatter", "Contagion"])
+def test_a_skill_that_works_alone_needs_no_partner(conn, name):
+    assert partners.need_of(_row(conn, name)) is None
+
+
+def test_a_charge_source_that_works_on_a_boss_comes_before_one_that_needs_a_kill(conn):
+    offered = _offered(conn, "Eviscerate", {"Two Hand Sword"})
+    assert offered[0] == "Sniper's Mark" and offered.index("Blood Rage") > 0
+
+
+def test_a_partner_fits_the_weapon_the_level_and_the_players_limits(conn):
+    assert "Whirling Slash" in _offered(conn, "Twister", {"Spear"})
+    assert _offered(conn, "Twister", {"Wand"}) == []
+    assert "Sniper's Mark" not in _offered(conn, "Eviscerate", {"Two Hand Sword"}, blocked=lambda n: n == "Sniper's Mark")
+
+
+def test_a_draft_brings_the_partner_and_puts_it_before_the_main_skill():
+    d = server.draft_stage("Twister", 40, "Huntress", weapon_type="Spear")
+    try:
+        assert d["partner"]["skill"] == "Whirling Slash" and d["partner"]["why"]
+        for phase in ("mapping", "bossing"):
+            order = [s["skill"] for s in d["how_to_play"][phase]]
+            assert order.index("Whirling Slash") < order.index("Twister")
+        groups = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["skills"]
+        partner = next(g for g in groups if g["gems"] and g["gems"][0]["name"] == "Whirling Slash")
+        assert not partner.get("include_in_full_dps") and d["guide_stage"]["damage_profiles"]["ordinary"]["skill"].startswith("Twister")
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_a_bomb_is_planted_before_the_skill_that_sets_it_off():
+    steps = {p: [{"skill": "Living Bomb", "detail": ""}] for p in ("mapping", "bossing")}
+    partners.fix_rotation(steps, {"gem": "Living Bomb", "name": "Living Bomb", "partner": {"skill": "Fireball", "packs": "x", "boss": "y", "first": False}}, ["s"])
+    assert [s["skill"] for s in steps["bossing"]] == ["Living Bomb", "Fireball"]
+
+
+@pytest.mark.parametrize(("skill", "class_name"), [("Living Bomb", "Sorceress"), ("Detonate Dead", "Witch")])
+def test_damage_that_repeats_without_a_pause_is_graded_on_what_one_boss_takes(skill, class_name):
+    d = server.draft_stage(skill, 88, class_name)
+    try:
+        profiles, estimate = d["guide_stage"]["damage_profiles"], d["partner"]["on_one_boss"]
+        assert 0 < estimate["dps"] < 0.6 * profiles["ordinary"]["dps"] and profiles["rotation"]["dps"] == estimate["dps"]
+        assert "Estimate" in estimate["how"] and d["damage_budget"]["value"] == estimate["dps"]
+        assert any("on_one_boss" in a for a in profiles["ordinary"]["assumptions"])
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_no_button_left_for_the_partner_is_said():
+    d = server.draft_stage("Twister", 40, "Huntress", weapon_type="Spear", player_limits={"max_buttons": 1})
+    try:
+        assert "partner" not in d and any("Whirlwind" in str(n) and "buttons" in str(n) for n in d["about_this_skill"])
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_a_one_handed_weapon_never_leaves_the_other_hand_empty():
+    d = server.draft_stage("Perforate", 60, "Duelist", weapon_type="One Hand Sword")
+    try:
+        worn = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["equipment"]
+        assert worn.get("Weapon 1") and worn.get("Weapon 2")
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])

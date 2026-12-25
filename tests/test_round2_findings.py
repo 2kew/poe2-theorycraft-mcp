@@ -151,7 +151,11 @@ def test_summoner_draft_uses_free_minion_skills_minion_levels_and_a_curse(builds
     res = server.draft_stage("Skeletal Brute", 90, class_name="Witch", ascendancy="Infernalist", stage_type="endgame")
     builds.append(res["build_id"])
     roles = {a.get("role") for a in res["auras"]}
-    assert {"Minion", "Minion buff", "Curse"} <= roles
+    assert {"Minion buff", "Curse"} <= roles
+    # Free Spirit goes to more minions: other kinds, or more of the same when those add more damage.
+    groups = get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]["skills"]
+    brutes = next(g["gems"][0] for g in groups if g["gems"] and g["gems"][0]["name"] == "Skeletal Brute")
+    assert "Minion" in roles or int(brutes.get("count") or 1) > 1
     assert res["measured"]["spirit_free"] >= 0 and res["measured"]["damage"] > 25_000
     gear = get_pob_client().call("get_stats", build_id=res["build_id"])["stats"]["equipment"]
     for slot in ("Helmet", "Amulet"):
