@@ -984,12 +984,19 @@ def get_build_stats(
     `damage_not_counted` lists the damage PoB2 leaves out of the DPS shown, by mechanic. Read it before quoting or
     comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove.
 
-    `reachable_damage` is what the main skill can keep up on a lone boss from an empty start: charges, corpses, Glory,
+    `reachable_damage` is what the build can keep up on a lone boss from an empty start: charges, corpses, Glory,
     cooldowns and placement limits taken off, the skill's own second hit, stages and Shock added, each with its arithmetic.
-    Compare builds on `reachable_boss_dps`, not on combined_dps, and give its `range` when `confidence` is "estimated",
-    or `range_decided_by` when that is there: then one unknown thing decides the number and the range says little.
+    What each number is:
+    - `reachable_boss_dps`: the best button loop that uses the main skill, all its skills together. `loop` says what to press.
+    - `split`: that same total by skill. `main_skill_dps` is the main skill's own part (`main_skill` names it: the socketed
+      skill when a trigger or totem gem is selected). Quote this one when you say what the skill deals, never the total.
+    - `better_without`: another skill of the build that deals more when used alone. It is not in the other numbers: tell the
+      player, because the main skill is then not worth using on a boss.
+    - `sheet_dps`: PoB2's combined_dps, which counts the skill as always ready. Do not compare builds on it.
+    Give the `range` (`main_skill_range` for the main skill) when `confidence` is "estimated", or `range_decided_by` when that
+    is there: then one unknown thing decides the number and the range says little.
     `needs` names something the skill cannot work without and this build lacks (corpses, charges): fix that first. With
-    `confidence` "none" the game data cannot settle it: say so, and do not present combined_dps as what the build deals."""
+    `confidence` "none" the numbers are null: say why (`loop`), and do not present combined_dps as what the build deals."""
     client = get_pob_client()
     if not 0 < active_seconds <= period_seconds < float("inf"):
         raise ValueError("Use a positive active_seconds at most period_seconds.")
@@ -1765,9 +1772,10 @@ def audit_build_feel(
     'act1' or 'maps' are mapped to one of these; anything else is an error.
     `active_buttons` is the number of core buttons in the rotation. Leave out optional movement skills.
     `rotation_dps` is the damage averaged over the real button sequence. When given, it is graded. Otherwise the damage
-    the main skill can keep up on a lone boss is graded (`reachable_damage` in the reply), not PoB2's back-to-back number.
-    If the skill needs something the build lacks (corpses, charges), only what the rest of the build deals is graded. If
-    nothing says how often the skill is ready, damage is left ungraded and `overall_score` and `grade` are null: say why.
+    the main skill's loop can keep up on a lone boss is graded (`reachable_damage` in the reply), not PoB2's back-to-back
+    number. `dps.split` names whose damage that is. If the skill needs something the build lacks (corpses, charges), only
+    what is left without it is graded, often 0. If nothing says how often the skill is ready, or PoB2 shows no damage for
+    it, damage is left ungraded and `overall_score` and `grade` are null: say why.
     Sustain covers the selected skill only. Use `estimate_rotation_cost` for the whole rotation.
     """
     try:
