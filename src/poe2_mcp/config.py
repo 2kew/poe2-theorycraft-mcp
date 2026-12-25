@@ -20,6 +20,7 @@ POB2_SRC_DIR: Path = POB2_DIR / "src"
 POB2_RUNTIME_DIR: Path = POB2_DIR / "runtime"
 # The PoB2 revision this version of the project was tested with. Setup installs exactly this one.
 TESTED_POB2_COMMIT = "cce19dded62c037ef570ebbcb7080dc18adb83cb"
+TESTED_POB2_COMMIT_TIME = 1798120133  # its `git show -s --format=%ct`: a later commit was taken on purpose
 POB2_REMOTE = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git"
 DATA_DIR: Path = WORKSPACE_ROOT / "data"
 DATAMINE_DIR: Path = Path(

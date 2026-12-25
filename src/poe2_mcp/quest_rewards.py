@@ -88,6 +88,11 @@ def passive_points() -> tuple[tuple[int, int], ...]:
     return tuple(sorted((r["area_level"], r["points"]) for r in REWARDS if r["points"]))
 
 
+def build_warnings(stats: dict[str, Any]) -> list[str]:
+    """The warnings about the build itself, without the lasting note on how the import counted campaign rewards."""
+    return [w for w in stats.get("warnings") or [] if w != stats.get("quest_note")]
+
+
 def _lua_text(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
 

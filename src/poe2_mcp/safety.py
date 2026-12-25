@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Any
 
-from poe2_mcp import feel_audit, gearing, guide_preflight, optimizer, upgrades
+from poe2_mcp import feel_audit, gearing, guide_preflight, optimizer, quest_rewards, upgrades
 from poe2_mcp.pob_client import PoB2Client
 from poe2_mcp.tree_layout import extract_pob_attr_overrides
 
@@ -116,7 +116,7 @@ def _viable(stats: dict[str, Any], stage: str) -> bool:
     target = feel_audit.STAGE_TARGETS[stage]
     cost, _, recovery, pool = upgrades.mana_use(stats)
     return (
-        not stats.get("warnings") and not gearing._short(stats)
+        not quest_rewards.build_warnings(stats) and not gearing._short(stats)
         and not any(g.get("not_applied") or g.get("err") or not g.get("enabled", True)
                     for group in stats.get("skills", []) if group.get("is_main")
                     for g in group.get("gems", []))
@@ -142,7 +142,7 @@ def _add_recovery(client: PoB2Client, work: str, stats: dict[str, Any]) -> tuple
                         set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
     group = next(g for g in trial["skills"] if g["index"] == trial["group_index"])
     remaining = trial["defense"]["spirit_unreserved"]
-    if (trial.get("warnings") or gearing._short(trial) or remaining < 0
+    if (quest_rewards.build_warnings(trial) or gearing._short(trial) or remaining < 0
             or any(g.get("not_applied") or g.get("err") for g in group["gems"])
             or upgrades.mana_use(trial)[2] <= upgrades.mana_use(stats)[2]):
         client.call("remove_skill_group", build_id=work, group_index=group["index"])

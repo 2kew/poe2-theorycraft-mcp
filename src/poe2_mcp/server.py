@@ -20,6 +20,7 @@ from mcp.types import CallToolResult, TextContent
 from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
+from poe2_mcp.item_classes import singular
 from poe2_mcp.pob_client import get_pob_client
 
 
@@ -30,7 +31,7 @@ START: call `start_here` first. A player with a character or a problem (dying, l
 
 RULES
 1. Every gem, item, passive, oil and number comes from a tool result in this conversation. PoE1 knowledge and memories of older PoE2 patches are wrong here.
-2. Call `get_patch_info` once. If it returns `setup_problems`, tell the player how to fix them first. If `freshness.status` is not "fresh", call `sync_latest_patch`.
+2. Call `get_patch_info` once. If it returns `setup_problems`, tell the player how to fix them first. If `freshness.status` is not "fresh", do its `recommended_action` once.
 3. PoB2's DPS is not the whole build. Read `damage_not_counted` in `get_build_stats`, look each mechanic up with `explain_keywords`, estimate it (`estimate_impale_combo`, `simulate_mechanic_hypothesis`), and say what a number leaves out.
 4. For new guides call `discover_builds` before `draft_stage` (creative by default, standard for quick builds, discovery for unusual interactions). Compare different mechanisms against a benchmark. Use `test_interaction` for pivotal effects.
 5. Before you recommend or publish a build, run `find_upgrades` on it. It finds weak items, missing anoints, empty slots and better supports by measuring them.
@@ -358,7 +359,7 @@ def search_uniques(
         # "Sword" as the slot means the item class, and so does a whole query that found nothing. A query that found
         # items (one whose text mentions swords) keeps them. Some weapon classes have no uniques in PoB2's data at all.
         for asked, decides in ((slot, True), (query, not slot)):
-            word = re.sub(r"^(?:one|two)[- ]hand(?:ed)? ", "", str(asked or "").strip().lower()).removesuffix("s")
+            word = singular(re.sub(r"^(?:one|two)[- ]hand(?:ed)? ", "", str(asked or "").strip().lower()))
             if not decides or word not in ("sword", "axe", "mace", "dagger", "claw", "flail", "spear", "bow", "crossbow", "wand", "staff", "sceptre"):
                 continue
             if not conn.execute("SELECT 1 FROM uniques WHERE LOWER(item_class) LIKE ? LIMIT 1", (f"%{word}%",)).fetchone():
@@ -2201,7 +2202,6 @@ def sync_latest_patch(
     if pull_pob2:
         try:
             steps["pob2_sync"] = {"ok": True, "branch": branch, "head": checkout_pob2(branch)}
-            rotation_cost.crossbow_shot_data.cache_clear()
         except Exception as exc:
             steps["pob2_sync"] = {"ok": False, "error": str(exc)}
 
@@ -2230,10 +2230,13 @@ def sync_latest_patch(
                 "reason": "client_not_detected" if not fresh.get("client_detected") else "snapshot_already_fresh",
             }
 
+    health.clear_data_caches()  # the item tables are read from PoB2's files, which may be others now
     info = build_index(use_existing_dump=False)
     steps["index_rebuild"] = {"ok": True, "patch_info": info}
+    health.clear_data_caches()  # and the rest from the index
     return {
-        "ok": True,
+        # False when PoB2 could not be updated: calling again does not help until the error in steps is dealt with.
+        "ok": steps.get("pob2_sync", {}).get("ok", True),
         "steps": steps,
         "patch_info": info,
     }
