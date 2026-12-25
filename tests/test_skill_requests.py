@@ -50,6 +50,74 @@ def test_a_misspelling_is_still_read_after_the_text_is_split(conn, words, gem, i
     assert skill_sources.resolve_request(conn, words)[:2] == (gem, inside)
 
 
+@pytest.mark.parametrize(("words", "gem", "inside"), [
+    ("Fireball totem", "Spell Totem", "Fireball"), ("fire ball Totems", "Spell Totem", "Fireball"), ("Sunder totem", "Ancestral Warrior Totem", "Sunder"), ("Fireball Spell Totem", "Spell Totem", "Fireball"),
+    ("Shockwave Totem", "Shockwave Totem", None), ("Spell Totems", "Spell Totem", None), ("Ancestral Warrior Totem", "Ancestral Warrior Totem", None),
+])  # fmt: skip
+def test_a_skill_named_as_a_totem_goes_into_the_totem_that_can_use_it(conn, words, gem, inside):
+    main, payload, read = skill_sources.resolve_request(conn, words)
+    assert (main, payload) == (gem, inside)
+    if words == "Fireball totem":
+        assert read == ["'Fireball totem' was read as Spell Totem + Fireball."]
+
+
+def test_a_skill_no_totem_can_use_is_refused(conn):
+    with pytest.raises(ValueError, match="not a skill gem"):
+        skill_sources.resolve_request(conn, "Lightning Arrow totem")
+
+
+class _Hands:
+    """A character whose damage depends on what it holds. No simulator."""
+
+    def __init__(self, level, dps, dex=60):
+        self.level, self.dps, self.dex, self.held = level, dps, dex, {}
+
+    def call(self, action, **kw):
+        if action == "equip_item":
+            self.held[kw["slot_name"]] = {"base_name": kw["raw_text"]}
+        elif action == "unequip_slot":
+            self.held.pop(kw["slot_name"], None)
+        elif action == "measure_changes":
+            return {"results": [self.dps(c["raw"]) for c in kw["changes"]]}
+        two = (self.held.get("Weapon 2") or {}).get("base_name")
+        return {"stats": {"character": {"level": self.level}, "attributes": {"dex": self.dex}, "equipment": dict(self.held), "offense": {"combined_dps": self.dps(two)["dps"]}}}
+
+
+@pytest.mark.parametrize(("level", "gain", "held"), [(88, 1.5, "Tasalian Focus"), (64, 1.5, "Hallowed Focus|Oracular Focus"), (88, 1.005, "a shield")])
+def test_the_hand_beside_a_wand_holds_the_best_focus_of_the_level(conn, monkeypatch, level, gain, held):
+    hands = _Hands(level, lambda two: {"dps": 1000 * (gain if two and "Focus" in two else 1)})
+    monkeypatch.setattr(drafting.gearing, "_plain", lambda conn, slot, base, level: base)
+    monkeypatch.setattr(drafting.gearing, "equip_realistic_gear", lambda *a, **k: {"equipped": []})
+    monkeypatch.setattr(drafting, "_shield_in_empty_hand", lambda client, *a: client.call("equip_item", slot_name="Weapon 2", raw_text="a shield"))
+    drafting._focus_in_empty_hand(hands, conn, "b", level, "medium", "endgame")
+    assert hands.held["Weapon 2"]["base_name"] in held.split("|")
+
+
+def test_a_bow_held_for_the_skill_beside_a_trigger_may_need_dexterity_still_to_come(conn, monkeypatch):
+    # The tree and gear add some Dexterity: a bow a few points out of reach is taken, one far out of reach is not.
+    need = {r["name"]: r["req_dex"] for r in conn.execute("SELECT name, req_dex FROM bases WHERE item_class = 'Bow'")}
+    monkeypatch.setattr(drafting.gearing, "_plain", lambda conn, slot, base, level: base)
+    asked = {}
+
+    def spared(level, dex, ranks):
+        hands = _Hands(level, lambda bow: {"dps": 100 + need.get(bow, 0), "unmet": {"Dex": max(0, need.get(bow, 0) - dex)}}, dex)
+        real = drafting.gearing.best_weapon_base
+        with monkeypatch.context() as m:
+            m.setattr(drafting, "_index_of", lambda client, build_id, name: name)
+            m.setattr(drafting, "_reselect", lambda client, build_id, name: asked.setdefault(bool(ranks), []).append(name))
+            m.setattr(drafting.gearing, "best_weapon_base", lambda *a, **k: asked.setdefault("base", real(*a, **k)))
+            m.setattr(drafting.gearing, "equip_realistic_gear", lambda *a, **k: {"equipped": []})
+            asked.pop("base", None)
+            return need[drafting._arm(hands, conn, "b", {"name": "Lightning Arrow", "weapon_types": ["Bow"], "attack": True, **({"rank_weapon_by": ranks} if ranks else {})}, None, level, "medium", "endgame")]
+
+    ranks = ("Lightning Arrow", "Comet")
+    top = max(need.values())
+    assert spared(88, top - 24, None) <= top - 24 and spared(88, top - 24, ranks) == top
+    assert spared(88, top - 26, ranks) < top  # never more than 25 points
+    assert spared(45, 60, None) <= 60 < spared(45, 60, ranks) <= 75  # a third of the level
+    assert asked[True] == [*ranks] * 3 and False not in asked  # ranked by the attack that uses it, then put back
+
+
 def test_two_skills_that_hold_nothing_are_refused_with_the_reason(conn):
     with pytest.raises(ValueError, match="Essence Drain and Contagion are two skills the player presses.*Give main_skill the one whose damage matters most"):
         drafting._read_skill(conn, "Essence Drain + Contagion", 88)

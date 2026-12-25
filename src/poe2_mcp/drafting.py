@@ -841,10 +841,12 @@ def _level_range(previous: int, level: int, stage: str) -> str:
     return f"Lv {previous + 1 if previous else 1}-{level}"
 
 
-def _count_notes(offence: dict[str, Any], charges: tuple[int, str, float] | None = None) -> list[str]:
-    """What one number stands for when a skill works through totems or traps."""
+def _count_notes(offence: dict[str, Any], charges: tuple[int, str, float] | None = None, free: bool = False) -> list[str]:
+    """What one number stands for when a skill works through totems or traps. `free`: a keystone lets the totems stand without charges."""
     notes = []
-    if charges:
+    if charges and free:
+        notes.append(f"One totem's damage. Each reserves Spirit while it stands and lasts {charges[2]:g} s")
+    elif charges:
         # The limit of totems says little when every one of them costs charges: how many stand depends on the charges.
         notes.append(f"One totem's damage. Each costs {charges[0]} {charges[1]} and lasts {charges[2]:g} s, so keeping N of them up takes {charges[0] / charges[2]:.2g} x N charges a second")
     elif (totems := int(float(offence.get("totems_allowed") or 0))) >= 1:
@@ -875,7 +877,7 @@ def _guide_stage(
     enemy = {"None": "an ordinary monster of this level", "Boss": "a map boss", "Pinnacle": "a pinnacle boss", "Uber": "an uber pinnacle boss"}.get(boss, boss)
     profile = {
         "dps": round(float(offence.get("combined_dps") or 0)) or None, "skill": gems[-1], "variant": str(offence.get("main_skill_stat_set_label") or "normal use"),
-        "enemy": enemy, "assumptions": ["No flasks and no temporary buffs", "The skill is used without a pause", *(_count_notes(offence, charges)), *extra], "method": "PoB2 combined_dps",
+        "enemy": enemy, "assumptions": ["No flasks and no temporary buffs", "The skill is used without a pause", *(_count_notes(offence, charges, ((skill or {}).get("charge_source") or {}).get("kind") == "keystone")), *extra], "method": "PoB2 combined_dps",
     }  # fmt: skip
     if name in CYCLE_SKILLS:
         profile.update(dps=None, method="Unverified. Measure a complete cycle.",
@@ -1755,6 +1757,7 @@ def draft_stage(
     setup = measure_setup(client, build_id, stats, curses, coverage=coverage)
     # The one number: graded, shown, and what get_build_stats tells the player to quote.
     reach = headline.measure(client, build_id, stats)
+    charge_sources.settle(skill, reach)
     feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, reachable=reach)
     boss = headline.boss_damage(stats, reach, feel["dps"])
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]

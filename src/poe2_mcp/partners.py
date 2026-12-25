@@ -235,6 +235,9 @@ def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, A
     notes = skill.setdefault("notes", [])
     if need["kind"] == "corpse":
         return _corpses(client, conn, build_id, skill, level, blocked, spirit_limit)  # reserves Spirit, takes no button
+    if not room and pays and pays["kind"] == "keystone":
+        notes.append(f"{pays['why']} It costs: {pays['costs']}")
+        return []
     if not room:
         notes.append(f"{main} needs {need['what']}, and the limit of buttons leaves no room for a skill that supplies it.")
         return []

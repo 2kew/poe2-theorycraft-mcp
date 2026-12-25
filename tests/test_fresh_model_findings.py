@@ -375,6 +375,22 @@ def test_empty_slots_are_reported(builds: list[str]) -> None:
     assert "Amulet: no anoint" in unused and any(u.startswith("Weapon 2: empty off hand (a shield") for u in unused)
 
 
+def test_a_hand_that_should_be_bare_is_not_called_empty(builds: list[str]) -> None:
+    def empty(bid: str) -> bool:
+        return "Weapon 1: empty" in server.get_build_stats(bid)["stats"]["unused_slots"]
+
+    monk = _new(builds, "Monk", level=90)
+    server.set_skill_setup(monk, gems=["Tempest Flurry"], set_as_main=True)
+    assert empty(monk)
+    server.modify_passives(monk, alloc_nodes=["Hollow Palm Technique"])
+    assert not empty(monk)
+    thrower = _new(builds, "Ranger", level=90)
+    server.set_skill_setup(thrower, gems=["Lightning Arrow"], set_as_main=True)
+    assert empty(thrower)
+    server.set_skill_setup(thrower, gems=["Acidic Concoction"], group_index=1, set_as_main=True)  # only works with empty hands
+    assert not empty(thrower)
+
+
 def test_author_is_warned_about_pinnacle_labels_tool_words_and_empty_slots() -> None:
     stage = guide_schema.ProgressionStageSpec(
         stage_id="late", label="Endgame (Pinnacle)", level_range="95", stage_type="endgame", summary="One unparsed line.",

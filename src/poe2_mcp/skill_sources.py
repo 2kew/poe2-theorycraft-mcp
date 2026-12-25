@@ -90,9 +90,29 @@ def request_text(conn: sqlite3.Connection, text: str) -> tuple[str, str]:
     return plain, " ".join([*read, "Check that this is what the player meant."]) if read else ""
 
 
+def _in_a_totem(conn: sqlite3.Connection, text: str) -> tuple[str, str] | None:
+    """('Spell Totem', 'Fireball') from 'Fireball totem': players name the skill, not the gem that lets a totem use it."""
+    said = re.fullmatch(r"(.+?)\s+totems?", text, re.I)
+    if not said or _split(conn, text) or any(c.lower() in text.lower() for c in _carrier_names(conn)) or _close(conn, text, _SAME_NAME)[0]:
+        return None
+    skill = _known(conn, said.group(1)) or _close(conn, said.group(1), _SAME_NAME)[0]
+    row = _gem_row(conn, skill) if skill else None
+    if row is None:
+        return None
+    mine, uses = set(json.loads(row["tags_json"] or "[]")), {w for w in str(row["weapon_types"] or "").split(", ") if w}
+    for totem in conn.execute("SELECT * FROM gems WHERE gem_type = 'Totem' AND availability = 'craftable' ORDER BY name"):
+        rule = _payload_rule(totem) if kind_of(totem) == "carrier" else None
+        if rule and rule[0] <= mine and (not rule[1] or uses & set(rule[1])):
+            return totem["name"], skill
+    return None
+
+
 def _parts_of(conn: sqlite3.Connection, text: str, read: list[str]) -> tuple[str, str | None]:
     if known := _known(conn, text):
         return known, None
+    if placed := _in_a_totem(conn, text):
+        read.append(f"'{text}' was read as {placed[0]} + {placed[1]}.")
+        return placed
     spoken = re.sub(r"\bcast on crit(?:ical)?s?(?: (?:strike|hit)s?)?\b", "Cast on Critical", text, flags=re.I)  # its name in the first game
     if spoken != text:
         read.append(_read_as(text, spoken) if _known(conn, spoken) else f"'{text}' was read as {spoken}.")
@@ -1465,7 +1485,9 @@ def fix_rotation(conn: sqlite3.Connection, steps: dict[str, list[dict[str, Any]]
     elif skill["kind"] == "carrier":
         row = conn.execute("SELECT gem_type, description FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (main,)).fetchone()
         if row["gem_type"] == "Totem":
-            cost = f" Each one costs {skill['charges'][0]} {skill['charges'][1]}, so build those first." if skill.get("charges") else ""
+            free = (skill.get("charge_source") or {}).get("kind") == "keystone"  # totems then cost no charges
+            cost = (f" Place it again every {skill['charges'][2]:g} s, as soon as it runs out." if free else
+                    f" Each one costs {skill['charges'][0]} {skill['charges'][1]}, so build those first.") if skill.get("charges") else ""
             first = [(main, f"Place it at the edge of a pack; it uses {payload} for you.{cost}", f"Keep it standing next to the boss and dodge while it uses {payload}.{cost}")]
         elif minion:
             first = [(main, "Summon it once; it fights on its own.", "Stay alive while it fights.")]

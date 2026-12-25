@@ -97,8 +97,9 @@ ON_HIT = ["20% chance to gain a Power Charge on Hit", "Lose all Power Charges on
 def test_power_charges_for_a_totem_come_from_your_own_hits_below_the_maximum():
     facts, rows = [TOTEM_SPELL, SPELL_TOTEM, FILLER], [row(1000, 1, skill=2, totem_limit=2), FILLER_ROW]
     got = solve(facts, rows, lines=ON_HIT, charges={"power_max": 6})
-    # 2 hits/s x 20% = 0.4 charges/s / 3 x 8 s = 1.07 totems, each dealing 60% more for its 3 Power Charges, up 85% of the time.
-    assert got["main_skill_dps"] == pytest.approx(1000 * 1.6 * 0.4 / 3 * 8 * 0.85, rel=1e-3)
+    # 2 hits/s x 20% = 0.4 charges/s / 3 x 8 s = 1.07 totems at best. Placing them takes time from the hits, and luck and whole charges leave gaps.
+    standing = limit(got, "charges per totem")["value"]
+    assert 0.85 < standing < 1.0 and got["main_skill_dps"] == pytest.approx(1000 * 1.6 * standing * 0.85, rel=2e-3)  # 60% more for its 3 Power Charges, hitting 85% of the time
     lost = solve(facts, rows, lines=ON_HIT, charges={"power_max": 3})
     assert lost["main_skill_dps"] == 0 and lost["needs"] == "Power or Endurance Charges"  # at 3 of 3 all of them are lost
 
@@ -187,11 +188,90 @@ def test_charge_totems_are_limited_by_charges():
     slam = fact("Sunder", ["Attack", "Damage", "Slam", "UsedByTotem", "Totemable"], main=True, skill=2)
     line, strike = "75% chance to gain an Endurance Charge on Critical Hit", row(0, 1, group=2, name="Mace Strike", crit_chance=100)
     got = solve([slam, totem, FILLER], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10), strike], lines=[line])
-    # 0.75 charges/s / 3 x 8 s = 2 totems, a third of the time idle, up 85% of the time
-    assert got["reachable_boss_dps"] == pytest.approx(9000 / 1.5 * 2 * 0.85)
+    # 0.75 charges/s / 3 x 8 s = 2 totems less the time it takes to place them, a third of the time idle, hitting 85% of the time
+    standing = limit(got, "3 charges per totem")["value"]
+    assert 1.5 < standing < 2 and got["reachable_boss_dps"] == pytest.approx(9000 / 1.5 * standing * 0.85, rel=1e-3)
     assert solve([slam, totem], [row(9000, 1, skill=2, totem_limit=10)])["reachable_boss_dps"] == 0
     alone = solve([slam, totem], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10)], lines=[line])
-    assert alone["reachable_boss_dps"] == 0 < alone["range"][1]  # nothing says that the totem's own hits give the player charges
+    assert alone["range"] == [0, 0]  # the totem's own hits cannot pay for the first totem, whoever gets their charges
+    fed = solve([slam, totem, FILLER], [row(9000, 5, skill=2, crit_chance=100, totem_limit=10), {**strike, "crit_chance": 10}], lines=[line])
+    assert fed["range"][1] > 5 * fed["reachable_boss_dps"] > 0  # once one stands, they may help with the next
+
+
+def play(hits_per_s, chance, together, need, most, lose_all, allowed, life, seconds=200_000):
+    """The same fight rolled out hit by hit."""
+    roll, now, held, left, stood = random.Random(1), 0.0, 0, [], 0.0
+    top = most - 1 if lose_all else most
+
+    def place():
+        nonlocal held, stood
+        held -= need
+        if len(left) == allowed:
+            stood -= left.pop(0) - now
+        left.append(now + life)
+        stood += life
+
+    while now < seconds:
+        ahead = now + roll.expovariate(hits_per_s / together)
+        while held >= need and len(left) == allowed and left[0] <= ahead:
+            now = left.pop(0)
+            place()
+        now, left = ahead, [t for t in left if t > ahead]
+        for _ in range(together):
+            if roll.random() < chance:
+                held = held + 1 if held < top else 0 if lose_all else top
+                if held >= need and (len(left) < allowed or lose_all and held >= top):
+                    place()
+    return stood / seconds
+
+
+@pytest.mark.parametrize("fight", [(3.0, 0.2, 10, 3, 6, True, 2, 9.0), (2.0, 0.2, 10, 3, 6, True, 2, 9.0), (3.0, 0.2, 1, 3, 6, True, 2, 9.0), (3.0, 0.2, 10, 3, 6, True, 1, 9.0),
+                                   (1.0, 0.75, 1, 3, 3, False, 10, 8.0), (1.0, 0.75, 1, 3, 4, False, 2, 8.0), (0.5, 0.5, 1, 3, 6, True, 4, 9.0)])
+def test_standing_totems_match_a_fight_that_is_rolled_out(fight):
+    assert rd.totems_standing(*fight) == pytest.approx(play(*fight), rel=0.08)
+
+
+def test_no_totem_stands_when_the_charges_never_add_up():
+    assert rd.totems_standing(3, 0.2, 1, 3, 3, True, 2, 9.0) == 0 == rd.totems_standing(3, 0.2, 1, 3, 2, False, 2, 9.0) == rd.totems_standing(0, 0.2, 1, 3, 6, True, 2, 9.0)
+    assert rd.totems_standing(500, 0.2, 1, 3, 6, True, 2, 9.0) == pytest.approx(2, abs=0.05)
+
+
+def test_what_the_player_does_beside_a_totem_is_counted_once():
+    """A Firestorm in a totem leaves the caster time for another skill, which was added per totem and then once more."""
+    storm = fact("Firestorm", ["Spell", "Damage", "UsedByTotem"], {"firestorm_max_number_of_storms": 1}, main=True, skill=2)
+    data = {"facts": [storm, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=2, duration=6), FILLER_ROW], "charges": {}, "enemy": {}, "lines": ["No Charge requirement for placing Totems"]}
+    got = rd.model(data, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+    assert got["split"] == {"Firestorm": 1700, "Mace Strike": pytest.approx(1000 * (1 - 2 / 8 * 1.0))}  # placing two totems of 8 s takes 1 s each
+    alone = rd.model({**data, "facts": data["facts"][:2], "rows": data["rows"][:1]}, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+    assert alone["reachable_boss_dps"] == 1700 and not any("other buttons" in x["factor"] for x in alone["limits"])
+
+
+def test_the_strongest_ignite_counts_once_for_all_totems():
+    data = {"facts": [TOTEM_SPELL, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=2, ignite_dps=400, ignite_duration=4), FILLER_ROW], "charges": {}, "enemy": {},
+            "lines": ["No Charge requirement for placing Totems"]}
+    got = rd.model(data, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+    assert got["main_skill_dps"] == pytest.approx((600 * 2 + 400) * 0.85) and limit(got, "one Ignite")["value"] == 0.8
+
+
+@pytest.mark.parametrize("bond", [False, True])
+def test_the_skill_beside_a_totem_is_used_only_as_often_as_mana_allows(bond):
+    lines = ["No Charge requirement for placing Totems"] if bond else ON_HIT
+    data = {"facts": [TOTEM_SPELL, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=2), {**FILLER_ROW, "mana_cost": 50}], "charges": {"power_max": 6}, "enemy": {}, "lines": lines}
+
+    def at(regen):
+        return rd.model(data, {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": 75, "mana_regen": regen}, "skills": [{"index": 1, "spirit_reserved": 75}]})
+
+    rich, poor = at(100), at(50)  # 50 mana x 2 uses a second. Two free totems of 8 s take a quarter of the time to place, and mana comes back meanwhile
+    assert not any("mana for" in x["factor"] for x in rich["limits"]) and limit(poor, "mana for Mace Strike")["value"] == pytest.approx(0.5 / 0.75 if bond else 0.5, abs=1e-3)
+    assert poor["split"]["Mace Strike"] == pytest.approx(500 if bond else rich["split"]["Mace Strike"] / 2, rel=0.1)
+    assert poor["main_skill_dps"] == rich["main_skill_dps"] if bond else poor["main_skill_dps"] < 0.7 * rich["main_skill_dps"]
+
+
+@pytest.mark.parametrize(("lasts", "whole"), [(3000, 0), (8000, 2), (11_900, 2), (12_000, 3)])
+def test_an_offering_gives_whole_charges(lasts, whole):
+    offering = fact("Pain Offering", ["Offering"], {"base_skill_effect_duration": lasts}, group=3, cast_time=1.0, supports=[("Guatelitzi's Ablation", {"supported_offerings_grant_you_a_powercharge_every_x_ms": 4000})])
+    got = solve([TOTEM_SPELL, SPELL_TOTEM, offering], [row(1000, 1, skill=2, totem_limit=2)], charges={"power_max": 6})
+    assert limit(got, "charges per totem")["value"] == pytest.approx(whole / (lasts / 1000 + 1) / 3 * 8, abs=1e-3)
 
 
 def test_infusion_only_counts_with_a_source():

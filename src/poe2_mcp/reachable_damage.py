@@ -64,7 +64,7 @@ ASSUMED: dict[str, tuple[float, float, float, str]] = {
     "stuns_per_s": (0.0, 0.0, 1 / 15, "Heavy Stuns per second if the boss is much easier to stun than PoB2's Pinnacle boss"),
     "freezes_per_s": (0.0, 0.0, 1 / 12, "Freezes per second if the boss is much easier to freeze than PoB2's Pinnacle boss"),
     "minions_hitting": (0.7, 0.85, 1.0, "share of the time minions are alive and next to the boss"),
-    "totem_uptime": (0.7, 0.85, 1.0, "share of the time a totem stands and hits the boss"),
+    "totem_uptime": (0.7, 0.85, 1.0, "share of its time a standing totem hits the boss"),
     "fire_casts_per_s": (0.5, 1.0, 1.5, "Fire Spells cast per second to keep Raging Spirits coming"),
     "monster_skill": (0.0, 0.0, 1.0, "share of the time the monster uses its special attack instead of its basic attack, which the game data gives no rate for"),
     "dodges_per_s": (0.1, 0.2, 0.4, "dodge rolls per second in a boss fight"),
@@ -283,6 +283,59 @@ def _next_chance(every: float, spread: float, again: float) -> float:
     return need[-1]
 
 
+@lru_cache(maxsize=512)
+def totems_standing(hits_per_s: float, chance: float, together: int, need: int, most: int, lose_all: bool, allowed: int, life: float) -> float:
+    """Totems that stand on average when `need` whole charges buy one and each hit gives a charge by luck. `together` hits land at once
+    (a set of Embers). The next totem is placed as soon as there are charges and room; where the maximum takes all charges away, the
+    oldest one is replaced just before that. The odds of every state are worked out, so nothing is rolled."""
+    top = int(most) - 1 if lose_all else int(most)
+    if hits_per_s <= 0 or chance <= 0 or top < need or allowed < 1:
+        return 0.0
+    parts = 5 if allowed <= 2 else 3 if allowed <= 4 else 1  # a totem's time runs out in this many steps
+
+    def gain(c: int, left: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
+        c = c + 1 if c < top else 0 if lose_all else top
+        if c >= need and (len(left) < allowed or lose_all and c >= top):
+            return c - need, tuple(sorted((*(left if len(left) < allowed else left[1:]), parts)))
+        return c, left
+
+    luck = [math.comb(together, n) * chance**n * (1 - chance) ** (together - n) for n in range(together + 1)]
+    arrive, step = hits_per_s / together, parts / life
+    pace = arrive + allowed * step
+    states: list[tuple[int, tuple[int, ...]]] = [(0, ())]
+    index, moves = {states[0]: 0}, []
+    for c, left in states:  # grows while it is walked
+        to: dict[int, float] = {}
+
+        def add(state: tuple[int, tuple[int, ...]], share: float, to: dict[int, float] = to) -> None:
+            if state not in index:
+                index[state] = len(states)
+                states.append(state)
+            to[index[state]] = to.get(index[state], 0.0) + share
+
+        state = (c, left)
+        for n, share in enumerate(luck):
+            state = gain(*state) if n else state
+            add(state, share * arrive / pace)
+        for i in range(len(left)):
+            after, held = tuple(sorted(x for x in (*left[:i], left[i] - 1, *left[i + 1:]) if x)), c
+            if held >= need and len(after) < allowed:
+                after, held = tuple(sorted((*after, parts))), held - need
+            add((held, after), step / pace)
+        add((c, left), 1 - (arrive + len(left) * step) / pace)
+        moves.append(list(to.items()))
+    odds = [1 / len(states)] * len(states)
+    for _ in range(3000):
+        now = [0.0] * len(states)
+        for share, out in zip(odds, moves):
+            for j, w in out:
+                now[j] += share * w
+        moved, odds = sum(abs(a - b) for a, b in zip(odds, now)), now
+        if moved < 1e-7:
+            break
+    return sum(share * len(left) for share, (_, left) in zip(odds, states))
+
+
 def _landing(row: dict, stats: dict[str, float], boss: float) -> tuple[float, str] | None:
     """Share of PoB2's hits per second that find a boss of `boss` metres radius, for skills whose impacts are scattered
     over an area. The game data names both radii, the time between two impacts and how soon one enemy can be hit again."""
@@ -445,6 +498,8 @@ class _Case:
         self.rate = 0.0  # uses of the main skill per second in the loop
         self.parried = False  # the parried hits are already spent on charges
         self.pressed: dict[tuple, tuple[float, str, float]] = {}  # setup button -> (share of the time it takes, name, presses per second), each button once
+        self.by_hits: dict[str, tuple[float, float]] = {}  # charge -> (charges per second from the player's hits, chance of one per hit)
+        self.totem_feeds = True  # the totem's own hits may count as a source, which they cannot before the first one stands
         self.feeder: dict | None = None  # the skill used all the time to feed a trigger gem
         self.no_answer = ""  # the game data cannot settle how often the main skill is ready
         self.needs = ""  # what a lone boss does not give and without which the main skill deals nothing
@@ -531,7 +586,8 @@ class _Case:
                 self.note("limit", "Embers launch together", *told)
             burning = sum(dps for dps, _ in self._burns(row))
             burning = burning if burning <= _num(row.get("combined_dps")) else 0.0
-            return {**row, "salvo": told, "combined_dps": (_num(row.get("combined_dps")) - burning) * told[0] + burning, "average_damage": _num(row.get("average_damage")) * more, "hit_speed": rate}
+            return {**row, "salvo": told, "combined_dps": (_num(row.get("combined_dps")) - burning) * told[0] + burning, "average_damage": _num(row.get("average_damage")) * more, "hit_speed": rate,
+                    "together": int(most) if wait else 1}
 
         self.rows = {i: scaled(r, True) for i, r in self.rows.items()}
         self.others = [scaled(r, False) for r in self.others]
@@ -766,6 +822,7 @@ class _Case:
     def charge_income(self, kind: str, need: float = math.inf, swapped: bool = False) -> tuple[float, str]:
         """Charges of one kind per second on a lone boss that does not die, and where they come from. Never more than `need`."""
         found: list[tuple[float, str, dict | None, float]] = []  # charges/s, words, button, presses/s
+        self.by_hits.pop(kind, None)
         again = 0.0  # share of the charges that the use they pay for earns back
         seen: list[str] = []
         lines = [str(line).strip() for line in self.data.get("lines") or []]
@@ -800,7 +857,10 @@ class _Case:
                     per_s = up * self.guess("shocks_to_consume_per_s")
                     found.append((per_s, "Siphoning Strike on a Shocked enemy", fact, per_s))
                 if wait := _num(stats.get("supported_offerings_grant_you_a_powercharge_every_x_ms")):
-                    found.append((1000 / wait, "Guatelitzi's Ablation", None, 0))
+                    lasts = self.seconds(fact)  # an Offering that ends takes the charge it was working on along
+                    whole = math.floor(lasts * 1000 / wait + 1e-6)
+                    per_s = whole / (lasts + self.use_time(fact)) if lasts else 1000 / wait
+                    found.append((per_s, f"Guatelitzi's Ablation: {whole} whole charge{'s' if whole != 1 else ''} from each {lasts:.3g} s Offering" if lasts else "Guatelitzi's Ablation", None, 0))
                 if life := _num(stats.get("skill_leylines_lifetime_ms")):
                     cycle = (life + _num(stats.get("skill_leylines_respawn_time_ms"))) / 1000
                     found.append((self.guess("leylines") / cycle, f"{name} (stand on one for {life / 1000:g} s, it is back after {cycle - life / 1000:g} s)", None, 0))
@@ -821,7 +881,8 @@ class _Case:
             if m := re.search(rf"(?:(\d+)% chance to )?gain an? {kind} Charge (?:on|when you) (.+)", line, re.I):
                 chance, event, row = _num(m.group(1) or 100) / 100, m.group(2).lower(), self.base_row() or self.fill
                 if self.types & {"UsedByTotem", "SummonsTotem"}:  # the totem hits there, not the player
-                    row = self.fill if not self.guess("totem_hits_charge") else max((r for r in (self.base_row(), self.fill) if r), key=self.speed, default=None)
+                    feeds = self.guess("totem_hits_charge") and self.totem_feeds
+                    row = max((r for r in (self.base_row(), self.fill) if r), key=self.speed, default=None) if feeds else self.fill
                 per_s = 0.0
                 # Only events without a condition count: "when you Hit a Frozen enemy" is not every hit.
                 if re.fullmatch(r"heavy stun(?:ning)?(?: (?:an enemy|enemies|(?:a |an )?(?:rare or )?unique enem(?:y|ies)))?", event):
@@ -832,7 +893,10 @@ class _Case:
                     per_s = sum(self.infusion_income(e, self.speed(row) if row else 1.0)[0] for e in self.eats_infusions())
                 if per_s:
                     found.append((per_s * chance, line, None, 0))
-                else:
+                    if "hit" in event and row:
+                        had = self.by_hits.get(kind, (0.0, 0.0))
+                        self.by_hits[kind] = had[0] + per_s * chance, max(had[1], per_s * chance / self.speed(row))
+                elif "hit" not in event or row:  # with no hits of the player it is known to give nothing
                     seen.append(line)
             elif m := re.search(rf"gain (\d+) {kind} Charges? every (?:(\d+(?:\.\d+)?) )?seconds?(.*)", line, re.I):
                 if m.group(3).strip():
@@ -858,6 +922,8 @@ class _Case:
         elif not found:
             total += self.guess("charges_per_s")
         total *= (1 + extra) / (1 - saved) / (1 - again)
+        if kind in self.by_hits:
+            self.by_hits[kind] = self.by_hits[kind][0] * (1 + extra) / (1 - saved) / (1 - again), self.by_hits[kind][1]
         text = " + ".join(f[1] for f in found) or ("" if seen else f"could not find a source of {kind.title()} Charges in this build that works on a lone boss")
         text += f"; +{extra:.0%} additional charges" if extra and found else ""
         text += f"; Blood Rage turns the Rage of the strikes back into {again:.0%} of the charges" if again and found else ""
@@ -1236,8 +1302,9 @@ def _totem(c: _Case) -> bool:
     free = any("No Charge requirement for placing Totems" in line for line in lines)  # Ancestral Bond
     life = c.seconds(totem, "base_totem_duration") or 8.0
     if carried:
+        beside, c.fill = c.fill, None  # what the player does meanwhile is counted once, below
         _normal(c)
-        one, skill = c.dps, c.name
+        one, skill, c.fill = c.dps, c.name, beside
     else:
         socket = next((r for r in c.others if r["group"] == c.main.get("group")), None)
         if not socket:
@@ -1248,16 +1315,43 @@ def _totem(c: _Case) -> bool:
     kinds = ("power", "endurance") if any("power_or_endurance" in k for k in stats) else ("endurance",)
     if free:
         return _bonded(c, totem, one, skill, _num((c.base_row() or {}).get("totem_limit")) or _num(c.off.get("totems_allowed")) or 2 * allowed, life)
-    got = {kind: c.charge_income(kind, need * allowed / life) for kind in kinds}
+    c.press_setup()
+    _own_mana(c)
+
+    def earned() -> dict[str, tuple[float, str]]:
+        found = {kind: c.charge_income(kind, need * allowed / life) for kind in kinds}  # with no source in the build the first totem is never placed
+        return {kind: (0.0 if text.startswith("could not find") else rate, text) for kind, (rate, text) in found.items()}
+
+    c.totem_feeds = False
+    got = earned()
+    if c.guess("totem_hits_charge") and any(rate for rate, _ in got.values()):  # its own hits only help once something else has paid for the first one
+        c.totem_feeds = True
+        got = earned()
+    full: dict[str, tuple[float, bool]] = {}
     for kind in kinds:
         most = _num(c.charges.get(f"{kind}_max")) or 3
-        if any(re.search(rf"Lose all {kind} Charges on reaching maximum", line, re.I) for line in lines) and most <= need:
+        full[kind] = most, any(re.search(rf"Lose all {kind} Charges on reaching maximum", line, re.I) for line in lines)
+        if full[kind][1] and most <= need:
             got[kind] = 0.0, f"all {kind.title()} Charges are lost at the maximum of {most:g}, so {need:g} are never there to spend"
     paid = max(kinds, key=lambda kind: got[kind][0])
     income, source = got[paid]
-    up = min(allowed, income / need * life)
+    by_hits, chance = c.by_hits.get(paid, (0.0, 0.0)) if income else (0.0, 0.0)
+    steady, others = max(0.0, income - by_hits), c.busy
+    place = c.use_time(totem) or 0.5
+    together = int(_num((c.fill or {}).get("together")) or 1)
+    up = 0.0
+    for _ in range(4):  # placing takes time from the hits that pay for the next one
+        busy = min(0.9, others + up / life * place)
+        income = steady + by_hits * (1 - busy)
+        up = min(allowed, income / need * life)
+        if by_hits and 0 < chance < 1:
+            up = min(up, totems_standing(float(f"{income / chance:.4g}"), round(chance, 4), together, int(need), int(full[paid][0]), full[paid][1], int(allowed), round(life, 2)))
+    uneven = bool(by_hits and 0 < chance < 1)
+    if up and place and not totem.get("is_main"):
+        c.pressed[(totem["group"], totem["skill"])] = up / life * place, str(name), up / life
     c.note("limit", f"{need:g} charges per totem", up, f"{name}: {need:g} charges each, {allowed:g} at once, each lasts {life:.0f} s",
-           f"min({allowed:g}, {income:.2f} charges/s / {need:g} x {life:.0f} s) = {up:.2f} totems on average ({source})")
+           (f"{income:.2f} charges/s / {need:g} x {life:.0f} s would keep {income / need * life:.2f} up; with whole charges and uneven luck {up:.2f} stand on average ({source})" if uneven else
+            f"min({allowed:g}, {income:.2f} charges/s / {need:g} x {life:.0f} s) = {up:.2f} totems on average ({source})"))
     if not up:
         c.needs = " or ".join(kind.title() for kind in kinds) + " Charges"
         c.dps = 0.0
@@ -1266,7 +1360,7 @@ def _totem(c: _Case) -> bool:
     pause = _num(stats.get("ancestral_warrior_totem_total_use_time_%_as_idle_after_animation")) / 100
     per_charge = _num(stats.get("spell_totem_damage_+%_final_per_power_charge_consumed")) if paid == "power" else 0.0
     one *= 1 + per_charge / 100 * need
-    c.dps = one / (1 + pause) * up * c.guess("totem_uptime") + c.fill_dps
+    _standing(c, one, up, pause)
     if pause:
         c.note("limit", "pause between warriors", 1 / (1 + pause), f"{name}: the warriors stand still for {pause:.0%} of their attack time after each attack", f"{one:,.0f} / {1 + pause:g}")
     if per_charge:
@@ -1274,6 +1368,38 @@ def _totem(c: _Case) -> bool:
     c.rate = c.speed(c.base_row()) * up if c.base_row() else 0.0
     c.loop = f"Place {name} (with {skill}) whenever you have {need:g} charges." + (f" Use {c.fill_name} yourself." if c.fill else "")
     return True
+
+
+def _own_mana(c: _Case) -> None:
+    """The totem pays once when it is placed, but the player's own skill beside it pays for every use, for as long as the fight lasts."""
+    back = (c.held.get("defense") or {}).get("mana_regen")
+    cost = _num((c.fill or {}).get("mana_cost"))
+    if not c.fill or back is None or not cost or _num((c.held.get("character") or {}).get("level") or 90) < 45:
+        return
+    uses = (c.speed(c.fill) if "together" in c.fill else _num(c.fill.get("cast_rate")) or c.speed(c.fill)) * (1 - c.busy)  # mana also comes back while other buttons are pressed
+    spend = cost * uses
+    share = min(1.0, _num(back) / spend) if spend else 1.0
+    if share > 0.995:
+        return
+    c.note("limit", f"mana for {c.fill['name']}", share, "your own skill costs mana at every use, and a long fight empties the pool",
+           f"{_num(back):.0f} mana per second regenerated / ({cost:.0f} x {uses:.2f} uses/s) = {share:.0%} of the uses")
+    c.fill = {**c.fill, "combined_dps": c.at(c.fill, c.speed(c.fill) * share), "speed": _num(c.fill.get("speed")) * share, "hit_speed": c.speed(c.fill) * share}
+
+
+def _standing(c: _Case, one: float, up: float, pause: float) -> None:
+    """Damage of `up` equal totems, and of the player beside them. Totems hit on while the player places, curses or builds charges. Only the
+    strongest Ignite and Bleeding on an enemy deal damage, so those of a second totem add nothing."""
+    main = "UsedByTotem" in c.types
+    rows = [r for i, r in c.rows.items() if i == c.base_index() or c.kind(i)[0] == "with"] if main else [next(r for r in c.others if r["group"] == c.main.get("group"))]
+    bare = _num(rows[0].get("combined_dps")) if rows else 0.0
+    burning = sum(max((c._burns(r)[n][0] for r in rows), default=0.0) for n in (0, 1))
+    share = burning / max(bare, burning) if not main else burning / max(_num(c.dps), burning, 1e-9)  # `one` is this damage, raised by the charges spent
+    hits, uptime = one * (1 - share), c.guess("totem_uptime")
+    if burning and up > 1:
+        c.note("limit", "one Ignite or Bleeding for all totems", (up * (1 - share) + share) / up, "only the strongest Ignite and the strongest Bleeding on an enemy deal damage",
+               f"hits {_num(hits):,.0f} x {up:.2f} totems + {_num(one * share):,.0f} once")
+    c.fixed = c.fixed + (hits * up + one * share * min(1.0, up)) / (1 + pause) * uptime
+    c.dps = _Dealt({}) + c.fill_dps
 
 
 def _bonded(c: _Case, totem: dict, one: float, skill: str, allowed: float, life: float) -> bool:
@@ -1290,7 +1416,11 @@ def _bonded(c: _Case, totem: dict, one: float, skill: str, allowed: float, life:
         c.loop = f"{name} cannot be placed: with Ancestral Bond it needs {each:.0f} free Spirit." + (f" Use {c.fill_name}." if c.fill else "")
         return True
     pause = _num(_set_stats(totem).get("ancestral_warrior_totem_total_use_time_%_as_idle_after_animation")) / 100
-    c.dps = one / (1 + pause) * up * c.guess("totem_uptime") + c.fill_dps
+    c.press_setup()
+    if (place := c.use_time(totem) or 0.5) and not totem.get("is_main"):
+        c.pressed[(totem["group"], totem["skill"])] = up / life * place, str(name), up / life
+    _own_mana(c)
+    _standing(c, one, up, pause)
     c.rate = c.speed(c.base_row()) * up if c.base_row() else 0.0
     c.loop = f"Keep {up:g} {name}{'s' if up > 1 else ''} (with {skill}) standing: each lasts {life:.0f} s and costs no charges." + (f" Use {c.fill_name} yourself." if c.fill else "")
     return True
@@ -2012,7 +2142,7 @@ def _shared(c: _Case) -> None:
     """Effects that sit on top of any loop: setup buttons, shock, Corrupted Blood and Impale."""
     row = c.base_row()
     c.press_setup()
-    if c.busy > 0.005 and not c.off.get("minion"):
+    if c.busy > 0.005 and not c.off.get("minion") and (_num(c.dps) or not c.fixed):  # nothing else to do: no time is lost
         also = [f"{name} about every {1 / per_s:.0f} s" if per_s < 0.7 else f"{name} about {per_s:.1f} times per second" for _, name, per_s in c.pressed.values() if name not in c.loop]
         if also:
             c.loop += f" Fit in {', '.join(also[:-1]) + ' and ' + also[-1] if len(also) > 1 else also[0]}."
@@ -2152,7 +2282,8 @@ def model(data: dict, stats: dict) -> dict[str, Any]:
         "assumptions": ([f"The range is too wide to be a forecast. One thing decides it: {decided}. Find that out for this build first."] if decided else [])
         + list(dict.fromkeys(mid.assumptions)) + [
             f"One boss ({(data.get('enemy') or {}).get('boss') or 'PoB2 default'}), starting with no charges, corpses or stacks.",
-            "Running out of mana, dodging and walking are not included.",
+            ("Dodging and walking are not included, and mana only for the skill beside the totems." if any(x["factor"].startswith("mana for ") for x in mid.limits)
+             else "Running out of mana, dodging and walking are not included."),
         ],
         "confidence": "estimated" if mid.guessed else "derived" if mid.limits or mid.boosts else "measured",
         "loop": mid.loop,
@@ -2283,7 +2414,7 @@ def remeasure(client: Any, build_id: str, context: dict, stats: dict | None = No
         result = remeasure(client, build_id, context)        # same keys as reachable_damage
 
     `context` is the one of the build before the change; it is not altered and serves any number of calls. `stats` are only
-    looked at for minion builds and are fetched when they are missing. When the change adds or removes a skill, everything is
+    looked at for minion and totem builds and are fetched when they are missing. When the change adds or removes a skill, everything is
     measured as in `reachable_damage`. A part or a second filler is left out only when it would change nothing even with a
     hundred times its damage (a row at 0 DPS: with a hundred times that of the strongest row), so only a change that makes
     a left-out row stronger than that could give an old number. Parts that were left out are not listed in `limits`.
@@ -2292,6 +2423,9 @@ def remeasure(client: Any, build_id: str, context: dict, stats: dict | None = No
     row = next((r for r in context.get("rows") or [] if main and (r["group"], r["skill"], r["stat_set"]) == (main["group"], main["skill"], main.get("stat_set") or 1) and not r.get("stages")), None)
     if not main or not row or main.get("minion") or set(main.get("types") or []) & {"Minion", "CreatesMinion", "Triggers"}:
         return reachable_damage(client, build_id, stats)
+
+    if stats is None and set(main.get("types") or []) & {"UsedByTotem", "SummonsTotem"}:
+        stats = client.call("get_stats", build_id=build_id)["stats"]  # Spirit and mana decide how many stand and what feeds them
 
     def as_stats(rows: list[dict]) -> dict:
         own = next((r for r in rows if (r["group"], r["skill"], r["stat_set"]) == (main["group"], main["skill"], main.get("stat_set") or 1) and not r.get("stages")), row)

@@ -53,7 +53,8 @@ def offering(conn: sqlite3.Connection, charges: list[str], level: int, blocked: 
     if not host or not bones:
         return None
     life = re.search(r"sacrifice_%_life_on_skill_use = (\d+)", s["stats_text"])
-    return {"support": s["name"], "host": host, "skeletons": bones, "charge": m.group(1).title(), "seconds": int(m.group(2)) / 1000, "life": int(life.group(1)) if life else 0}
+    back = re.search(r"recover_%_life_and_mana_per_minute_for_supported_offering_lifetime = (\d+)", s["stats_text"])
+    return {"support": s["name"], "host": host, "skeletons": bones, "charge": m.group(1).title(), "seconds": int(m.group(2)) / 1000, "life": int(life.group(1)) if life else 0, "back": int(back.group(1)) / 60 if back else 0.0}
 
 
 def _places_totems(skill: dict[str, Any]) -> bool:
@@ -67,7 +68,9 @@ def prepare(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[st
     if not need or need["kind"] != "charges" or by_skill:
         return []
     out = "uniques are left out" if limits.get("no_uniques") else "the player buys nothing" if no_spending(limits) else ""
-    if not out and (found := wearable(conn, need["charges"], level)):
+    # An item that pays on Hit needs a second button for a skill that hits: the totem cannot place itself.
+    alone = _places_totems(skill) and limits.get("max_buttons") is not None and int(limits["max_buttons"]) < 2
+    if not out and not alone and (found := wearable(conn, need["charges"], level)):
         item = found[0]
         client.call("equip_item", build_id=build_id, slot_name=item["slot"], raw_text=db.get_unique_by_name(conn, item["name"])["raw_text"])
         skill["charge_source"] = _worn(skill, item)
@@ -90,11 +93,28 @@ def prepare(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[st
     taken = skill_sources.apply_grant(client, conn, build_id, bond, level)
     skill["charge_source"] = {
         "kind": "keystone", "source": bond["name"], "grant": bond, "gives": f"{skill['gem']} needs no Charges",
-        "how_to_use": f"Place {skill['gem']} once per fight and again when it runs out. No Charges are needed, so use your other skill all the time.",
+        "how_to_use": _placed(skill["gem"], skill["charges"][2], alone),
         "costs": f"{points} passive point{'s' if points != 1 else ''} for the way there, and each totem reserves {bond['spirit']:.0f} Spirit while it stands.",
-        "why": f"{bond['name']} was taken because {out or 'no item gives the charges'}: with it totems cost no Charges.",
+        "why": f"{bond['name']} was taken because {out or ('one button leaves no room for a skill of your own that hits and builds them' if alone else 'no item gives the charges')}: with it totems cost no Charges.",
     }
     return taken
+
+
+def _placed(gem: str, lasts: float, alone: bool) -> str:
+    return f"Place {gem} when the fight starts and again every {lasts:g} s, as soon as it runs out." + ("" if alone else " Use your other skill all the time.")
+
+
+def settle(skill: dict[str, Any], reach: dict[str, Any] | None) -> None:
+    """Passives and supports change how long a totem lasts, so what the player is told takes the time of the finished build."""
+    told = " ".join([str((reach or {}).get("loop")), *(str(x.get("source")) for x in (reach or {}).get("limits") or [])])
+    if not skill.get("charges") or not (found := re.search(r"each lasts (\d+(?:\.\d+)?) s", told)):
+        return
+    skill["charges"] = (*skill["charges"][:2], float(found.group(1)))
+    if (pays := skill.get("charge_source") or {}).get("kind") == "keystone":
+        partner, before = skill.get("partner") or {}, pays["how_to_use"]
+        pays["how_to_use"] = _placed(skill["gem"], skill["charges"][2], not partner)
+        if partner.get("main_step") == before:
+            partner["main_step"] = pays["how_to_use"]
 
 
 def _worn(skill: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
@@ -154,7 +174,7 @@ def add_offering(client: Any, conn: sqlite3.Connection, build_id: str, skill: di
     skill["charge_source"] = {
         "kind": "support", "source": found["support"], "gives": f"One {found['charge']} Charge every {found['seconds']:g} seconds while the Offering stands",
         "how_to_use": use, "host": found["host"], "charge": found["charge"],
-        "costs": f"{found['life']}% of your Life each time you use the Offering, and one skeleton for the spike. {found['support']} is a lineage support, a rare drop. {_PRICE}",
+        "costs": f"{found['life']}% of your Life each time you use the Offering{_returned(found)}, and one skeleton for the spike. {found['support']} is a lineage support, a rare drop. {_PRICE}",
         "why": f"{found['support']} on {found['host']} was chosen because no other skill gem gives these charges on a lone boss.",
     }
     return [
@@ -162,6 +182,10 @@ def add_offering(client: Any, conn: sqlite3.Connection, build_id: str, skill: di
         {"supports": [], "role": "Minion", "skill": bones[0], "gem_level": bones[1], "spirit": round(bones[2]), "damage_pct": 0.0, "toughness_pct": 0.0,
          "note": f"One is enough: {found['host']} needs a skeleton to stand on."},
     ]
+
+
+def _returned(found: dict[str, Any]) -> str:
+    return f" (while it stands you get {found['back']:g}% of your Life and Mana back per second)" if found["back"] else ""
 
 
 def others(conn: sqlite3.Connection, need: dict[str, Any], skill: dict[str, Any], level: int, limits: dict[str, Any], blocked: Any) -> list[str]:
@@ -173,7 +197,7 @@ def others(conn: sqlite3.Connection, need: dict[str, Any], skill: dict[str, Any]
     if _places_totems(skill) and (bond := keystone(conn)) and bond["name"] != used:
         out.append(f"{bond['name']} (keystone: totems cost no Charges and reserve {bond['spirit']:.0f} Spirit each)")
     if (found := offering(conn, need["charges"], level, blocked)) and found["support"] != used:
-        out.append(f"{found['support']} on {found['host']} (lineage support, a {found['charge']} Charge every {found['seconds']:g} seconds, {found['life']}% of Life per use{'; ruled out: ' + spent if spent else ''})")
+        out.append(f"{found['support']} on {found['host']} (lineage support, a {found['charge']} Charge every {found['seconds']:g} seconds, {found['life']}% of Life per use{_returned(found)}{'; ruled out: ' + spent if spent else ''})")
     for r in conn.execute("SELECT name, stats_text, anoint_recipe_json FROM passives WHERE is_notable = 1 AND ascendancy = '' ORDER BY name"):
         line = next((ln.strip() for ln in str(r["stats_text"]).splitlines() if re.match(rf"Gain an? ({'|'.join(need['charges'])}) Charge when you (?:consume|Heavy Stun)", ln.strip(), re.I)), None)
         if line:

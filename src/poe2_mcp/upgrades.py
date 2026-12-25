@@ -1629,6 +1629,38 @@ def advice(
     }
 
 
+def _paid_by_the_player(client: PoB2Client, work: str, stats: dict[str, Any], nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """PoB2 shows a totem's damage, and a totem pays no mana for its hits. The skill the player uses beside it does, and often feeds it, so
+    a passive that touches mana is measured again on the whole loop. `work` is a copy that is thrown away."""
+    from poe2_mcp import headline
+
+    if not float((stats.get("offense") or {}).get("totems_allowed") or 0):
+        return nodes
+    before, out = None, []
+    for n in nodes:
+        if not re.search(r"\bmana\b", " ".join(map(str, n["stats"])), re.I):
+            out.append(n)
+            continue
+        if before is None:
+            before = float(headline.measure(client, work, client.call("get_stats", build_id=work)["stats"]).get("reachable_boss_dps") or 0)
+        if not before:
+            return nodes
+        copy = client.call("clone_build", source_build_id=work)["build_id"]
+        try:
+            after = client.call("modify_passives", build_id=copy, alloc_ids=[n["node_id"]], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={})["stats"]
+            reach = headline.measure(client, copy, after)
+        except (RuntimeError, ValueError):
+            out.append(n)
+            continue
+        finally:
+            client.call("delete_session", build_id=copy)
+        change = (float(reach.get("reachable_boss_dps") or 0) / before - 1) * 100
+        dry = next((x["factor"] for x in reach.get("limits") or [] if x["factor"].startswith("mana for ")), "")
+        out.append({**n, "pct_dps": round(change, 2)} | ({"warning": " ".join(filter(None, [
+            n.get("warning"), f"There is then too little {dry}, the skill you use beside the totems: {after['defense'].get('mana_regen') or 0:,.0f} mana comes back per second."]))} if dry and change < -1 else {}))
+    return out
+
+
 def mana_cost_unknown(stats: dict[str, Any]) -> str | None:
     """The main skill's name when PoB2 reads its mana cost as the 0 it copies from a crossbow Load skill, else None."""
     from poe2_mcp import rotation_cost
@@ -1925,6 +1957,7 @@ def find_upgrades(
         work, locked = support_review.locked_copy(client, build_id)
         try:
             tree = optimizer.optimize_passives(client, conn, work, max_distance=5, objective=objective, top_n=5, max_candidates=30)
+            passed = _paid_by_the_player(client, work, stats, tree["top_nodes"])
         finally:
             client.call("delete_session", build_id=work)
         passive_note = tree.get("attribute_warning")
@@ -1938,7 +1971,7 @@ def find_upgrades(
                 **({"needs_respec": f"Needs {n['points_cost']} points and about {points_left} are free: take {n['points_cost'] - points_left} from weaker passives (a respec costs gold). Measured at level {level}."}
                    if n["points_cost"] > points_left and not BUILD_ORIGIN.get(build_id, {}).get("passives_not_loaded") else {}),
             }
-            for n in tree["top_nodes"]
+            for n in passed
             if n["score"] > 0
             # A keystone changes how the build plays: a small measured gain is no reason to take one.
             and _weight({"damage_pct": n["pct_dps"], "toughness_pct": n["pct_ehp"]}, goal) >= (_MIN_GAIN if n.get("node_type") == "Keystone" else 1)
