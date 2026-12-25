@@ -210,7 +210,8 @@ def test_an_imported_totem_build_is_judged_by_the_spell_in_the_totem():
     offense = out["stats"]["offense"]
     assert offense["main_skill_name"] == "Comet" and offense["combined_dps"] > 0 and "used by Spell Totem" in out["main_skill_note"]
     quoted = server.get_build_stats(out["build_id"])["dps_to_quote"]
-    assert quoted["main_skill"] > 0 and "Spell Totem" in quoted["note"]
+    # Nothing in this character gives the charges a Spell Totem costs, so on a lone boss it never stands.
+    assert quoted["pob2"]["main_skill"] > 0 and quoted["main_skill"] == 0 and "Power or Endurance Charges" in quoted["note"]
     from poe2_mcp import upgrades
 
     stats = get_pob_client().call("get_stats", build_id=out["build_id"])["stats"]

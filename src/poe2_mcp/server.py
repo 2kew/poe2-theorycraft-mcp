@@ -17,7 +17,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
-from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, health, impale, interactions, keywords, ledger, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, skill_sources, trade_search, upgrades, web_guide, workflows
+from poe2_mcp import build_planner, build_review, combat_sim, damage_coverage, datamine, db, drafting, feel_audit, gearing, guide_preflight, guides, headline, health, impale, interactions, keywords, ledger, legality, mechanic_sandbox, optimizer, profiles, progression_validation, rotation_cost, saved_builds, skill_sources, trade_search, upgrades, web_guide, workflows
 from poe2_mcp.config import AGENT_PLAYBOOK_PATH, DB_PATH, GUIDES_DIR, WORKSPACE_ROOT
 from poe2_mcp.guide_schema import BuildGuideSpec, decode_guide_share_code
 from poe2_mcp.item_classes import singular
@@ -1052,9 +1052,10 @@ def get_build_stats(
     `damage_not_counted` lists the damage PoB2 leaves out of the DPS shown, by mechanic. Read it before quoting or
     comparing DPS: a guide must answer every entry in `damage_gaps`. `counted_but_has_no_effect` is damage to remove.
 
-    `reachable_damage` is what the main skill can keep up on a lone boss from an empty start: charges, corpses, Glory,
-    cooldowns and placement limits taken off, the skill's own second hit, stages and Shock added, each with its arithmetic.
-    Compare builds on `reachable_boss_dps`, not on combined_dps, and give its `range` when `confidence` is "estimated",
+    Quote `dps_to_quote`: `main_skill` is the named skill alone on a lone boss, `whole_build` everything together with the split
+    by skill, `pob2` what PoB2 shows. The grade and the draft use the same number.
+    `reachable_damage` shows where it comes from: charges, corpses, Glory, cooldowns, uptime and placement limits taken off, the
+    skill's own second hit, stages and Shock added, each with its arithmetic. Give the `range` when `confidence` is "estimated",
     or `range_decided_by` when that is there: then one unknown thing decides the number and the range says little.
     `needs` names something the skill cannot work without and this build lacks (corpses, charges): fix that first. With
     `confidence` "none" the game data cannot settle it: say so, and do not present combined_dps as what the build deals."""
@@ -1075,6 +1076,7 @@ def get_build_stats(
             out["dps_to_quote"] = {"main_skill": None, "all_skills_together": None, "note": setup["unverified"]}
         elif out["dps_to_quote"].get("main_skill") is not None:
             out["dps_to_quote"] = {
+                **({"totems_allowed": n} if (n := out["dps_to_quote"].get("totems_allowed")) else {}),
                 "main_skill": round(setup["without_setup"], 1), "all_skills_together": None,
                 "with_setup": round(setup["with_setup"], 1),
                 "mapping_estimate": (setup.get("mapping") or {}).get("dps"),
@@ -1094,7 +1096,9 @@ def get_build_stats(
                 "Measure setup time, timed extractions and blade uptime before comparing it to ordinary attacks.")
         else:
             quote["note"] = "Duplicity requires incoming hits. Its snapshot cannot establish sustained damage."
-    out["reachable_damage"] = _reachable(client, build_id, res["stats"])
+    out["reachable_damage"] = headline.measure(client, build_id, res["stats"])
+    if name not in ("Blade Vortex", "Duplicity") and not setup.get("unverified"):
+        out["dps_to_quote"] = headline.quote(out["dps_to_quote"], res["stats"], out["reachable_damage"])
     out["damage_not_counted"] = {"note": damage_coverage.NOTE, **missing} if missing else {"note": "Nothing: PoB2 counts every damage line it found on this build."}
     from poe2_mcp.skill_windows import measure_window
     window = measure_window(client, build_id, res["stats"], active_seconds=active_seconds, period_seconds=period_seconds)
@@ -1107,16 +1111,6 @@ def get_build_stats(
     return out
 
 
-def _reachable(client: Any, build_id: str, stats: dict[str, Any]) -> dict[str, Any]:
-    """The reachable damage, or why it could not be worked out: PoB2 failing on one odd skill must not hide the stats."""
-    from poe2_mcp.reachable_damage import reachable_damage
-
-    try:
-        return reachable_damage(client, build_id, stats)
-    except Exception as exc:  # reported to the caller, not swallowed
-        return {"sheet_dps": (stats.get("offense") or {}).get("combined_dps"), "reachable_boss_dps": None, "confidence": "none", "error": f"{type(exc).__name__}: {exc}"}
-
-
 def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
     """Which of PoB2's damage numbers to quote, because three different ones sit side by side."""
     off = stats.get("offense") or {}
@@ -1126,24 +1120,24 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
     ticked = [g for g in stats.get("skills") or [] if g.get("include_in_full_dps") and g.get("enabled", True)]
     main_ticked = any(g.get("is_main") for g in ticked)
     words = (
-        f"Quote combined_dps ({main:,.0f}) for {name}: its hits plus the ailments PoB2 counts. total_dps is the hits alone."
+        f"combined_dps ({main:,.0f}) is {name} used without a pause: its hits plus the ailments PoB2 counts. total_dps is the hits alone."
     )
     if off.get("shows_average_damage"):
         words = (
-            f"Quote combined_dps ({main:,.0f}) per second. PoB2 shows {name}'s damage per use: average_damage ({float(off.get('average_damage') or 0):,.0f}) is one use, "
+            f"combined_dps is {main:,.0f} per second. PoB2 shows {name}'s damage per use: average_damage ({float(off.get('average_damage') or 0):,.0f}) is one use, "
             "and combined_dps is that at the rate the skill can be used. Quote average_damage only when you talk about one use, such as a finisher."
         )
     all_skills = main
     trigger = off.get("trigger") or {}
     carrier = next((g for g in stats.get("skills") or [] if g.get("is_main")), {})
     if trigger:
-        words = f"Quote combined_dps ({main:,.0f}). " + skill_sources.trigger_text(trigger, name) + (f" {trigger['note']}" if trigger.get("note") else "")
+        words = f"combined_dps is {main:,.0f}. " + skill_sources.trigger_text(trigger, name) + (f" {trigger['note']}" if trigger.get("note") else "")
     elif next((a for a in carrier.get("active_skills") or [] if a.get("carried") and a["index"] == carrier.get("main_active_skill")), None):
         words += f" {name} is used by {carrier['gems'][0]['name']}, not by the player."
     if trigger.get("other_skills_dps"):
         pass  # the skills ticked for Full DPS are already in combined_dps
     elif full > 0 and str((off.get("minion") or {}).get("note") or "").startswith("combined_dps is all the minions"):
-        words = f"Quote combined_dps ({main:,.0f}): every minion of the build together, already including full_dps."
+        words = f"combined_dps ({main:,.0f}) is every minion of the build together, already including full_dps."
     elif full > 0 and not off.get("shows_average_damage"):
         all_skills = full if main_ticked else full + main
         names = ", ".join(dict.fromkeys(str(e.get("name")) for e in off.get("full_dps_breakdown") or [] if e.get("name")))
@@ -1170,7 +1164,7 @@ def _dps_to_quote(stats: dict[str, Any]) -> dict[str, Any]:
         hits = float(off.get("total_dps") or 0)
         words += (
             f" combined_dps is one totem's hits ({hits:,.0f}) plus ailments as PoB2 counts them. Up to {totems:.0f} can be placed at once, "
-            f"so with all of them on the same enemies it is about {main + hits * (totems - 1):,.0f}. Say which one you quote."
+            f"so with all of them on the same enemies it is about {main + hits * (totems - 1):,.0f}."
         )
     return {"main_skill": round(main, 1), "all_skills_together": round(all_skills, 1), "note": words, **({"totems_allowed": int(totems)} if totems > 1 else {})}
 
@@ -1249,6 +1243,7 @@ def review_build(
     if stats:
         with _conn() as conn:
             findings.extend(check_limits(limits, None, stats, path="build", conn=conn))
+            findings.extend(guide_preflight.finding("error", f"review_{p['kind']}", "build", p["message"]) for p in legality.of_build(conn, stats))
             if baseline_build_id:
                 from poe2_mcp.discovery_experiment import budget_matched
                 before = client.call("get_stats", build_id=baseline_build_id)["stats"]
@@ -1866,7 +1861,7 @@ def audit_build_feel(
         }
     client = get_pob_client()
     res = client.call("get_stats", build_id=build_id)
-    reachable = None if rotation_dps else _reachable(client, build_id, res["stats"])
+    reachable = None if rotation_dps else headline.measure(client, build_id, res["stats"])
     with _conn() as conn:
         report = feel_audit.audit_build_feel(
             res["stats"],

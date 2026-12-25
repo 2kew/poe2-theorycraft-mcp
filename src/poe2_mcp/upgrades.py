@@ -15,7 +15,7 @@ import statistics
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, quest_rewards, support_review, trade_search
+from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, quest_rewards, skill_sources, support_review, trade_search
 from poe2_mcp.pob_client import PoB2Client
 
 GOALS = {"balanced": (1.0, 0.5), "damage": (1.0, 0.15), "survival": (0.3, 1.0)}
@@ -666,7 +666,7 @@ def support_upgrades(
     have = sum(1 for g in group.get("gems") or [] if g.get("support") and g.get("name"))
     found = optimizer.optimize_supports(
         client, conn, build_id, group_index=group["index"], top_n=8, progression_profile=profile, max_candidates=_SUPPORTS_TESTED,
-        max_mana_cost=max_mana_cost, support_sockets=support_review.support_sockets(level, have),
+        max_mana_cost=max_mana_cost, support_sockets=skill_sources.support_room(group, support_review.support_sockets(level, 0), have),
     )
     # The same damage baseline as gear and passives (every skill ticked for Full DPS together, the main one scaled by the
     # share of a fight its mana lasts), so their percentages compare. Each support's gain is scaled the same way.
@@ -1131,7 +1131,7 @@ def target_issues(
     wanted = _skill_key(expected) if expected else ""
     # PoB2 can name the selected gem's summon or totem skill instead of the gem; group membership alone is never a match.
     proxied = bool(shown) and bool(selected) and _skill_key(selected) == wanted and support_review.shows_skill(selected, shown)
-    matches_expected = bool(wanted) and (proxied or wanted == _skill_key(measured))
+    matches_expected = bool(wanted) and (proxied or wanted == _skill_key(measured) or skill_sources.names_the_measured_skill(conn, stats, expected))
 
     if expected and not matches_expected:
         owners = [g for g in groups if wanted in {_skill_key(n) for n in _actives(g)}]

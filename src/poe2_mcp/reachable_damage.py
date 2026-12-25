@@ -590,14 +590,22 @@ class _Case:
         return max(per_s, self.guess("freezes_per_s"))
 
     def rage_income(self) -> float:
-        """Rage per second from supports of the skill that is used most, on Melee Hits."""
-        gain = max((v for k, (v, _) in self.sup.items() if k == "gain_x_rage_on_melee_hit"), default=0.0)
-        row = self.base_row()
+        """Rage per second from supports of the skill that is used most, on Melee Hits. A main skill that waits for charges is not
+        used most: PoB2 shows its speed while it strikes, and in between only the other skill hits."""
+        waits = any(k.startswith("active_skill_requires_X_") for k in self.stats)
+        row, sup = (self.fill, _support_stats(_fact_of(self, self.fill)) if self.fill else {}) if waits else (self.base_row(), self.sup)
+        gain = max((v for k, (v, _) in sup.items() if k == "gain_x_rage_on_melee_hit"), default=0.0)
         return gain * self.speed(row) if row else 0.0
+
+    def fed_back(self, share: float) -> float:
+        """The part of its price that one full use of a charge eater earns again: its strikes gain Rage, and `share`% of that a charge."""
+        per = _num(self.stats.get("eviscerate_number_of_flickers_per_frenzy_charges_consumed"))
+        return min(0.9, per * max((v for k, (v, _) in self.sup.items() if k == "gain_x_rage_on_melee_hit"), default=0.0) * share / 100)
 
     def charge_income(self, kind: str, need: float = math.inf, swapped: bool = False) -> tuple[float, str]:
         """Charges of one kind per second on a lone boss that does not die, and where they come from. Never more than `need`."""
         found: list[tuple[float, str, dict | None, float]] = []  # charges/s, words, button, presses/s
+        again = 0.0  # share of the charges that the use they pay for earns back
         seen: list[str] = []
         lines = [str(line).strip() for line in self.data.get("lines") or []]
         for fact in self.buttons:
@@ -621,6 +629,7 @@ class _Case:
                         per_s = self.guess("marks_per_s")
                         found.append((per_s, "Sniper's Mark activated by a critical hit", fact, per_s))
                 if share := _num(stats.get("blood_rage_surpassing_chance_%_to_gain_frenzy_charge_per_rage_consumed")):
+                    again, before = self.fed_back(share), -1  # its rate is known, also when it is 0 for want of Rage
                     if rage := self.rage_income():
                         full = _num(self.charges.get("rage_max")) or 30
                         found.append((rage * share / 100, f"{name}: {share:g}% per Rage, {rage:.1f} Rage per second", fact, rage / full))
@@ -681,9 +690,10 @@ class _Case:
             total += self.guess("seen_charges_per_s")
         elif not found:
             total += self.guess("charges_per_s")
-        total *= (1 + extra) / (1 - saved)
+        total *= (1 + extra) / (1 - saved) / (1 - again)
         text = " + ".join(f[1] for f in found) or ("" if seen else f"could not find a source of {kind.title()} Charges in this build that works on a lone boss")
         text += f"; +{extra:.0%} additional charges" if extra and found else ""
+        text += f"; Blood Rage turns the Rage of the strikes back into {again:.0%} of the charges" if again and found else ""
         text += f"; {saved:.0%} of uses keep their charges" if saved and found else ""
         text = "; ".join(x for x in (text, unsure) if x)
         used = min(1.0, need / total) if total else 0.0
@@ -1881,10 +1891,9 @@ def model(data: dict, stats: dict) -> dict[str, Any]:
         "sheet_dps": round(sheet, 1),
         "reachable_boss_dps": round(mid.dps, 1),
         "range": [round(low, 1), round(high, 1)],
-        "named_skill": next(iter(split)),
-        "named_skill_dps": round(named, 1),
-        "named_skill_range": [round(min(ends), 1), round(max(ends), 1)],
-        "by_skill": [{"skill": name, "dps": round(dps, 1)} for name, dps in split.items()],
+        "main_skill_dps": round(named, 1),
+        "main_skill_range": [round(min(ends), 1), round(max(ends), 1)],
+        "split": {name: round(dps, 1) for name, dps in split.items()},
         "factor": round(mid.dps / sheet, 4) if sheet > 0 else None,
         "limits": mid.limits,
         "boosts": mid.boosts,

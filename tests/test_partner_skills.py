@@ -55,9 +55,8 @@ def test_a_draft_brings_the_partner_and_puts_it_before_the_main_skill():
             assert order.index("Whirling Slash") < order.index("Twister")
         groups = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["skills"]
         partner = next(g for g in groups if g["gems"] and g["gems"][0]["name"] == "Whirling Slash")
-        estimate = d["partner"]["on_one_boss"]
-        assert estimate["dps"] > d["guide_stage"]["damage_profiles"]["ordinary"]["dps"] and "full Whirlwind" in estimate["how"]
-        assert d["damage_budget"]["value"] < estimate["dps"]  # an estimate never buys a better grade
+        assert d["boss_damage"]["skill"] == "Twister" and "Whirlwind" in " ".join([d["boss_damage"]["what_you_do"], *d["boss_damage"]["what_limits_it"]])
+        assert d["measured"]["damage"] == d["boss_damage"]["dps"] == d["damage_budget"]["graded_value"]
         assert not partner.get("include_in_full_dps") and d["guide_stage"]["damage_profiles"]["ordinary"]["skill"].startswith("Twister")
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
@@ -73,10 +72,10 @@ def test_a_bomb_is_planted_before_the_skill_that_sets_it_off():
 def test_damage_that_repeats_without_a_pause_is_graded_on_what_one_boss_takes(skill, class_name):
     d = server.draft_stage(skill, 88, class_name)
     try:
-        profiles, estimate = d["guide_stage"]["damage_profiles"], d["partner"]["on_one_boss"]
-        assert 0 < estimate["dps"] < 0.6 * profiles["ordinary"]["dps"] and profiles["rotation"]["dps"] == estimate["dps"]
-        assert "Estimate" in estimate["how"] and d["damage_budget"]["value"] == estimate["dps"]
-        assert any("on_one_boss" in a for a in profiles["ordinary"]["assumptions"])
+        profiles, boss = d["guide_stage"]["damage_profiles"], d["boss_damage"]
+        assert 0 < boss["dps"] < 0.6 * profiles["ordinary"]["dps"] and profiles["rotation"]["dps"] == round(boss["dps"])
+        assert "Estimate" in profiles["rotation"]["method"] and d["damage_budget"]["graded_value"] == boss["dps"]
+        assert any("boss_damage" in a for a in profiles["ordinary"]["assumptions"])
     finally:
         get_pob_client().call("delete_session", build_id=d["build_id"])
 
@@ -111,7 +110,7 @@ def test_a_trigger_that_needs_dying_minions_brings_them_and_goes_off_no_faster_t
     d = server.draft_stage("Cast on Minion Death", 88, "Witch", ascendancy="Lich", payload="Firestorm")
     try:
         assert d["partner"]["skill"].startswith("Skeletal") and d["measured"]["spirit_free"] >= 0
-        assert d["trigger"]["estimated"] and "dies as soon as it is back" in d["trigger"]["how_often"]
+        assert d["trigger"]["estimated"] and "times per second" in d["trigger"]["how_often"]
         stats = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]
         assert 0 < stats["offense"]["trigger"]["triggers_per_s"] < 0.5
         for g in stats["skills"]:  # without them it never fires
@@ -132,8 +131,8 @@ def test_a_minion_that_only_heals_is_not_credited_with_the_damage_of_the_others(
     assert not skill_sources.shown(skill, offence)[2]
 
 
-@pytest.mark.parametrize(("name", "words"), [("Kelari, the Tainted Sands", "Command it"), ("Ruzhan, the Blazing Sword", "fights on its own")])
-def test_a_djinn_that_waits_for_a_command_is_commanded(conn, name, words):
+@pytest.mark.parametrize(("name", "words"), [("Kelari, the Tainted Sands", "Command it"), ("Ruzhan, the Blazing Sword", "strikes each time you use")])
+def test_a_djinn_is_used_the_way_its_own_text_says(conn, name, words):
     steps = {"mapping": [], "bossing": []}
     skill = {"kind": "direct", "gem": name, "name": name, "link": [name], "minion": True, "grant": {"x": 1}}
     skill_sources.fix_rotation(conn, steps, skill, {"offense": {"minion": {"count": 1}}}, ["s"])
@@ -143,7 +142,27 @@ def test_a_djinn_that_waits_for_a_command_is_commanded(conn, name, words):
 def test_charges_from_a_corpse_are_not_promised_on_a_lone_boss(conn):
     row = _row(conn, "Spell Totem")
     best = next(c for c in partners.candidates(conn, row, partners.need_of(row), 88, {"Wand"}, lambda _: False) if c["name"] == "Profane Ritual")
-    assert "none against a lone boss" in partners._how("Spell Totem", partners.need_of(row), "Profane Ritual", best)[2]
+    assert "none that can be counted on" in partners._how("Spell Totem", partners.need_of(row), "Profane Ritual", {**best, "named": 0, "spirit": 0})[2]
+
+
+@pytest.mark.parametrize(("needs", "kind"), [
+    ("Power or Endurance Charges", "charges"), ("a damaging Skill you use yourself", "strikes"), ("an Attack of your own that fires a Projectile", "shots"),
+    ("a Fire Spell you cast yourself", "calls"), ("8 Combo from another attack", "builder"), ("kills", None),
+])
+def test_what_the_finished_build_lacks_on_a_boss_names_the_partner_it_gets(needs, kind):
+    assert (partners._missing({"needs": needs}) or {}).get("kind") == kind
+
+
+def test_a_shield_skill_is_not_offered_without_a_shield(conn):
+    row = _row(conn, "Spell Totem")
+    offered = lambda held: {c["name"] for c in partners.candidates(conn, row, partners.need_of(row), 88, held, lambda _: False)}
+    assert "Magma Barrier" not in offered({"Wand", "Focus"}) and "Magma Barrier" in offered({"Wand", "Tower Shield"})
+
+
+def test_a_thrown_flask_gets_charges_and_poison_not_only_pob2_damage(conn):
+    assert partners.throws_flask(conn, "Acidic Concoction") and not partners.throws_flask(conn, "Fireball")
+    names = {r["name"] for r in partners._notables(conn, partners._REFILLS_RE, partners._POISONS_RE)}
+    assert {"Waters of Life", "First Sting"} <= names and not {"Refills", "The Cup Runneth Over"} & names
 
 
 def test_a_trigger_that_adds_next_to_nothing_on_a_boss_is_called_a_bonus(conn):

@@ -387,7 +387,7 @@ def audit_build_feel(
 
     ``reachable`` is the result of ``reachable_damage.reachable_damage`` (or ``stats["reachable_damage"]``). It is graded
     instead of PoB2's number unless the caller brings a rotation or ordinary DPS of its own: the main skill alone
-    (`named_skill_dps`), with the whole build in `dps["whole_build"]`. With confidence "none" the
+    (`main_skill_dps`), with the whole build in `dps["whole_build"]`. With confidence "none" the
     damage is unknown: ``overall_score`` and ``grade`` are then None.
 
     ``stage_type`` accepts ``STAGE_TYPES`` and the aliases in ``resolve_stage_type``; other names raise ValueError.
@@ -439,7 +439,7 @@ def audit_build_feel(
         eff_dps = ordinary_dps
     reachable = reachable or stats.get("reachable_damage")
     whole = (reachable or {}).get("reachable_boss_dps")
-    reach = (reachable or {}).get("named_skill_dps", whole)
+    reach = (reachable or {}).get("main_skill_dps", whole)
     if conditional or guide_dps or ordinary_dps is not None or boss_stats is not None:
         reach, reachable = None, None
     # A main skill that needs something this build does not bring (corpses, charges) deals nothing on a lone boss: what the
@@ -481,15 +481,15 @@ def audit_build_feel(
     if guide_dps:
         dps_report["note"] = f"The guide reports a rotation estimate. PoB2's {metric_label} is {pob_dps:,.0f}."
     elif reach is not None:
-        low, high = reachable.get("named_skill_range") or reachable.get("range") or (reach, reach)
+        low, high = reachable.get("main_skill_range") or reachable.get("range") or (reach, reach)
         dps_report["note"] = (
             f"What this build can keep up on a lone boss: {reachable.get('loop')} PoB2's {metric_label} is {pob_dps:,.0f}. "
             + (f"It could be far more or far less. One thing decides it: {reachable['range_decided_by']}." if reachable.get("range_decided_by")
                else f"Likely range {low:,.0f} to {high:,.0f} ({reachable.get('confidence')}).")
         )
-        if len(reachable.get("by_skill") or []) > 1 and whole:
-            others = ", ".join(f"{e['skill']} {e['dps']:,.0f}" for e in reachable["by_skill"][1:5])
-            dps_report["whole_build"] = {"dps": whole, "by_skill": reachable["by_skill"]}
+        if len(reachable.get("split") or {}) > 1 and whole:
+            others = ", ".join(f"{name} {dps:,.0f}" for name, dps in list(reachable["split"].items())[1:5])
+            dps_report["whole_build"] = {"dps": whole, "split": reachable["split"]}
             dps_report["note"] += f" With everything else the whole build deals {whole:,.0f}: {others}."
     elif (reachable or {}).get("confidence") == "none":
         dps_report["note"] = f"Graded on PoB2's {metric_label}. The damage this build can keep up could not be worked out."
@@ -542,7 +542,7 @@ def audit_build_feel(
         shown = f"Recorded cycle DPS ({observed:,.0f})" if observed else note
     if needs:
         missing = f"{main_name or 'The main skill'} needs {needs}, and this build shows no way to get that on a lone boss."
-        alone = "named_skill_dps" in reachable
+        alone = "main_skill_dps" in reachable
         rest = (f"So it deals {eff_dps:,.0f} there, and that is graded. The rest of the build deals {whole or 0:,.0f}." if alone else
                 f"Graded on what the rest of the build deals there: {eff_dps:,.0f}.")
         dps_report.update(needs=needs, note=f"{missing} {rest} PoB2's {metric_label} is {pob_dps:,.0f}, as if it were always ready.")

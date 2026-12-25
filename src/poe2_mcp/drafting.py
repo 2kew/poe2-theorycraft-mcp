@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, draft_preferences, feel_audit, gearing, guide_preflight, optimizer, partners, profiles, progression_validation, safety, skill_sources, upgrades
+from poe2_mcp import damage_coverage, db, draft_preferences, feel_audit, gearing, guide_preflight, headline, legality, optimizer, partners, profiles, progression_validation, safety, skill_sources, upgrades
 from poe2_mcp.pob_client import PoB2Client
 from poe2_mcp.condition_checks import CYCLE_SKILLS, measure_curses, measure_setup, prepare_draft
 from poe2_mcp.player_limits import normalize_limits, check_limits, stats_buttons, excluded_skill, excluded_supports
@@ -161,6 +161,11 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
         client.call("equip_item", build_id=build_id, slot_name="Weapon 1", raw_text=gearing._plain(conn, "Weapon 1", skill["weapon_base"], level))
         gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=["Weapon 1"], weapon_base=skill["weapon_base"], replace=True, stage=stage)
         return skill["weapon_base"]
+    if skill.get("copies_weapon"):
+        wanted = draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type else None
+        if wanted and wanted not in kinds:
+            raise ValueError(f"{skill['name']} copies a melee weapon, not a {wanted}. It works with: {', '.join(kinds)}.")
+        return _arm_for_copy(client, conn, build_id, skill, [wanted] if wanted else kinds, level, price, stage)
     if weapon_type:
         wanted = draft_preferences.resolve_weapon(weapon_type, db.weapon_class)
         if kinds and wanted not in kinds:
@@ -197,6 +202,53 @@ def _arm(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dic
     if kinds and _class_of(conn, base) in _DUAL_WIELDED and not _second_weapon(client, conn, build_id, base, level, price, stage):
         _shield_in_empty_hand(client, conn, build_id, level, price, stage)
     return base
+
+
+def _arm_for_copy(client: PoB2Client, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], kinds: list[str], level: int, price: str, stage: str) -> str:
+    """The minion is a copy of the main hand, so that weapon is chosen by the minion's damage: first the base, then its mods, which
+    are picked with the weapon's plain attack selected because only that is an attack of the player's."""
+    def damage() -> float:
+        return float(client.call("get_stats", build_id=build_id)["stats"]["offense"].get("combined_dps") or 0)
+
+    best: tuple[float, str] | None = None
+    for kind in kinds:
+        for row in conn.execute("SELECT name FROM bases WHERE item_class = ? AND req_level <= ? AND name NOT LIKE 'Runeforged %' AND name NOT LIKE 'Golden %' ORDER BY req_level DESC, name LIMIT 2", (kind, max(level, 1))):
+            client.call("equip_item", build_id=build_id, slot_name="Weapon 1", raw_text=_typical_weapon(conn, row["name"], level))
+            if best is None or damage() > best[0]:
+                best = (damage(), row["name"])
+    if best is None or best[0] <= 0:
+        raise ValueError(f"PoB2 finds no damage for {skill['name']} with any {' or '.join(kinds)} at level {level}.")
+    client.call("equip_item", build_id=build_id, slot_name="Weapon 1", raw_text=_typical_weapon(conn, best[1], level))
+    groups = client.call("get_stats", build_id=build_id)["stats"].get("skills") or []
+    if plain := next((g for g in groups if g.get("default_attack")), None):
+        typical = client.call("get_stats", build_id=build_id)["stats"]["equipment"]["Weapon 1"]
+        client.call("set_skill_group", build_id=build_id, group_index=plain["index"], only_main=True, main_active_skill=1)
+        chosen = gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=["Weapon 1"], weapon_base=best[1], replace=True, stage=stage)
+        _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
+        skill["weapon_gear"] = chosen["equipped"]
+        if damage() < best[0] and typical:  # an ordinary rare one serves the copy better
+            client.call("equip_item", build_id=build_id, slot_name="Weapon 1", raw_text=_typical_weapon(conn, best[1], level))
+            _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
+    return best[1]
+
+
+def _keep_supports(client: PoB2Client, build_id: str, skill: dict[str, Any], supports: list[str], level: int) -> None:
+    """A skill an item grants gets a new group each time that item is changed, and the supports stay behind in the old one."""
+    group = _main_group(client.call("get_stats", build_id=build_id)["stats"]) or {}
+    index = _index_of(client, build_id, skill["name"])
+    linked = {str(g.get("name")) for g in group.get("gems") or [] if g.get("enabled", True)}
+    if group.get("index") != index or not set(supports) <= linked:
+        _set_skill(client, build_id, index, [*skill["link"], *supports], level)
+
+
+def _exported_supports(client: PoB2Client, build_id: str) -> set[str]:
+    """The gems linked to the main skill in what the player gets, read back from the export."""
+    code = client.call("export_build", build_id=build_id)["xml"]
+    copy = client.call("import_build", code_or_xml=code, name="Export check", build_id=None)["build_id"]
+    try:
+        return {str(g.get("name")) for g in (_main_group(client.call("get_stats", build_id=copy)["stats"]) or {}).get("gems") or []}
+    finally:
+        client.call("delete_session", build_id=copy)
 
 
 def _shield_in_empty_hand(client: PoB2Client, conn: sqlite3.Connection, build_id: str, level: int, price: str, stage: str) -> None:
@@ -437,7 +489,7 @@ def _add_auras(client: PoB2Client, conn: sqlite3.Connection, build_id: str, leve
             r["name"] for r in rows
             if r["spirit_cost"] <= free and r["name"].lower() not in have and r["name"] not in _AURAS_TO_CHOOSE_YOURSELF
             and not excluded_skill(r["name"], limits or {}, conn)
-            and "Invocation" not in r["name"] and not r["name"].startswith("Cast on")
+            and "Invocation" not in r["name"] and not r["name"].startswith("Cast on") and legality.allows(conn, stats, r["name"])
             and (not r["weapon_types"] or not weapon_kinds or set(weapon_kinds) & set(r["weapon_types"].split(", ")))
             and progression_validation.best_gem_level(r["name"], level) is not None
         ]
@@ -510,7 +562,8 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         # The stored Spirit cost is not what a gem of this level reserves, so every option is measured.
         allow_active = max_buttons is None or len(stats_buttons(stats)) < max_buttons
         bones = any(name.startswith("skeletal") for name in have)  # an Offering is made from one of your Skeletons
-        options = [r for r in rows if (allow_active or r["spirit_cost"]) and (bones or not re.search(r"\b(?:Skewer|Impale) a Skeleton", str(r["description"]))) and r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None]
+        options = [r for r in rows if (allow_active or r["spirit_cost"]) and (bones or not re.search(r"\b(?:Skewer|Impale) a Skeleton", str(r["description"]))) and r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None
+                   and legality.allows(conn, stats, r["name"])]
         if not options:
             break
         base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]
@@ -831,6 +884,10 @@ def _rotation(conn: sqlite3.Connection, guide_stage: dict[str, Any], minion_main
             for steps in (mapping, bossing):
                 steps.append({"skill": name, "detail": detail, "stages": where})
             upkeep.append({"mechanic": name, "source": "A spare Skeleton", "action": detail, "when": "Before a hard fight"})
+            continue
+        if persistent and role != "Main" and "minion" not in tags:
+            used = next((x for x in re.split(r"(?<=[.])\s+", text) if x.startswith("Using this Skill")), "")
+            mapping.append({"skill": name, "detail": f"Switch it on once; it stays on. {used}".strip(), "stages": where, "optional": True})
             continue
         if persistent and role != "Main":
             # A minion that stays, such as one a passive grants for no Spirit: nothing to press in a fight.
@@ -1322,7 +1379,7 @@ def _side_groups(client: PoB2Client, build_id: str, skill: dict[str, Any], level
                     "note": state["why"]})
     if source := skill.get("source"):
         stats = _set_skill(client, build_id, None, source["link"], level, main=False)
-        client.call("set_skill_group", build_id=build_id, group_index=int(stats["group_index"]), only_full_dps=True)
+        # Not ticked for Full DPS: supports, passives and gear are chosen for the skill the player asked for.
         out.append({"supports": [], "role": "Trigger source", "skill": source["name"], "gem_level": progression_validation.best_gem_level(source["name"], level), "spirit": 0,
                     "note": f"This is the button you press. It sets off {skill['gem']}, and its own damage counts too."})
     return out
@@ -1338,9 +1395,9 @@ def _link_source(client: PoB2Client, conn: sqlite3.Connection, build_id: str, sk
     before = _trigger_rate(client, build_id)
     for _ in range(4):
         side["supports"] = _link(client, conn, build_id, skill["source"]["link"], index, level, stage, excluded=excluded)
-        client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
         _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
         if not before or _trigger_rate(client, build_id):
+            side["supports"] = partners.drop_harmful(client, build_id, skill["name"], skill["source"]["link"], side["supports"], level)
             return
         # A support stopped the trigger altogether, such as one that forbids critical hits for Cast on Critical.
         stops = set()
@@ -1349,7 +1406,6 @@ def _link_source(client: PoB2Client, conn: sqlite3.Connection, build_id: str, sk
             if _trigger_rate(client, build_id):
                 stops.add(name)
         excluded = frozenset(excluded | (stops or set(side["supports"])))
-        client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=False)
 
 
 def _trigger_rate(client: PoB2Client, build_id: str) -> float:
@@ -1360,13 +1416,11 @@ def _save_source_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: st
     """The player pays for the skill that sets the main one off, so its Mana decides how long the rotation lasts."""
     name = skill["source"]["name"]
     index = _index_of(client, build_id, name)
-    client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=False)
     side = next(s for s in sides if s["skill"] == name)
     _reselect(client, build_id, index)
     notes: list[str] = []
     while len(notes) < 3 and (swapped := _save_mana(client, conn, build_id, index, skill["source"]["link"], side["supports"], level)):
         notes.append(swapped)
-    client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
     _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
     return notes
 
@@ -1448,12 +1502,15 @@ def draft_stage(
         build_id = made["build_id"]
     try:
         skill, granting = skill_sources.prepare(client, conn, build_id, skill, level, weapon_type, limits)
+        if (skill.get("state") or {}).get("skill") != "Demon Form":
+            # PoB2 keeps the form on for ever, and passives would be chosen for damage nobody asked for and nobody can keep up.
+            client.call("set_config", build_id=build_id, config={"inDemonForm": False})
         sides = _side_groups(client, build_id, skill, level)
         stats = _set_skill(client, build_id, None, skill["link"], level)
         index = int(stats.get("group_index") or (_main_group(stats) or {}).get("index") or 1)
         _reselect(client, build_id, index)
         # A trigger is only as good as the skill that sets it off, so the weapon has to suit that one.
-        wielder = {**(skill.get("source") or skill), **{k: skill[k] for k in ("weapon_base", "fixed_weapon") if skill.get(k)}}
+        wielder = skill if skill.get("copies_weapon") else {**(skill.get("source") if skill.get("source") and not skill.get("minion") else skill), **{k: skill[k] for k in ("weapon_base", "fixed_weapon") if skill.get(k)}}
         if skill.get("source"):
             skill_sources.hold_for_source(client, conn, build_id, skill, weapon_type, level)
         weapon = _arm(client, conn, build_id, wielder, weapon_type or skill.get("source_weapon"), level, price, stage)
@@ -1475,16 +1532,25 @@ def draft_stage(
     # Weapons and passives can grant skills of their own, which moves the others to another index.
     supports = _link(client, conn, build_id, skill["link"], _index_of(client, build_id, skill["name"]), level, stage, excluded=excluded)
     _link_source(client, conn, build_id, skill, sides, level, stage, excluded)
+    if thrown := partners.throws_flask(conn, skill["gem"]):
+        milestones += partners.take_refills(client, conn, build_id)
     tree = gearing.spend_passive_points(client, conn, build_id, stage=stage)
     tree["taken_in_order"][:0] = [*granting, *milestones]
-    gear = gearing.equip_realistic_gear(client, conn, build_id, price=price, replace=True, stage=stage)
+    worn = [s for s in gearing._SLOTS if s != "Weapon 1"] if skill.get("copies_weapon") else None  # that weapon was chosen for the copy
+    gear = gearing.equip_realistic_gear(client, conn, build_id, price=price, slots=worn, replace=True, stage=stage)
+    gear["equipped"][:0] = skill.get("weapon_gear") or []
+    _keep_supports(client, build_id, skill, supports, level)
+    if skill.get("source") and skill_sources.better_source(client, conn, build_id, skill, sides, level, limits):
+        _link_source(client, conn, build_id, skill, sides, level, stage, excluded)
     if not skill_sources.is_plain(skill) or skill.get("several"):
         skill_sources.fit_spirit(client, build_id, _index_of(client, build_id, skill["name"]), skill, supports, level, spirit_limit)
     if skill.get("several"):
         skill_sources.more_copies(client, build_id, _index_of(client, build_id, skill["name"]), skill, supports, level, spirit_limit)
     minions = _add_minions(client, conn, build_id, level, _index_of(client, build_id, skill["name"]), stage, spirit_limit, buttons) if skill.get("minion") else []
     pressed = len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"]))
-    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded, spirit_limit)
+    sides += partners.add(client, conn, build_id, skill, level, stage, lambda name: excluded_skill(name, limits, conn), buttons is None or pressed < buttons, excluded, spirit_limit, limits)
+    if thrown:
+        sides += partners.refill_buff(client, conn, build_id, skill, level, lambda name: excluded_skill(name, limits, conn), spirit_limit)
     auras, fitting = _add_auras(client, conn, build_id, level, stage, wielder["weapon_types"], spirit_limit, limits)
     need_button = skill["name"] == "Blade Vortex"
     full = buttons is not None and len(stats_buttons(client.call("get_stats", build_id=build_id)["stats"])) + need_button >= buttons
@@ -1511,7 +1577,10 @@ def draft_stage(
         options = upgrades.anoint_upgrades(client, conn, build_id, "balanced", top=1)["upgrades"]
         if options:
             anoint = {k: v for k, v in options[0].items() if not k.startswith("_")}
-            upgrades._apply_anoint(client, build_id, options[0]["anoint"])
+        if thrown and (client.call("get_stats", build_id=build_id)["stats"].get("equipment") or {}).get("Amulet"):
+            anoint = partners.anoint_for_flask(client, conn, build_id, (anoint or {}).get("anoint")) or anoint
+        if anoint:
+            upgrades._apply_anoint(client, build_id, anoint["anoint"])
 
     safer = None
     if skill.get("attack") and skill_sources.is_plain(skill) and not skill.get("minion") and not kept_gear and not factors and spirit_limit is None and buttons is None:
@@ -1534,6 +1603,12 @@ def draft_stage(
             auras.append({"skill": "Ethereal Knives", "role": "Setup", "spirit": 0, "gem_level": source,
                           "note": "Apply Impales before channelling. No Stealth or full stacks assumed."})
     unpaid = _drop_unpaid_buffs(client, build_id, skill["name"], auras, spirit_limit)
+    _keep_supports(client, build_id, skill, supports, level)
+    if lost := set(supports) - _exported_supports(client, build_id):
+        client.call("delete_session", build_id=build_id)
+        raise RuntimeError(f"The export lost {', '.join(sorted(lost))} from {skill['name']}, so this draft would not be the build that was measured. Nothing was kept. Report this.")
+    if skill.get("monster"):
+        skill_sources.remeasure_monster(client, build_id, skill)
     audit = client.call("audit_unparsed_mods", build_id=build_id)
     coverage = damage_coverage.summarize(audit)
     stats = client.call("get_stats", build_id=build_id)["stats"]
@@ -1545,8 +1620,10 @@ def draft_stage(
             raise
     curses = measure_curses(client, build_id, stats)
     setup = measure_setup(client, build_id, stats, curses, coverage=coverage)
-    partners.measure(client, conn, build_id, skill, stats)
-    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, ordinary_dps=setup.get("without_setup", curses.get("without_curses")), **partners.graded(skill, stats))
+    # The one number: graded, shown, and what get_build_stats tells the player to quote.
+    reach = headline.measure(client, build_id, stats)
+    feel = feel_audit.audit_build_feel(stats, stage_type=stage, conn=conn, reachable=reach)
+    boss = headline.boss_damage(stats, reach, feel["dps"])
     unanswered = [m for m in coverage.get("mechanics") or [] if m["needs_answer"]]
     granted = _granted_skills(conn, stats, [skill["name"], skill["gem"], *[a["skill"] for a in auras]])
     first_level = min(level, previous + 1) if previous else 1
@@ -1573,8 +1650,9 @@ def draft_stage(
             _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
             guide_stage["skills"].append({"label": f"{before} (until level {need - 1})", "gems": [before], "role": "Leveling", "weapon_set": "Both"})
     how_to_play, upkeep = _rotation(conn, guide_stage, bool(skill.get("minion")))
-    skill_sources.fix_rotation(conn, how_to_play, skill, stats, [guide_stage["stage_id"]])
+    skill_sources.fix_rotation(conn, how_to_play, skill, stats, [guide_stage["stage_id"]], reach)
     partners.fix_rotation(how_to_play, skill, [guide_stage["stage_id"]])
+    partners.fill_the_time(how_to_play, stats, boss, [guide_stage["stage_id"]])
     if source:
         for phase in ("mapping", "bossing"):
             steps = how_to_play[phase]
@@ -1583,24 +1661,30 @@ def draft_stage(
     if upkeep:
         guide_stage["mechanic_upkeep"] = upkeep
     fixes = upgrades.fix_first(client, conn, build_id, stage_type=stage)
+    measured = gearing._shown(gearing._state(client, build_id))
+    if boss:
+        measured = {**measured, "damage": boss["dps"], "pob2_damage": measured["damage"]}
     out: dict[str, Any] = {
         "build_id": build_id,
         "grade": feel["grade"],
         "damage_budget": feel["dps"],
         "remediation": feel["remediation"],
-        "measured": {**gearing._shown(gearing._state(client, build_id)), "spirit_free": _spirit_left(stats, spirit_limit),
+        "measured": {**measured, "spirit_free": _spirit_left(stats, spirit_limit),
                      "spirit_reserved": stats["defense"].get("spirit_reserved")},
+        **({"boss_damage": boss} if boss else {}),
         "not_good_yet": [
+            *([f"{boss['skill']} needs {boss['missing']}, and nothing in this draft gives that on a lone boss, so it deals no damage there."] if boss and boss.get("missing") else []),
+            *([boss["who_deals_the_damage"]] if boss and boss.get("who_deals_the_damage") else []),
             *([f"{skill['name']} and the buffs need {-spirit:.0f} more Spirit than the character has at level {level}, so the game switches something off. "
                "Spirit comes from quest rewards, a sceptre and some body armours: draft this skill at a later level, or choose another one."]
               if (spirit := float(stats["defense"].get("spirit_unreserved") or 0)) < 0 else []),
             *[g["message"] for g in feel.get("gates") or [] if g.get("status") == "FAIL"],
             *([f"{skill['name']} can only be used once you have built up {resource}, but PoB2 counts it used back to back, so the damage shown is far too high. "
                "Make another skill the main one, one that builds the resource, and use this one as its finisher (record its damage per use as total_damage)."]
-              if skill["kind"] != "carrier" and (resource := _needs_resource(str((conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill["name"],)).fetchone() or [""])[0] or ""))) else []),
+              if boss is None and skill["kind"] != "carrier" and (resource := _needs_resource(str((conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill["name"],)).fetchone() or [""])[0] or ""))) else []),
         ],
         "still_to_fix": fixes,
-        **skill_sources.report(conn, skill, stats),
+        **skill_sources.report(conn, skill, stats, reach),
         **partners.report(skill),
         "supports": supports,
         "auras": auras,
@@ -1671,7 +1755,7 @@ def draft_stage(
         )
     prepare_draft(out, curses, setup)
     skill_sources.add_assumptions(guide_stage, skill, stats)
-    partners.rotation_profile(guide_stage, skill)
+    headline.rotation_profile(guide_stage, boss)
     if skill["name"] in CYCLE_SKILLS:
         requirement = ("Measure knife hits, extraction timing and blade uptime from zero Impales." if need_button
                        else "Record the incoming hits that enable Duplicity during the measurement.")

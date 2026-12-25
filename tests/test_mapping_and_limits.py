@@ -22,7 +22,7 @@ def test_live_exposure_at_exact_followup_level(monkeypatch):
         for share in (0, 0.9, 1):
             result = server.get_build_stats(bid, mapping_uptime=share, mapping_skills=["Frost Bomb"])
             checked = result["setup_check"]
-            assert result["dps_to_quote"]["main_skill"] == round(checked["without_setup"], 1)
+            assert result["dps_to_quote"]["pob2"]["main_skill"] == round(checked["without_setup"], 1)
             assert result["dps_to_quote"]["mapping_estimate"] == checked["mapping"]["dps"]
             mapping = checked["mapping"]
             assert mapping["with"] > mapping["without"] > 0

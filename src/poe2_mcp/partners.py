@@ -1,9 +1,10 @@
 """The second skill a main skill cannot do without: what makes the charges, corpses or whirlwinds it uses up, what fuels it, or what
 deals damage while it waits.
 
-A main skill drafted alone looks complete in PoB2, which assumes all of that is there. The need is read from the main skill's own data and
-the partner from the text of the other gems, so a new skill with the same wording is covered too. Only real needs count: an effect a skill
-uses 'if possible' is a bonus, not a need."""
+A main skill drafted alone looks complete in PoB2, which assumes all of that is there. The need is read from the main skill's own data, or
+from what the reachable damage of the finished build says is missing, and the partner from the text of the other gems, so a new skill with
+the same wording is covered too. Which partner is taken is measured on the finished build: the one with which the main skill deals most to
+a lone boss. When none does anything there, the draft says so."""
 
 from __future__ import annotations
 
@@ -12,25 +13,36 @@ import re
 import sqlite3
 from typing import Any
 
-from poe2_mcp import skill_sources
+from poe2_mcp import headline, skill_sources
 
 _INFUSION = r"(Fire|Cold|Lightning)[ -]Infusion"
 # A gain that only comes from a kill gives nothing on a lone boss; one that needs another debuff first takes a third skill.
-_ON_KILL_RE = re.compile(r"\bkill|destroyed", re.I)
-_NEEDS_MORE_RE = re.compile(r"Parried|Shocked|Corpse|Primed|current Rage|when you", re.I)
+_ON_KILL_RE = re.compile(r"\bkill|destroyed|Corpse", re.I)
+_NEEDS_MORE_RE = re.compile(r"Parried|Shocked|Primed|current Rage|when you", re.I)
 _TRIED = 8
+_AS_GOOD = 0.85  # of the best partner's result for the main skill: among those the one that adds most itself is taken
+# What the reachable damage reports as missing -> the skill that supplies it and the tags it needs.
+_MISSING: tuple[tuple[str, str, frozenset[str]], ...] = (
+    (r"damaging Skill you use yourself", "strikes", frozenset()),
+    (r"Attack of your own that fires a Projectile", "shots", frozenset({"attack", "projectile"})),
+    (r"Fire Spell you cast yourself", "calls", frozenset({"fire", "spell"})),
+    (r"from another attack|from strikes with other", "builder", frozenset({"attack", "melee"})),
+)
+_SHIELDS = {"Shield", "Buckler", "Targe", "Crest Shield", "Tower Shield"}
 _FUEL = 10  # Skeletons kept as corpses for a boss
 
 
-def _rows(conn: sqlite3.Connection, level: int, held: set[str], blocked: Any) -> list[sqlite3.Row]:
-    """Pressed skills this character can cut and use with the weapons it holds."""
+def _rows(conn: sqlite3.Connection, level: int, held: set[str], blocked: Any, stay_on: bool = False) -> list[sqlite3.Row]:
+    """Skills this character can cut and use with the weapons it holds: pressed ones, with `stay_on` also those that reserve Spirit."""
     from poe2_mcp import drafting
 
     out = []
     for r in conn.execute("SELECT * FROM gems WHERE gem_type != 'Support' AND availability = 'craftable' AND unique_triggered = 0 ORDER BY name"):
         kinds = drafting._weapons_of(r["weapon_types"], r["tags_json"], r["gem_type"])
         types = set(json.loads(r["skill_types_json"] or "[]"))
-        if (not kinds or held & set(kinds)) and not {"HasReservation", "Persistent"} & types and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"]):
+        if not held & _SHIELDS and re.search(r"your (?:Shield|Buckler|Targe)\b", str(r["description"])):
+            continue
+        if (not kinds or held & set(kinds)) and (stay_on or not {"HasReservation", "Persistent"} & types) and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"]):
             out.append(r)
     return out
 
@@ -61,7 +73,7 @@ def need_of(row: Any) -> dict[str, Any] | None:
 
 def candidates(conn: sqlite3.Connection, row: Any, need: dict[str, Any], level: int, held: set[str], blocked: Any) -> list[dict[str, Any]]:
     """Skills that supply it, the ones that also work on a lone boss first. `damage` marks a partner chosen by what it deals."""
-    rows = [r for r in _rows(conn, level, held, blocked) if r["name"] != row["name"]]
+    rows = [r for r in _rows(conn, level, held, blocked, need["kind"] == "charges") if r["name"] != row["name"]]
     found: list[dict[str, Any]] = []
     if need["kind"] == "charges":
         for r in rows:
@@ -91,9 +103,18 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
     kind = need["kind"]
     if kind == "charges":
         charge = f"{best['charge']} Charges"
-        boss = (f"It gives none against a lone boss, so save your {charge} for the boss or find another source." if best["grade"] == 2 or re.search("corpse", best["text"], re.I) else
-                f"Use it whenever you are out of {charge}, then {main}.")
+        boss = f"Use it whenever you are out of {charge}, then {main}." if best["named"] else f"It gives none that can be counted on against a lone boss, so save your {charge} for the boss or find another source."
+        if best["spirit"]:
+            return f"{main} cannot be used without {need['what']}. {best['text']}", f"Switch it on once. {best['text']}", "Stays on." if best["named"] else boss
         return f"{main} cannot be used without {need['what']}. {best['text']}", f"Use it to get {charge}, then {main}.", boss
+    if kind == "strikes":
+        return f"{main} only strikes when you use a damaging Skill yourself.", f"This is the button you press on every pack: {main} strikes each time.", f"Keep using it on the boss: {main} strikes each time."
+    if kind == "shots":
+        return f"The totems of this build only use {main} when you fire an Attack Projectile yourself.", f"Keep firing it at the pack: each shot makes the totems use {main}.", f"Keep firing it at the boss: the totems only use {main} while you do."
+    if kind == "calls":
+        return f"{main} only come when you cast a Fire Spell.", f"Cast it on every pack; each cast calls {main}.", f"Keep casting it: {main} vanish after a few seconds."
+    if kind == "builder":
+        return f"{main} needs {need['what']}.", f"Use it until {main} is ready.", f"Use it until {main} is ready, then {main}, then start again."
     if kind == "whirlwind":
         return (f"{main} is weak alone. {best['text']}", f"Use it until its Whirlwind is at full size, step out, then send {main} through it.",
                 f"Use it next to the boss until its Whirlwind is at full size, then send {main} through it.")
@@ -106,56 +127,147 @@ def _how(main: str, need: dict[str, Any], partner: str, best: dict[str, Any]) ->
             f"Keep {main} up, and use {partner} in the time left.")
 
 
+def _missing(reach: dict[str, Any]) -> dict[str, Any] | None:
+    """The need the reachable damage found on the finished build."""
+    needs = str(reach.get("needs") or "")
+    if charges := re.search(r"((?:Power|Frenzy|Endurance)(?: or (?:Power|Frenzy|Endurance))*) Charges", needs):
+        return {"kind": "charges", "what": needs, "charges": charges.group(1).split(" or ")}
+    return next(({"kind": kind, "what": needs, "tags": tags} for pattern, kind, tags in _MISSING if re.search(pattern, needs)), None)
+
+
+def default_attacks(stats: dict[str, Any]) -> set[str]:
+    """The plain attacks the weapon in hand brings along."""
+    return {str(g["gems"][0].get("name")) for g in stats.get("skills") or [] if g.get("gems") and g.get("default_attack")}
+
+
+def _damaging(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, tags: frozenset[str], held: set[str], limits: dict[str, Any]) -> list[dict[str, Any]]:
+    """Skills with these tags that deal damage by themselves with the weapon in hand, strongest first."""
+    main_hand = next(iter(sorted(held - _SHIELDS - {"Focus", "Quiver"})), None)
+    rows = skill_sources._source_rows(client, conn, build_id, {"gem": skill["gem"], "payload": skill.get("payload"), "fed_by": tags, "fixed_weapon": main_hand, "notes": []}, level, None, limits)
+    return [{"name": r["skill"], "grade": 0, "text": "", "damage": True} for r in rows]
+
+
 def add(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, stage: str, blocked: Any, room: bool,
-        excluded: frozenset[str], spirit_limit: float | None = None) -> list[dict[str, Any]]:
-    """Put the partner in the build, as entries like the ones for buffs. A need nothing can meet is said in the skill's notes."""
+        excluded: frozenset[str], spirit_limit: float | None = None, limits: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Put the partner in the finished build, as entries like the ones for buffs. A need nothing can meet is said in the skill's notes."""
     from poe2_mcp import drafting
 
     if skill.get("partner_added"):
         return skill["partner_added"]
-    if skill.get("source") or skill.get("state") or skill["kind"] == "monster":
-        return []  # those come with the skill they need
-    row = conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
-    need = need_of(row) if row else None
+    main = skill["gem"]
+    stats = client.call("get_stats", build_id=build_id)["stats"]
+    comes_along = skill.get("source") or skill.get("state") or skill["kind"] == "monster"  # those have the skill they need already
+    row = conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (main,)).fetchone()
+    reach = headline.measure(client, build_id, stats)
+    need = (need_of(row) if row and not comes_along else None) or _missing(reach)
+    if not need and any(x["factor"] == "totems wait for your shots" for x in reach.get("limits") or []) and set(reach.get("split") or {}) & default_attacks(stats):
+        need = _missing({"needs": "an Attack of your own that fires a Projectile"})  # so far only the weapon's plain shot does it
     if not need:
         return []
     notes = skill.setdefault("notes", [])
-    main = skill["gem"]
     if need["kind"] == "corpse":
         return _corpses(client, conn, build_id, skill, level, blocked, spirit_limit)  # reserves Spirit, takes no button
     if not room:
         notes.append(f"{main} needs {need['what']}, and the limit of buttons leaves no room for a skill that supplies it.")
         return []
-    worn = client.call("get_stats", build_id=build_id)["stats"].get("equipment") or {}
+    worn = stats.get("equipment") or {}
     held = {drafting._class_of(conn, str(worn[s].get("base_name"))) for s in ("Weapon 1", "Weapon 2") if worn.get(s)}
-    options = [c for c in candidates(conn, row, need, level, held, blocked) if c["name"] != skill.get("payload")]
-    if options and options[0].get("damage"):
-        options = _strongest(client, build_id, options[:_TRIED], level)
-    for best in options:
-        gem_level = drafting._level_within_attributes(client, build_id, best["name"], level)
-        if gem_level is None:
-            continue
-        stats = client.call("set_skill_group", build_id=build_id, group_index=None, gems=[{"name": best["name"], "level": gem_level}], label="Partner",
-                            set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
+    options = (_damaging(client, conn, build_id, skill, level, need["tags"], held, limits or {}) if "tags" in need else
+               [c for c in candidates(conn, row, need, level, held, blocked) if c["name"] != skill.get("payload")])
+    if options and options[0].get("damage") and "tags" not in need:
+        options = _strongest(client, build_id, options, level)
+    options = _on_a_boss(client, build_id, skill, options[:_TRIED], level, spirit_limit)
+    if not options:
+        notes.append(f"{main} needs {need['what']}, and no skill gem for this weapon and level supplies it. Get it from a passive, an item or another weapon, or choose another main skill.")
+        return []
+    best = options[0]
+
+    def put(one: dict[str, Any], why: str) -> dict[str, Any]:
+        made = client.call("set_skill_group", build_id=build_id, group_index=None, gems=[{"name": one["name"], "level": one["level"]}], label="Partner",
+                           set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
         supports: list[str] = []
-        if best.get("damage"):
-            index = int(stats.get("group_index") or drafting._index_of(client, build_id, best["name"]))
-            supports = drafting._link(client, conn, build_id, [{"name": best["name"], "level": gem_level}], index, level, stage, extra=True, excluded=excluded)
+        if one.get("damage"):
+            index = int(made.get("group_index") or drafting._index_of(client, build_id, one["name"]))
+            supports = drafting._link(client, conn, build_id, [{"name": one["name"], "level": one["level"]}], index, level, stage, extra=True, excluded=excluded)
         drafting._reselect(client, build_id, drafting._index_of(client, build_id, skill["name"]))
-        why, packs, boss = _how(main, need, best["name"], best)
-        skill["partner"] = {"skill": best["name"], "why": why, "packs": packs, "boss": boss, "first": need["kind"] not in ("limited", "detonate"),
-                            # PoB2 sets every Living Bomb off, so what one deals by itself is not a number to quote.
-                            "damage": bool(best.get("damage")) and (need_of(best["row"]) or {}).get("kind") != "detonate"}
-        if need["kind"] == "detonate":
-            skill.setdefault("assumptions", []).append(f"Every {main} goes off as fast as it is cast. In a fight only one at a time does, after {best['name']} has dealt enough damage: see partner.on_one_boss")
-        if need["kind"] == "whirlwind" and (most := re.search(r"_max_stages = (\d+)", str(best["row"]["stats_text"] or ""))):
-            skill["partner"]["stages"] = int(most.group(1))
-        others = [o["name"] for o in options if o["name"] != best["name"]][:3]
-        if others:
-            skill["partner"]["alternatives"] = others
-        return [{"supports": supports, "role": "Partner", "skill": best["name"], "gem_level": gem_level, "spirit": 0, "damage_pct": 0.0, "toughness_pct": 0.0, "note": why}]
-    notes.append(f"{main} needs {need['what']}, and no skill gem for this weapon and level supplies it. Get it from a passive, an item or another weapon, or choose another main skill.")
-    return []
+        if supports:
+            supports = drop_harmful(client, build_id, skill["name"], [{"name": one["name"], "level": one["level"]}], supports, level)
+        return {"supports": supports, "role": "Partner", "skill": one["name"], "gem_level": one["level"], "spirit": round(one["spirit"]), "damage_pct": 0.0, "toughness_pct": 0.0, "note": why}
+
+    why, packs, boss = _how(main, need, best["name"], best)
+    skill["partner"] = {"skill": best["name"], "why": why, "packs": packs, "boss": boss, "first": need["kind"] not in ("limited", "detonate"),
+                        "damage": bool(best.get("damage"))}
+    if need["kind"] == "detonate":
+        skill.setdefault("assumptions", []).append(f"Every {main} goes off as fast as it is cast. In a fight only one at a time does, after {best['name']} has dealt enough damage: see boss_damage")
+    if others := [o["name"] for o in options[1:4]]:
+        skill["partner"]["alternatives"] = others
+    out = [put(best, why)]
+    if need["kind"] == "charges" and not best["named"]:
+        elsewhere = [f"{r['name']} ({r['weapon_types'].replace(', ', ' or ')})" for r in conn.execute("SELECT * FROM gems WHERE gem_type = 'Attack' AND availability = 'craftable' AND weapon_types != '' ORDER BY name")
+                     if any((said := _says(r, rf"(?:grant\w*|gain)\b[^.]*\b{c} Charge")) and not _ON_KILL_RE.search(said) for c in need["charges"]) and not held & set(str(r["weapon_types"]).split(", "))
+                     and skill_sources.cut_level(r["name"], level) is not None and not blocked(r["name"])]
+        notes.append(f"With this weapon nothing gives {need['what']} on a lone boss at a rate that can be counted on, so {main} is for packs here."
+                     + (f" These do not need a kill, with another weapon: {', '.join(elsewhere)}." if elsewhere else ""))
+        # The build still needs something to press on the boss.
+        own = _on_a_boss(client, build_id, skill, [o for o in _damaging(client, conn, build_id, skill, level, frozenset(), held, limits or {}) if o["name"] != best["name"]][:_TRIED], level, spirit_limit)
+        if own:
+            text = f"{main} has no charges on a lone boss, so this is what you use there."
+            out.append(put(own[0], text))
+            skill["partner"]["on_a_boss"] = own[0]["name"]
+    return out
+
+
+def _on_a_boss(client: Any, build_id: str, skill: dict[str, Any], options: list[dict[str, Any]], level: int, spirit_limit: float | None) -> list[dict[str, Any]]:
+    """The options with what the main skill (`named`) and the whole build deal to a lone boss next to each, the one to take first.
+    A source the game data gives no rate for counts as nothing: its low end is 0. One that works in packs comes next."""
+    from poe2_mcp import drafting
+
+    work, out = client.call("clone_build", source_build_id=build_id)["build_id"], []
+    try:
+        index = None
+        for o in options:
+            gem_level = drafting._level_within_attributes(client, build_id, o["name"], level)
+            if gem_level is None:
+                continue
+            made = client.call("set_skill_group", build_id=work, group_index=index, gems=[{"name": o["name"], "level": gem_level}], label="Partner",
+                               set_as_main=False, include_in_full_dps=False, main_active_skill=1)["stats"]
+            index = int(made.get("group_index") or index or drafting._index_of(client, work, o["name"]))
+            stats = client.call("get_stats", build_id=work)["stats"]
+            spirit = next((float(g.get("spirit_reserved") or 0) for g in stats["skills"] if g["index"] == index), 0.0)
+            if spirit and drafting._spirit_left(stats, spirit_limit) < 0:
+                continue
+            reach = headline.measure(client, work, stats)
+            low = (reach.get("main_skill_range") or [0])[0]
+            out.append({**o, "level": gem_level, "spirit": spirit, "named": float(reach.get("main_skill_dps") or 0) if low else 0.0, "whole": float(reach.get("reachable_boss_dps") or 0)})
+    finally:
+        client.call("delete_session", build_id=work)
+    peak = max((o["named"] for o in out), default=0)
+    good = [o for o in out if o["named"] >= _AS_GOOD * peak]
+    good.sort(key=(lambda o: -o["whole"]) if peak else (lambda o: (o["grade"], o["spirit"] > 0, -o["whole"])))
+    return good + sorted((o for o in out if o not in good), key=lambda o: -o["named"])
+
+
+def drop_harmful(client: Any, build_id: str, main: str, link: list[Any], supports: list[str], level: int) -> list[str]:
+    """The supports of a second skill are chosen by its own damage in PoB2. Take out those with which the main skill and the whole
+    build reach less on a boss: slower casts set a trigger off less often, and a support that forbids Ignite costs a burn."""
+    from poe2_mcp import drafting
+
+    name = link[0]["name"] if isinstance(link[0], dict) else link[0]
+
+    def reached(kept: list[str]) -> float:
+        drafting._set_skill(client, build_id, drafting._index_of(client, build_id, name), [*link, *kept], level, main=False)
+        got = headline.measure(client, build_id, client.call("get_stats", build_id=build_id)["stats"])
+        return float(got.get("main_skill_dps") or 0) + float(got.get("reachable_boss_dps") or 0)  # the main skill counts twice
+
+    kept, best = list(supports), reached(supports)
+    while kept:
+        tried = max(((reached([k for k in kept if k != s]), s) for s in kept), key=lambda got: got[0])
+        if tried[0] <= 1.02 * best:
+            break
+        best = tried[0]
+        kept.remove(tried[1])
+    drafting._set_skill(client, build_id, drafting._index_of(client, build_id, name), [*link, *kept], level, main=False)
+    return kept
 
 
 def _strongest(client: Any, build_id: str, options: list[dict[str, Any]], level: int) -> list[dict[str, Any]]:
@@ -171,6 +283,86 @@ def _strongest(client: Any, build_id: str, options: list[dict[str, Any]], level:
     finally:
         client.call("delete_session", build_id=work)
     return sorted((o for o in options if o["dps"] > 0), key=lambda o: -o["dps"])
+
+
+# ---------------------------------------------------------------- skills that throw a flask
+
+_REFILLS_RE = re.compile(r"^Mana Flasks gain [\d.]+ charges per Second$", re.M)
+_POISONS_RE = re.compile(r"^\d+% chance to Poison on Hit", re.M)
+_REFILL_POINTS = 6  # a passive that refills the flask is worth this many points, because the flask sets how often such a skill can be used
+_REFILLS = 3
+
+
+def throws_flask(conn: sqlite3.Connection, gem: str) -> bool:
+    return conn.execute("SELECT 1 FROM gems WHERE name = ? AND stats_text LIKE '%flask_throw_base_charges_used%' LIMIT 1", (gem,)).fetchone() is not None
+
+
+def _notables(conn: sqlite3.Connection, *patterns: re.Pattern[str]) -> list[sqlite3.Row]:
+    return [r for r in conn.execute("SELECT * FROM passives WHERE is_notable = 1 AND ascendancy = '' ORDER BY name") if any(p.search(str(r["stats_text"])) for p in patterns)]
+
+
+def take_refills(client: Any, conn: sqlite3.Connection, build_id: str) -> list[dict[str, Any]]:
+    """Passives that refill the Mana Flask, where the way there is short. Taken before the rest of the points are spent, because PoB2
+    shows a thrown flask as endless and no gain from them."""
+    taken: list[dict[str, Any]] = []
+    while len(taken) < _REFILLS:
+        before = client.call("get_stats", build_id=build_id)["stats"]["character"]
+        have, best = set(map(int, before["allocated_node_ids"])), None
+        for row in _notables(conn, _REFILLS_RE):
+            if row["id"] in have:
+                continue
+            work = client.call("clone_build", source_build_id=build_id)["build_id"]
+            try:
+                after = client.call("modify_passives", build_id=work, alloc_ids=[row["id"]], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={})["stats"]["character"]
+            finally:
+                client.call("delete_session", build_id=work)
+            cost = after["passive_points_used"] - before["passive_points_used"]
+            if row["id"] in set(map(int, after["allocated_node_ids"])) and cost <= _REFILL_POINTS and (best is None or cost < best[0]):
+                best = (cost, row)
+        if best is None:
+            break
+        client.call("modify_passives", build_id=build_id, alloc_ids=[best[1]["id"]], dealloc_ids=[], attr_switches={}, weapon_set=0, passive_choices={})
+        taken.append({"passive": best[1]["name"], "ascendancy": False})
+    return taken
+
+
+def refill_buff(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], level: int, blocked: Any, spirit_limit: float | None) -> list[dict[str, Any]]:
+    """A persistent buff that gives flask charges, when the Spirit allows it. PoB2 shows no gain from it."""
+    from poe2_mcp import drafting
+
+    for row in conn.execute("SELECT * FROM gems WHERE gem_type = 'Buff' AND availability = 'craftable' AND stats_text LIKE '%charges_for_any_flask%' ORDER BY name"):
+        if skill_sources.cut_level(row["name"], level) is None or blocked(row["name"]):
+            continue
+        if found := _put(client, build_id, row["name"], level, spirit_limit, 1):
+            drafting._reselect(client, build_id, drafting._index_of(client, build_id, skill["name"]))
+            return [{"supports": [], "role": "Buff", "skill": found[0], "gem_level": found[1], "spirit": round(found[2]), "damage_pct": 0.0, "toughness_pct": 0.0,
+                     "note": f"Switch it on once. It refills the Mana Flask, and that decides how often you can throw {skill['name']}."}]
+    return []
+
+
+def anoint_for_flask(client: Any, conn: sqlite3.Connection, build_id: str, usual: str | None) -> dict[str, Any] | None:
+    """The anoint with which a thrown flask deals most over a whole boss fight: more charges, or Poison for its cloud. None when
+    `usual`, the one that measures best in PoB2, is better."""
+    from poe2_mcp import upgrades
+
+    have = set(map(int, client.call("get_stats", build_id=build_id)["stats"]["character"].get("allocated_node_ids") or []))
+    rows = [r for r in _notables(conn, _REFILLS_RE, _POISONS_RE) if r["id"] not in have and json.loads(r["anoint_recipe_json"] or "[]")]
+
+    def deals(name: str | None) -> float:
+        work = client.call("clone_build", source_build_id=build_id)["build_id"]
+        try:
+            if name:
+                upgrades._apply_anoint(client, work, name)
+            return float(headline.measure(client, work, client.call("get_stats", build_id=work)["stats"]).get("main_skill_dps") or 0)
+        finally:
+            client.call("delete_session", build_id=work)
+
+    usually = deals(usual)
+    best = max(((deals(r["name"]), r) for r in rows), key=lambda got: got[0], default=(0.0, None))
+    if best[1] is None or best[0] <= 1.02 * usually:
+        return None
+    return {"anoint": best[1]["name"], "oils": json.loads(best[1]["anoint_recipe_json"]), "gives": json.loads(best[1]["stats_json"]),
+            "why": f"The main skill deals {100 * (best[0] / usually - 1):.0f}% more over a boss fight than with {usual or 'no anoint'}." if usually else ""}
 
 
 def _skeletons(conn: sqlite3.Connection, level: int, blocked: Any) -> list[str]:
@@ -250,109 +442,11 @@ def _corpses(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[s
     why = f"{main} uses up a corpse each time. {_says(stand_in, 'place of Corpses')}"
     skill["partner"] = {
         "skill": stand_in["name"], "why": why, "packs": f"Stays on. In packs the kills leave corpses, so {main} needs nothing else.",
-        "boss": f"Your Skeletons are the corpses here: {main} works as often as they revive, far less often than PoB2 counts.", "damage": False, "first": True, "corpses": True,
+        "boss": f"Your Skeletons are the corpses here: {main} works as often as they revive, far less often than PoB2 counts.", "damage": False, "first": True,
     }
-    skill.setdefault("assumptions", []).append(f"A fresh corpse for every use of {main}. On a lone boss only your Reviving Skeletons supply them: see partner.on_one_boss")
+    skill.setdefault("assumptions", []).append(f"A fresh corpse for every use of {main}. On a lone boss only your Reviving Skeletons supply them: see boss_damage")
     return [{"supports": [], "role": "Partner" if name == stand_in["name"] else "Minion", "skill": name, "gem_level": gem_level, "spirit": round(spirit), "damage_pct": 0.0,
              "toughness_pct": 0.0, "note": why} for name, gem_level, spirit in added]
-
-
-def measure(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], stats: dict[str, Any]) -> None:
-    """What the partner deals by itself in the finished build. It takes turns with the main skill, so the two are not added up.
-    PoB2 repeats a bomb or a corpse explosion without a pause; what one enemy really takes is estimated from the same numbers."""
-    from poe2_mcp import drafting
-
-    partner = skill.get("partner")
-    if not partner:
-        return
-    if partner.get("corpses"):
-        _corpse_estimate(client, build_id, skill, stats)
-    if partner.get("stages"):
-        _whirlwind_estimate(client, conn, build_id, skill, stats)
-    if not partner["damage"]:
-        return
-    work = client.call("clone_build", source_build_id=build_id)["build_id"]
-    try:
-        drafting._reselect(client, work, drafting._index_of(client, work, partner["skill"]))
-        partner["damage_alone"] = round(float(client.call("get_stats", build_id=work)["stats"]["offense"].get("combined_dps") or 0))
-    finally:
-        client.call("delete_session", build_id=work)
-    row = conn.execute("SELECT * FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
-    offence = stats["offense"]
-    share = re.search(r"damage_threshold_%_of_ailment_threshold = (\d+)", str(row["stats_text"] or ""))
-    needed = float(share.group(1)) / 100 * float(offence.get("ailment_threshold") or 0) if share else 0.0
-    speed, full = float(offence.get("speed") or 0), float(offence.get("combined_dps") or 0)
-    if need_of(row)["kind"] == "detonate" and needed and speed and partner["damage_alone"]:
-        cycle = 1 / speed + needed / partner["damage_alone"]
-        _estimate(partner, min(full, (full / speed + needed) / cycle),
-                  f"One cycle: cast {skill['gem']}, then {partner['skill']} deals the {needed:,.0f} damage that sets it off (from the ailment threshold of the enemy), about {cycle:.1f} s in all with cast time included")
-
-
-def _whirlwind_estimate(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], stats: dict[str, Any]) -> None:
-    """PoB2 shows the skill without a Whirlwind, repeated without a pause. The real loop builds one first and then uses it up."""
-    from poe2_mcp import drafting
-
-    partner, stages = skill["partner"], skill["partner"]["stages"]
-    row = conn.execute("SELECT stats_text FROM gems WHERE name = ? AND gem_type != 'Support' ORDER BY unique_triggered LIMIT 1", (skill["gem"],)).fetchone()
-    lasts = re.search(r"base_skill_effect_duration = (\d+)", str(row["stats_text"] or ""))
-    speed = float(stats["offense"].get("speed") or 0)
-    work = client.call("clone_build", source_build_id=build_id)["build_id"]
-    try:
-        fed = float(client.call("set_config", build_id=work, config={"whirlwindStages": stages})["stats"]["offense"].get("combined_dps") or 0)
-        drafting._reselect(client, work, drafting._index_of(client, work, partner["skill"]))
-        offence = client.call("get_stats", build_id=work)["stats"]["offense"]
-    finally:
-        client.call("delete_session", build_id=work)
-    builds, own = float(offence.get("speed") or 0), float(offence.get("combined_dps") or 0)
-    if speed and builds and lasts and fed > float(stats["offense"].get("combined_dps") or 0):
-        setup, cast = stages / builds, 1 / speed
-        share = min(1.0, float(lasts.group(1)) / 1000 / (setup + cast))
-        _estimate(partner, fed * share + own * setup / (setup + cast),
-                  f"One loop with cast time included: {stages} uses of {partner['skill']} ({setup:.1f} s), then {skill['gem']} through the full Whirlwind, which PoB2 puts at {fed:,.0f} while it lasts ({share:.0%} of the loop). The extra ones it splits into are not counted")
-
-
-def _corpse_estimate(client: Any, build_id: str, skill: dict[str, Any], stats: dict[str, Any]) -> None:
-    from poe2_mcp import drafting
-
-    offence = stats["offense"]
-    speed, full = float(offence.get("speed") or 0), float(offence.get("combined_dps") or 0)
-    bodies, rate = 0, 0.0
-    work = client.call("clone_build", source_build_id=build_id)["build_id"]
-    try:
-        for group in stats["skills"]:
-            name = str((group.get("gems") or [{}])[0].get("name") or "")
-            if not name.startswith("Skeletal") or not group.get("enabled", True):
-                continue
-            drafting._reselect(client, work, group["index"])
-            now = client.call("get_stats", build_id=work)["stats"]["offense"]
-            if seconds := float(now.get("revive_seconds") or 0):
-                count = int(float((now.get("minion") or {}).get("count") or 1))
-                bodies, rate = bodies + count, rate + count / seconds
-    finally:
-        client.call("delete_session", build_id=work)
-    if speed and rate:
-        _estimate(skill["partner"], min(full, full / speed * rate), f"Uptime of the corpses: {bodies} Skeletons used as corpses, each back after about {bodies / rate:.1f} s, so {rate:.2f} explosions a second")
-
-
-def _estimate(partner: dict[str, Any], dps: float, how: str) -> None:
-    partner["on_one_boss"] = {"dps": round(dps), "how": f"Estimate, not a PoB2 number. {how}."}
-
-
-def rotation_profile(stage: dict[str, Any], skill: dict[str, Any]) -> None:
-    """Put the estimate for one boss next to PoB2's own number, where the scorecard reads it."""
-    if found := (skill.get("partner") or {}).get("on_one_boss"):
-        ordinary = stage["damage_profiles"]["ordinary"]
-        # A curse or setup check has rewritten the list, and what the skill assumes stays true.
-        ordinary["assumptions"] = list(dict.fromkeys([*ordinary["assumptions"], *(x.rstrip(".") for x in skill.get("assumptions") or [])]))
-        stage["damage_profiles"]["rotation"] = {**ordinary, "dps": found["dps"], "method": found["how"], "assumptions": ["A lone boss, with nothing else to kill", *ordinary["assumptions"][:1]]}
-
-
-def graded(skill: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
-    """An estimate may lower the grade PoB2's number gives, never raise it."""
-    found = (skill.get("partner") or {}).get("on_one_boss")
-    if found and found["dps"] >= float(stats["offense"].get("combined_dps") or 0):
-        return {}
-    return {"guide_dps": (float(found["dps"]), "Estimated DPS on a lone boss")} if found else {}
 
 
 def fix_rotation(steps: dict[str, list[dict[str, Any]]], skill: dict[str, Any], where: list[str]) -> None:
@@ -363,13 +457,21 @@ def fix_rotation(steps: dict[str, list[dict[str, Any]]], skill: dict[str, Any], 
         rest = [s for s in steps[phase] if s.get("skill") != partner["skill"]]
         at = 0 if partner["first"] else 1 + next((i for i, s in enumerate(rest) if s.get("skill") in (skill["gem"], skill["name"])), -1)
         steps[phase][:] = [*rest[:at], {"skill": partner["skill"], "detail": text, "stages": where, **({"optional": True} if text.startswith("Optional") else {})}, *rest[at:]]
+    if own := partner.get("on_a_boss"):
+        for phase, text in (("mapping", f"Use it on what {skill['gem']} leaves alive."), ("bossing", f"Keep using it on the boss: {skill['gem']} only helps while you still have charges.")):
+            rest = [s for s in steps[phase] if s.get("skill") != own]
+            steps[phase][:] = [{"skill": own, "detail": text, "stages": where}, *rest] if phase == "bossing" else [*rest, {"skill": own, "detail": text, "stages": where}]
+
+
+def fill_the_time(steps: dict[str, list[dict[str, Any]]], stats: dict[str, Any], boss: dict[str, Any] | None, where: list[str]) -> None:
+    """The damage on a boss may count the weapon's own plain attack in between, and a player has to be told to use it."""
+    for name in (boss or {}).get("whole_build", {}).get("split", {}):
+        if name in default_attacks(stats) and not any(s.get("skill") == name for s in steps["bossing"]):
+            steps["bossing"].append({"skill": name, "detail": f"Your weapon's own attack. {boss['what_you_do']}", "stages": where})
 
 
 def report(skill: dict[str, Any]) -> dict[str, Any]:
     partner = skill.get("partner")
     if not partner:
         return {}
-    out = {k: partner[k] for k in ("skill", "why", "alternatives", "damage_alone", "on_one_boss") if partner.get(k)}
-    if "damage_alone" in out:
-        out["note"] = f"damage_alone is {partner['skill']} used without a pause. The two take turns, so do not add it to the damage of {skill['gem']}."
-    return {"partner": out}
+    return {"partner": {k: partner[k] for k in ("skill", "why", "alternatives") if partner.get(k)}}
