@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import quoteattr
 
 import pytest
 
-from poe2_mcp import progression_validation as pv
+from poe2_mcp import progression_validation as pv, quest_rewards, tree_layout
 from poe2_mcp.config import DB_PATH, POB2_SRC_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec, LevelingStep, ProgressionStageSpec, SkillGroupSpec
 from poe2_mcp.pob_codec import encode_pob_code
@@ -173,6 +174,26 @@ def test_unverifiable_checkpoints_warn_without_rejecting(code: str, expected: st
 def test_checkpoint_point_budget(level: int, points: int, expected: list[tuple[str, str]]) -> None:
     found = run(stage(code=pob(level, nodes=main_nodes(points)), level_range="1-100"))
     assert [(f["severity"], f["code"]) for f in found] == expected
+
+
+def test_campaign_rewards_in_the_tree_cost_no_points() -> None:
+    """PoB2 0.28 saves them among the passives."""
+    free = sorted(quest_rewards.TREE_NODES)
+    live = {"character": {"level": 45, "passive_points_used": 52}}
+    assert run(stage(code=pob(45, nodes=main_nodes(52) + free), live_stats=live)) == []
+    found = run(stage(code=pob(80, nodes=main_nodes(107) + free), level_range="80"))
+    assert pick(found, "passive_point_budget") == [("error", "stages[0].pob_code.passives")]
+    assert next(f["message"] for f in found if f["code"] == "passive_point_budget").startswith("107 passive points")
+    # A share code gives the viewer and the in-game file the same list.
+    assert tree_layout.extract_pob_allocated_ids(pob(45, nodes=[LESSONS_IN_WAR, *free])) == [LESSONS_IN_WAR]
+
+
+def test_every_reward_node_of_the_tree_is_known() -> None:
+    tree = POB2_SRC_DIR / "TreeData" / "1_0" / "tree.lua"
+    if not tree.is_file() or "isQuestReward" not in (text := tree.read_text(encoding="utf-8")):
+        pytest.skip("needs PoB2 0.28's passive tree")
+    nodes = re.findall(r"\n\t\t\[(\d+)\]=\{(.*?)\n\t\t\}", text[text.index("\n\tnodes="):], re.S)
+    assert {int(n) for n, body in nodes if "isQuestReward=true" in body} == quest_rewards.TREE_NODES
 
 
 def test_authored_stats_cannot_hide_spent_points() -> None:

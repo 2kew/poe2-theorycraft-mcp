@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 from .pob_codec import check_build_xml, decode_pob_code, strip_identifiers
 from .privacy import kinds_in
+from .quest_rewards import without_rewards
 
 SCHEMA = "poe2_mcp.gameplay_source_candidate/1"
 MAX_URL = 2048
@@ -219,7 +220,7 @@ def describe_build(root: ET.Element) -> dict[str, Any]:
     specs = tree.findall("Spec") if tree is not None else []
     active_spec = _int(tree.get("activeSpec")) if tree is not None else None
     spec_info = [{"index": i, "title": _safe(s.get("title")) or "Default", "tree_version": s.get("treeVersion"),
-                  "node_count": len([n for n in (s.get("nodes") or "").split(",") if n.strip()]),
+                  "node_count": len(without_rewards(int(n) for n in re.findall(r"\d+", s.get("nodes") or ""))),
                   "link_ids": _link_ids(s.get("title"))} for i, s in enumerate(specs, 1)]
 
     skills = root.find("Skills")

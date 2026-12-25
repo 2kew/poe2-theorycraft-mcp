@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from poe2_mcp import quest_rewards
 from poe2_mcp.config import DB_PATH, POB2_DIR
 from poe2_mcp.guide_schema import BuildGuideSpec
 from poe2_mcp.pob_codec import decode_pob_code
@@ -384,7 +385,7 @@ def extract_pob_attr_overrides(pob_code: str) -> dict[str, str]:
 
 
 def extract_pob_allocated_ids(pob_code: str) -> list[int]:
-    """Fallback extractor reading `<Spec nodes='...'>` from a PoB2 share code."""
+    """Fallback extractor reading `<Spec nodes='...'>` from a PoB2 share code, without the free campaign rewards."""
     if not pob_code or not str(pob_code).strip():
         return []
     try:
@@ -400,7 +401,7 @@ def extract_pob_allocated_ids(pob_code: str) -> list[int]:
         tok = tok.strip()
         if tok.isdigit():
             out.append(int(tok))
-    return out
+    return quest_rewards.without_rewards(out)
 
 
 def compute_allocation_order(

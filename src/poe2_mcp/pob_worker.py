@@ -426,10 +426,10 @@ class PoB2Runtime:
             if not params.get("keep_unlinked"):
                 # Only a live refresh (or this server's own saved file of one) may keep passives PoB2 cannot link.
                 xml_text = re.sub(r"<!-- tc-keep-unlinked [\d,:;]+ -->\r?\n?", "", xml_text)
-                # This server's own note about a build it opened: a pasted file must not write one.
-                xml_text = re.sub(r"<!-- tc-quest-note .*? -->\r?\n?", "", xml_text, flags=re.S)
+                # What this server knows about a build it opened: a pasted file has to be read afresh.
+                xml_text = re.sub(r"<!-- tc-quest [^<>]*-->\r?\n?", "", xml_text)
             build_id = params.get("build_id") or self._unused_build_id(lambda: f"build_{uuid.uuid4().hex[:8]}")
-            stats = self._call("tc_load_xml", xml_text, params.get("name") or build_id)
+            stats = self._call("tc_load_xml", xml_text, params.get("name") or build_id, not params.get("keep_unlinked"))
             self.active_build_id = build_id
             self._save_active()
             self._set_display_name(build_id, params.get("name") or None, stats)

@@ -26,6 +26,8 @@ _NOT_PLURAL = ("boots", "gloves", "focus")
 def singular(word: str | None) -> str:
     """An item class word in lower case and in the singular: "Tower Shields" -> "tower shield", "quarterstaves" -> "quarterstaff"."""
     low = " ".join(str(word or "").split()).lower()
+    if low in ("foci", "focuses"):
+        return "focus"
     if low.endswith("staves"):
         return low.removesuffix("staves") + "staff"
     return low if low.endswith(_NOT_PLURAL) else low.removesuffix("s")
