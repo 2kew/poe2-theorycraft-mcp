@@ -51,7 +51,7 @@ def test_weapon_requirements_follow_schema_foreign_keys_only() -> None:
 
 
 def test_weapon_tokens_map_item_classes_to_pob_weapon_types() -> None:
-    assert datamine._weapon_tokens(["Quarterstaves"]) == {"staff"}
+    assert datamine._weapon_tokens(["Quarterstaves"]) == {"quarterstaff"}
     assert datamine._weapon_tokens(["Unarmed"]) == {"none"}
     assert datamine._weapon_tokens(["One Hand Maces", "Daggers"]) == {"one hand mace", "dagger"}
     assert datamine._weapon_tokens("Staff, Two Hand Mace") == {"staff", "two hand mace"}

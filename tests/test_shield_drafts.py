@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from poe2_mcp import db, draft_preferences, drafting, gear_validation, player_limits
+from poe2_mcp import db, draft_preferences, drafting, gear_validation, item_classes, player_limits
 from poe2_mcp.pob_client import get_pob_client
 
 _TITAN_LIMITS = {"level": 76, "max_buttons": 2, "no_swap": True, "no_uniques": True}
@@ -71,7 +71,7 @@ def test_level_76_titan_shield_draft_keeps_a_rare_shield_within_limits(skill):
         sessions.append(copy["build_id"])
         stats = copy["stats"]
         main, off = stats["equipment"]["Weapon 1"], stats["equipment"]["Weapon 2"]
-        assert main["type"] == "One Hand Mace" and off["type"] == "Shield"
+        assert main["type"] == "One Hand Mace" and item_classes.is_shield(off["type"])
         assert main["rarity"] == off["rarity"] == "RARE"
         assert stats["offense"]["combined_dps"] > 0
         assert len(player_limits.stats_buttons(stats)) <= 2
@@ -87,6 +87,6 @@ def test_a_plain_shield_request_holds_a_shield_next_to_an_ordinary_attack():
     draft = drafting.draft_stage(client, conn, "Boneshatter", 40, "Warrior", weapon_type="mace and shield")
     try:
         equipment = client.call("get_stats", build_id=draft["build_id"])["stats"]["equipment"]
-        assert equipment["Weapon 1"]["type"] == "One Hand Mace" and equipment["Weapon 2"]["type"] == "Shield"
+        assert equipment["Weapon 1"]["type"] == "One Hand Mace" and item_classes.is_shield(equipment["Weapon 2"]["type"])
     finally:
         client.call("delete_session", build_id=draft["build_id"])
