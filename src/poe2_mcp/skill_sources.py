@@ -105,6 +105,8 @@ def kind_of(row: Any) -> str:
         return "direct" if "Damage" in types and not idle else "state" if _payload_rule(row) is None else "carrier"
     if "CreatesMinion" in types or "SummonsTotem" in types or "minion" in tags:
         return "direct"
+    if any("Hit" in t for t in progression_validation.further_skill_types(row["name"])) or "Damage" in types and "HasReservation" not in types:
+        return "direct"  # one part of it deals none (loading crossbow bolts, ringing in a bell), another part does
     if idle or row["gem_type"] in ("Buff", "Banner", "Shapeshift") and "Damage" not in types:
         return "state"
     return "direct"

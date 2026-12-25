@@ -225,3 +225,17 @@ def test_an_import_with_a_buff_selected_moves_to_the_skill_that_deals_damage():
 def test_an_import_keeps_the_selected_skill_when_it_deals_damage():
     out = _imported([["Spark"], ["Convalescence"]])
     assert out["stats"]["offense"]["main_skill_name"] == "Spark" and "main_skill_note" not in out
+
+
+def test_a_character_with_an_outlevelled_frost_bomb_is_still_reviewed():
+    out = _imported([["Spark"], ["Frost Bomb"]])
+    client = get_pob_client()
+    group = next(g for g in out["stats"]["skills"] if g["gems"] and g["gems"][0]["name"] == "Frost Bomb")
+    client.call("set_skill_group", build_id=out["build_id"], group_index=group["index"], gems=[{"name": "Frost Bomb", "level": 1}], label="", set_as_main=False,
+                include_in_full_dps=False, main_active_skill=1)
+    assert "warnings" in server.review_build(out["build_id"])
+
+
+@pytest.mark.parametrize("name", ["Glacial Bolt", "Rolling Slam", "Tempest Bell"])
+def test_a_skill_with_a_part_that_deals_no_damage_still_deals_damage(conn, name):
+    assert skill_sources.kind_of(_row(conn, name)) == "direct"

@@ -1186,6 +1186,7 @@ local function _tc_trigger_info(out)
 		source_skill = source and source.activeEffect.grantedEffect.name or nil,
 		-- below 1, Mana or Life runs out for the skill the player presses, and both it and the trigger drop to this share
 		kept_up_share = used and _tc_mana_share(out) or nil,
+		source_mana_per_s = used and _tc_num(used.ManaCost) * _tc_num(used.Speed) + _tc_cost_per_s(used, "Mana") or nil,
 		assumed_self_cast = alone or nil,
 		message = skill.infoMessage and tostring(skill.infoMessage) or nil,
 		triggers_per_s = not alone and _tc_num(out.SkillTriggerRate or (skill.skillData and skill.skillData.triggerRate)) or nil,
@@ -4304,7 +4305,8 @@ local function _tc_rank_metric(hit_matters, drafting)
 			-- Full DPS covers the ticked groups, so the main skill is added only when it is not one of them. There it is
 			-- counted as many times as its count says, and each copy is scaled.
 			local counted = main * _tc_minion_count()
-			dps = main_in_full and (math.max(full - counted, 0) + counted * share) or (full + dps)
+			-- A trigger and the ticked skill that sets it off run dry together, so there the share holds for both.
+			dps = main_in_full and (math.max(full - counted, 0) + counted * share) or (_tc_trigger_source() and (full + main) * share) or (full + dps)
 		end
 		local ehp = _tc_num(out.TotalEHP)
 		if hit_matters and ehp < math.huge then ehp = math.sqrt(ehp * math.min(_tc_num(out.PhysicalMaximumHitTaken), 1e9)) end

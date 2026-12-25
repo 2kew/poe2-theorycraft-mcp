@@ -463,7 +463,8 @@ def mana_spend(stats: dict[str, Any]) -> float:
     instead of) a cost per use."""
     cost, rate, _, _ = mana_use(stats)
     offence = stats["offense"]
-    return cost * rate + float(offence.get("mana_cost_while_channelling") or offence.get("mana_cost_per_s") or 0)
+    source = float((offence.get("trigger") or {}).get("source_mana_per_s") or 0)  # the player pays for the skill that sets a trigger off
+    return cost * rate + float(offence.get("mana_cost_while_channelling") or offence.get("mana_cost_per_s") or 0) + source
 
 
 def runs_dry(stats: dict[str, Any]) -> bool:
