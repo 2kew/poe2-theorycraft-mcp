@@ -1020,6 +1020,17 @@ end
 -- What the calculation makes PoB2 add or take away by itself: skills that items and passives grant, a weapon's default
 -- attack, and the off hand that only a keystone allows. Only PoB2's main mode does that (see _tc_sync).
 local TC_WEAPON_FLAGS = { "GiantsBlood", "InstrumentsOfPower", "LordOfTheWilds", "ArcaneArchery" }
+-- A keystone is only a name until PoB2 calculates (mergeKeystones), so before that its own lines are read from the tree.
+local function _tc_flag(env, flag)
+	if env.modDB:Flag(nil, flag) then return true end
+	for _, name in ipairs(env.modDB:List(nil, "Keystone")) do
+		local keystone = env.spec.tree.keystoneMap[name]
+		for _, mod in ipairs(keystone and keystone.modList or {}) do
+			if mod.name == flag and mod.value then return true end
+		end
+	end
+	return false
+end
 local function _tc_signature(env)
 	local list = {}
 	for _, skill in ipairs(env.grantedSkills or {}) do
@@ -1038,7 +1049,7 @@ local function _tc_signature(env)
 		end
 	end
 	for _, flag in ipairs(TC_WEAPON_FLAGS) do
-		if env.modDB:Flag(nil, flag) then table.insert(list, flag) end
+		if _tc_flag(env, flag) then table.insert(list, flag) end
 	end
 	table.sort(list)
 	return table.concat(list, ";")
@@ -1054,8 +1065,8 @@ end
 -- Take off what the changed build cannot wear (a shield next to a bow). Returns the slots, or nil.
 local function _tc_drop_invalid(env)
 	local flags = {
-		giantsBlood = env.modDB:Flag(nil, "GiantsBlood"), instrumentsOfPower = env.modDB:Flag(nil, "InstrumentsOfPower"),
-		lordOfTheWilds = env.modDB:Flag(nil, "LordOfTheWilds"), arcaneArchery = env.modDB:Flag(nil, "ArcaneArchery"),
+		giantsBlood = _tc_flag(env, "GiantsBlood"), instrumentsOfPower = _tc_flag(env, "InstrumentsOfPower"),
+		lordOfTheWilds = _tc_flag(env, "LordOfTheWilds"), arcaneArchery = _tc_flag(env, "ArcaneArchery"),
 	}
 	local tab, dropped = build.itemsTab, nil
 	for _, slot in ipairs(tab.orderedSlots) do
@@ -4815,7 +4826,7 @@ local function _tc_change_groups(list, refs, override, state)
 			if not put then error(err, 0) end
 			touched = put.grp
 			for m = n + 1, #list do
-				if refs[m] == group then refs[m] = put.grp end
+				if group and refs[m] == group then refs[m] = put.grp end
 			end
 		elseif not group then
 			error("A new skill group needs its gems", 0)
@@ -4869,6 +4880,29 @@ end
 local TC_CHANGE_KEYS = {}
 for _, key in ipairs({ "slot", "raw", "empty", "keep", "add", "strip_anoint", "anoint", "items", "nodes", "drop", "attributes", "weapon_set",
 	"groups", "config" }) do TC_CHANGE_KEYS[key] = true end
+
+-- The skills whose count is higher than the character can have at once: { [name] = how many too many }. A count multiplies the
+-- damage, and nothing in PoB2 bounds it. Minions that reserve Spirit for each one pay for it there, others have a limit of
+-- their own, and every other skill is one skill.
+local function _tc_too_many(env)
+	local over = {}
+	for _, skill in ipairs(env.player.activeSkillList or {}) do
+		local count = _tc_num((build.calcsTab.calcs.getActiveSkillCount(skill)), 1)
+		if count > 1 then
+			local most, types = 1, skill.skillTypes or {}
+			local limit = skill.minion and skill.minion.minionData and skill.minion.minionData.limit
+			if types[SkillType.MultipleReservation] and _tc_num(skill.skillData.SpiritReservedBase) > 0 then
+				most = count
+			elseif limit then
+				local mods, cfg = skill.skillModList, skill.skillCfg
+				most = math.max(1, math.floor(env.modDB:Override(nil, limit) or (calcLib.val(mods, limit, cfg) + calcLib.val(mods, "ActiveMinionLimit", cfg))))
+			end
+			local name = _tc_skill_display_name(skill)
+			if count > most and name then over[name] = math.max(over[name] or 0, count - most) end
+		end
+	end
+	return over
+end
 
 -- The row of one build: damage, defences, and what the damage helpers in Python read. Tables: see tc_measure_changes.
 local function _tc_measure_row(override, state, args)
@@ -4930,7 +4964,7 @@ local function _tc_measure_row(override, state, args)
 					movement = _tc_num(whole.MovementSpeedMod), unmet = unmet,
 					hits_per_use = _tc_num(whole.Speed) > 0 and _tc_num(whole.HitSpeed or whole.Speed) / whole.Speed or 1,
 					full_dps = _tc_full_dps(out), combined_dps = all_minions or combined, minion = minion,
-					others_dps = others,
+					others_dps = others, too_many = _tc_too_many(env),
 				}
 				total = others
 				if reported then reported_total = select(3, reported(out, whole)) end

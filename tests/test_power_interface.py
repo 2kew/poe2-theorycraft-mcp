@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from types import SimpleNamespace
@@ -130,6 +131,12 @@ def test_a_gate_stays_open(before: dict, after: dict) -> None:
     assert Goal("endgame").gates(_row(**before), _row(**after)) == []
 
 
+def test_a_count_is_only_refused_when_it_grows() -> None:
+    goal = Goal("endgame")
+    assert "Raise Zombie" in goal.gates(_row(), _row(too_many={"Raise Zombie": 7}))[0]
+    assert not goal.gates(_row(too_many={"Spark": 2}), _row(too_many={"Spark": 2}))  # how the player set up the given build
+
+
 def test_a_change_that_failed_is_refused() -> None:
     assert Goal("endgame").gates(_row(), {"error": "No such item"}) == ["No such item"]
 
@@ -208,6 +215,23 @@ def test_confirm_measures_reachable_damage_and_applies_the_mana_share(monkeypatc
 # ---------------------------------------------------------------- measuring and accepting
 
 
+def _file(what: dict[str, Any]) -> str:
+    """A build file with what `_touched` looks at."""
+    worn = {"Ring 1": "Ruby Ring", "Helmet": "Iron Crown", "Weapon 1": "Bow", **what.get("worn", {})}
+    items = "".join(f'<Item id="{n}">{text}</Item>' for n, text in enumerate(worn.values(), 1))
+    slots = "".join(f'<Slot name="{slot}" itemId="{n}"/>' for n, slot in enumerate(worn, 1))
+    config = "".join(f'<Input name="{k}" number="{v}"/>' for k, v in what.get("config", {"enemyLevel": 80}).items())
+    links = "".join(
+        "<Skill enabled='true' source='nil'>" + "".join(f"<Gem enabled='true' nameSpec='{g}' variantId='{g}' skillStageCount='{what.get('stages', 'nil')}'/>" for g in link) + "</Skill>"
+        for link in what.get("links", [["Spark", "Heft"], ["Frost Bomb"]])
+    )
+    return (
+        f'<PathOfBuilding2><Build level="{what.get("level", 90)}" className="Witch" ascendClassName="Lich"/><Config activeConfigSet="1"><ConfigSet id="1">{config}</ConfigSet></Config>'
+        f'<Items activeItemSet="1">{items}<ItemSet id="1">{slots}</ItemSet></Items><Skills activeSkillSet="1"><SkillSet id="1">{links}</SkillSet></Skills>'
+        f'<Tree activeSpec="1"><Spec nodes="{what.get("nodes", "1,2,3")}"><Overrides><AttributeOverride strNodes="{what.get("str", "")}"/></Overrides></Spec></Tree></PathOfBuilding2>'
+    )
+
+
 class _Client:
     """Sessions are names with a scripted row; a change is the row it leads to."""
 
@@ -231,6 +255,8 @@ class _Client:
             return {"build_id": p["build_id"], "stats": {}}
         if action == "get_stats":
             return {"stats": {}}
+        if action == "export_build":
+            return {"xml": _file(self.rows[p["build_id"]].get("file") or {})}
         assert action == "measure_changes"
         base = self.rows[p["build_id"]]
         return {"baseline": dict(base), "results": [{**base, **c.get("to", {}), **({"dps": 2 * base["dps"]} if c.get("config") else {})} for c in p["changes"]]}
@@ -238,7 +264,7 @@ class _Client:
 
 def _ctx(client: _Client, **over: Any) -> Ctx:
     ctx = Ctx(client, None, "start", "Spark", 90, "medium", "endgame", {}, frozenset(), Goal("endgame"), time.monotonic() + 60, **over)  # type: ignore[arg-type]
-    ctx.shared["start_build"] = "start"
+    ctx.shared |= {"start_build": "start", "support_gems": frozenset({"Heft", "Brutality II"})}
     ctx.sessions.add("start")
     ctx.row, ctx.damage = power.confirm(ctx, "start")
     ctx.start = ctx.row
@@ -368,6 +394,42 @@ def test_what_the_player_keeps_is_not_changed() -> None:
     assert [ctx.may_change(s) for s in ("Ring 1", "Weapon 2", "Jewel 12", "Boots")] == [False, False, False, True]
 
 
+@pytest.mark.parametrize(("keep", "file", "word"), [
+    (set(), {"config": {"enemyLevel": 80, "enemyFireResist": -60}}, "enemyFireResist"),
+    (set(), {"config": {"enemyLevel": 1}}, "enemyLevel"),
+    (set(), {"config": {}}, "enemyLevel"),
+    (set(), {"level": 95}, "level"),
+    (set(), {"stages": 20}, "Spark, stages"),
+    ({"gear"}, {"worn": {"Ring 1": "Topaz Ring"}}, "Ring 1"),
+    ({"gear"}, {"worn": {"Ring 2": "Topaz Ring"}}, "Ring 2"),
+    ({"Ring 1"}, {"worn": {"Ring 1": "Topaz Ring"}}, "Ring 1"),
+    ({"weapon"}, {"worn": {"Weapon 1": "Better Bow"}}, "Weapon 1"),
+    ({"jewels"}, {"worn": {"Jewel 7": "Ruby"}}, "Jewel 7"),
+    ({"tree"}, {"nodes": "1,2,4"}, "passive tree"),
+    ({"tree"}, {"str": "2"}, "passive tree"),
+    ({"supports"}, {"links": [["Spark", "Brutality II"], ["Frost Bomb"]]}, "supports"),
+    ({"skills"}, {"links": [["Spark", "Heft"]]}, "skills"),
+])  # fmt: skip
+def test_commit_refuses_what_a_search_may_not_change(keep: set[str], file: dict[str, Any], word: str) -> None:
+    client = _Client()
+    ctx = _ctx(client)
+    ctx.keep = frozenset(keep)
+    better = {"to": {"dps": 300_000.0, "file": file}}
+    assert not power.try_change(ctx, better, {"area": "gear", "piece": "x"}) and word in ctx.refused[0]
+    assert ctx.build_id == "start" and set(client.rows) == {"start"}
+    if keep:  # only because the player wants it so
+        ctx.keep = frozenset({"gear", "tree", "supports", "skills", "jewels"} - keep - ({"gear"} if keep & {"Ring 1", "weapon"} else set()))
+        assert power.try_change(ctx, better, {"area": "gear", "piece": "x"}), ctx.refused
+
+
+def test_a_fixed_item_stays_even_when_a_step_forgets_to_ask() -> None:
+    client = _Client()
+    ctx = _ctx(client, fixed={"Ring 1": "corrupted"})
+    assert not power.try_change(ctx, {"to": {"dps": 300_000.0, "file": {"worn": {"Ring 1": "Topaz Ring"}}}}, {"area": "gear", "piece": "Ring"})
+    assert "Ring 1 (corrupted)" in ctx.refused[0]
+    assert power.try_change(ctx, {"to": {"dps": 300_000.0, "file": {"worn": {"Helmet": "Crown"}}}}, {"area": "gear", "piece": "Helmet"})
+
+
 def test_every_step_can_be_loaded() -> None:
     for spec in power.STEPS:
         assert callable(power._resolve(spec.where)) and spec.area in power.AREAS
@@ -411,6 +473,27 @@ def test_push_build_runs_end_to_end_and_leaves_the_given_build_alone(monkeypatch
             # PoB2's figure is the same number; how much of it is reachable was only a guess before.
             assert ctx.row["dps"] == pytest.approx(found.row["dps"]) and ctx.score() - given_score == pytest.approx(found.gain, rel=0.02)
             raise RuntimeError("late failure")
+
+        # What a player assumes, or how often a skill is counted, is not a better build.
+        def cheat(ctx: Ctx) -> None:
+            main = ctx.main_group
+            for n, change in enumerate([
+                {"config": {"enemyFireResist": -60, "enemyColdResist": -60, "enemyLightningResist": -60}}, {"config": {"conditionEnemyShocked": True}},
+                {"groups": [{"index": main, "count": 10}]}, {"slot": "Ring 2", "raw": "Rarity: RARE\nTest\nTopaz Ring\nItem Level: 70\nImplicits: 0\n+90 to maximum Life"},
+                {"nodes": [passive]}, {"groups": [{"index": main, "add": [{"name": "Controlled Destruction", "level": 1}]}]},
+                {"groups": [{"index": main + 1, "remove": True}]},
+            ]):  # fmt: skip
+                assert not power.try_change(ctx, change, {"area": "supports", "piece": str(n)}), change
+            assert len(ctx.refused) == 7 and not any("measured no better" in r for r in ctx.refused), ctx.refused
+
+        with db.connect_db() as index:
+            near = {r[0]: json.loads(r[1]) for r in index.execute("SELECT id, neighbors_json FROM passives WHERE node_type = 'Normal' AND ascendancy = ''")}
+        taken = pob.call("get_stats", build_id=bid)["stats"]["character"]["allocated_node_ids"]
+        passive = next(n for n, others in near.items() if n not in taken and set(others) & set(taken))
+        monkeypatch.setattr("poe2_mcp.power_gear.gear_and_layers", cheat)
+        cheated = power.push_build(pob, conn, bid, areas={"gear"}, keep={"Ring 2", "tree", "supports", "skills"}, seconds=60)
+        assert not cheated["receipts"] and not any("stopped early" in n for n in cheated["notes"]), cheated["notes"]
+        pob.call("delete_session", build_id=cheated["build_id"])
 
         before = res["after"]["score"]
         monkeypatch.setattr("poe2_mcp.power_skills.relink", level_up)

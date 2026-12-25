@@ -168,6 +168,73 @@ def test_changes_that_cannot_be_made_say_why_and_leave_no_trace(pob: PoB2Client,
     assert _saved(pob, bid) == xml
 
 
+def _check(pob: PoB2Client, build_id: str, change: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """The measured row, after comparing it with the change made for real, and the copy that has it."""
+    row = pob.call("measure_changes", build_id=build_id, changes=[change], row_errors=True)["results"][0]
+    assert not row.get("error"), row
+    copy = pob.call("clone_build", source_build_id=build_id)["build_id"]
+    _same(_from_row(row), _from_stats(pob.call("apply_change", build_id=copy, change=change)["stats"]))
+    return row, copy
+
+
+@pytest.mark.parametrize(("passive", "skill", "main", "off"), [
+    ("Giant's Blood", "Earthquake", "Massive Greathammer", "Massive Greathammer"),
+    ("Giant's Blood", "Earthquake", "Massive Greathammer", "Splintered Tower Shield"),
+    ("Arcane Archery", "Lightning Arrow", "Warmonger Bow", "Withered Wand"),
+    ("Lord of the Wilds", "Boneshatter", "Talisman", "Sceptre"),
+])  # fmt: skip
+def test_an_off_hand_that_only_a_keystone_allows_is_measured(pob: PoB2Client, passive: str, skill: str, main: str, off: str) -> None:
+    def item(base: str, *lines: str) -> str:
+        return "\n".join(["Rarity: RARE", "Test", base, "Item Level: 80", "Implicits: 0", *lines])
+
+    with db.connect_db() as conn:
+        keystone = conn.execute("SELECT id FROM passives WHERE name = ?", (passive,)).fetchone()[0]
+        main, off = (
+            r[0] if (r := conn.execute("SELECT name FROM bases WHERE item_class = ? AND name NOT LIKE 'Runeforged %' ORDER BY req_level LIMIT 1", (b,)).fetchone()) else b
+            for b in (main, off)
+        )
+    bid = pob.call("create_build", class_name="Warrior", ascendancy="Titan", level=92, name="off hand")["build_id"]
+    pob.call("equip_item", build_id=bid, slot_name="Weapon 1", raw_text=item(main, "Adds 20 to 40 Physical Damage"))
+    pob.call("equip_item", build_id=bid, slot_name="Amulet", raw_text=item("Stellar Amulet", "+900 to all Attributes", "+600 to maximum Mana"))
+    before = pob.call("set_skill_group", build_id=bid, group_index=1, gems=[{"name": skill, "level": 10}], set_as_main=True)["stats"]
+    probe = pob.call("clone_build", source_build_id=bid)["build_id"]
+    taken = pob.call("modify_passives", build_id=probe, alloc_ids=[keystone])["stats"]["character"]["allocated_node_ids"]
+    path = sorted(set(taken) - set(before["character"]["allocated_node_ids"]))
+    second = {"slot": "Weapon 2", "raw": item(off, "+60 to maximum Life")}
+    ring = {"slot": "Ring 1", "raw": item("Ruby Ring", "+50 to maximum Life")}
+
+    row, with_both = _check(pob, bid, {"nodes": path, "items": [second]})  # the keystone and the item together
+    assert not row.get("unequipped")
+    worn = pob.call("measure_changes", build_id=with_both, changes=[])["baseline"]
+    row, copy = _check(pob, with_both, ring)  # any other change on a build that has both
+    assert not row.get("unequipped") and row["life"] == pytest.approx(worn["life"] + (row["life"] - worn["life"])) and row["life"] > worn["life"]
+    row, last = _check(pob, with_both, {"drop": [keystone]})  # and without the keystone the off hand has to go
+    assert row["unequipped"] == ["Weapon 2"]
+    refused = pob.call("measure_changes", build_id=bid, changes=[{"items": [second]}], row_errors=True)["results"][0]
+    assert "cannot be worn" in refused["error"]
+    for build in (bid, probe, with_both, copy, last):
+        pob.call("delete_session", build_id=build)
+
+
+def test_a_new_skill_does_not_hide_a_wrong_group_number(pob: PoB2Client, warrior: dict[str, Any]) -> None:
+    change = {"groups": [{"gems": [{"name": "Fireball", "level": 5}]}, {"index": 77, "enabled": False}]}
+    row = pob.call("measure_changes", build_id=warrior["id"], changes=[change], row_errors=True)["results"][0]
+    assert "no skill group 77" in row["error"]
+
+
+def test_a_count_above_what_the_character_can_have_is_reported(pob: PoB2Client) -> None:
+    bid = pob.call("create_build", class_name="Witch", ascendancy="Infernalist", level=88, name="army")["build_id"]
+    pob.call("set_skill_group", build_id=bid, group_index=1, gems=[{"name": "Raise Zombie", "level": 18}], set_as_main=True)
+    pob.call("set_skill_group", build_id=bid, group_index=None, gems=[{"name": "Skeletal Warrior", "level": 10}])
+    pob.call("set_skill_group", build_id=bid, group_index=None, gems=[{"name": "Fireball", "level": 10}])
+    base, rows = (r := pob.call("measure_changes", build_id=bid, changes=[{"groups": [{"index": i, "count": 40}]} for i in (1, 2, 3)]))["baseline"], r["results"]
+    pob.call("delete_session", build_id=bid)
+    assert not base["too_many"]
+    zombies, warriors, spell = rows
+    assert 0 < zombies["too_many"]["Raise Zombie"] < 40 and spell["too_many"] == {"Fireball": 39}
+    assert not warriors["too_many"] and warriors["spirit"] < 0  # these pay with Spirit
+
+
 def test_counted_hits_are_added_by_weight(pob: PoB2Client, warrior: dict[str, Any]) -> None:
     def base(**kw: Any) -> dict[str, Any]:
         return pob.call("measure_changes", build_id=warrior["id"], changes=[], **kw)["baseline"]

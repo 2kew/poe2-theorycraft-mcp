@@ -33,7 +33,8 @@ Rules every step can rely on, and has to keep:
 * A change is described once (see ``tc_measure_changes`` in lua_shims.py) and means the same for ``measure`` and ``apply``.
 * ``None`` as a hit is immune to that damage; ``None`` as ``total_ehp`` is endless. Neither is zero.
 * Check ``ctx.time_left()`` inside every loop. A step may stop at any point, because the accepted build is always whole.
-* What the player wants left alone is in ``ctx.keep``; ask ``ctx.may_change(slot)`` before touching an item.
+* What the player wants left alone is in ``ctx.keep``; ask ``ctx.may_change(slot)`` before touching an item. ``commit`` refuses a
+  build that touches it anyway, and one with another config, level or class: a condition only counts through ``Goal.config``.
 * Any other session a step makes goes through ``clone`` and ``discard``, so nothing is left behind when a step fails.
 """
 
@@ -60,7 +61,8 @@ MIN_GAIN = 1e-4  # less than this is noise of the calculation, not a better buil
 EHP_KEPT = 0.95  # toughness and the biggest hit may give up this little, counted from the build the player gave
 PHYS, ELEMENTS, CHAOS = "Physical", ("Fire", "Cold", "Lightning"), "Chaos"
 _IMMUNE = 1e9
-# What `keep` and `areas` may name. A slot name ("Ring 1", "Jewel 1234") is allowed in `keep` as well.
+# What `keep` and `areas` may name. A slot name ("Ring 1", "Jewel 1234") is allowed in `keep` as well. "skills" and "supports"
+# keep which gems are used, not their level or quality.
 KEEP = frozenset({"gear", "weapon", "uniques", "tree", "supports", "skills", "jewels"})
 AREAS = frozenset({"normalise", "hit", "gear", "tree", "packages", "swaps", "supports", "skills", "uniques", "anoint"})
 
@@ -252,6 +254,10 @@ class Goal:
         for attribute, short in (after.get("unmet") or {}).items():
             if float(short) > float(had.get(attribute, 0)) + 1e-6:
                 out.append(f"{float(short):.0f} {attribute} short of a requirement")
+        extra = before.get("too_many") or {}
+        for name, over in (after.get("too_many") or {}).items():
+            if float(over) > float(extra.get(name, 0)):
+                out.append(f"{name} is counted {float(over):.0f} more times than the character can have it")
         for kind in (*ELEMENTS, CHAOS):
             if _hit(after, kind) is None:
                 continue
@@ -326,7 +332,7 @@ class Ctx:
 
     def may_change(self, slot: str) -> bool:
         """Whether the item in this slot may be changed at all."""
-        kinds = {slot, "jewels" if slot.startswith("Jewel ") else "gear"}
+        kinds = {slot, slot.split(" Jewel Socket")[0], "jewels" if slot.startswith("Jewel ") else "gear"}
         if slot.startswith("Weapon"):
             kinds.add("weapon")
         return not kinds & self.keep and slot not in self.fixed
@@ -419,6 +425,7 @@ def clone(ctx: Ctx, build_id: str | None = None) -> str:
 
 def discard(ctx: Ctx, build_id: str) -> None:
     ctx.sessions.discard(build_id)
+    ctx.shared.get("shapes", {}).pop(build_id, None)
     ctx.client.call("delete_session", build_id=build_id)
 
 
@@ -444,6 +451,10 @@ def commit(ctx: Ctx, new_build_id: str, receipt: Receipt, *, min_gain: float = M
     if unknown := receipt.keys() - set(RECEIPT_FIELDS):
         raise ValueError(f"Unknown receipt field(s): {', '.join(sorted(unknown))}.")
     ctx.sessions.add(new_build_id)
+    if reasons := _touched(ctx, new_build_id):  # cheap, so before anything is calculated
+        ctx.refused.append(f"{receipt['piece']}: {'; '.join(reasons)}")
+        discard(ctx, new_build_id)
+        return False
     row, found = confirm(ctx, new_build_id, ctx.damage.context)
     reasons = list(dict.fromkeys([*ctx.goal.gates(ctx.row, row), *ctx.goal.gates(ctx.start, row)]))
     if not reasons:
@@ -499,7 +510,8 @@ def branch(ctx: Ctx, new_build_id: str) -> Ctx:
     yet). Run steps on it, then ``adopt`` or ``discard`` its build. It shares the time limit and the player's own start."""
     ctx.sessions.add(new_build_id)
     row, found = confirm(ctx, new_build_id)
-    return replace(ctx, build_id=new_build_id, row=row, damage=found, receipts=[], notes=[], refused=[], fixed=dict(ctx.fixed), shared=dict(ctx.shared))
+    shared = {k: v for k, v in ctx.shared.items() if k != "shapes"}
+    return replace(ctx, build_id=new_build_id, row=row, damage=found, receipts=[], notes=[], refused=[], fixed=dict(ctx.fixed), shared=shared)
 
 
 def adopt(ctx: Ctx, other: Ctx, receipt: Receipt, *, min_gain: float = MIN_GAIN) -> bool:
@@ -518,6 +530,101 @@ def _accept(ctx: Ctx, build_id: str, row: Row) -> None:
     old, ctx.build_id, ctx.row, ctx.damage = ctx.build_id, build_id, row, damage
     if old != ctx.shared.get("start_build"):  # the start is measured again when the goal changes
         discard(ctx, old)
+
+
+@dataclass(frozen=True)
+class _Shape:
+    """What a build is made of, read from its file, so that it does not matter how a candidate was made."""
+
+    character: tuple[str | None, ...]  # level, class, ascendancies
+    config: dict[str, str]
+    worn: dict[str, str]  # slot (or "Jewel <passive>") -> item text
+    passives: dict[str, str]  # passive -> weapon set and chosen attribute or option
+    links: dict[str, list[tuple[str, ...]]]  # active gem -> the supports of each link it is in
+    skills: tuple[str, ...]  # the active gems the player socketed, not what items and passives grant
+    settings: dict[str, float]  # "gem, stages" and "gem, mines" -> how the player says it is used
+
+
+def _shape(client: PoB2Client, build_id: str, support_gems: frozenset[str]) -> _Shape:
+    from xml.etree import ElementTree
+
+    root = ElementTree.fromstring(client.call("export_build", build_id=build_id)["xml"])
+    find = lambda tag: x if (x := root.find(tag)) is not None else ElementTree.Element(tag)  # noqa: E731
+
+    def active(parent: Any, tag: str, attribute: str) -> Any:
+        sets = parent.findall(tag)
+        return next((x for x in sets if x.get("id") == parent.get(attribute)), sets[0] if sets else parent)
+
+    build, tree, items = find("Build"), find("Tree"), find("Items")
+    specs = tree.findall("Spec")
+    spec = specs[min(int(tree.get("activeSpec") or 1), len(specs)) - 1] if specs else tree
+    text = {i.get("id"): "\n".join(line.strip() for line in (i.text or "").strip().splitlines()) for i in items.iter("Item")}
+    worn = {str(x.get("name")): x.get("itemId") for x in active(items, "ItemSet", "activeItemSet").findall("Slot")}
+    worn |= {f"Jewel {x.get('nodeId')}": x.get("itemId") for x in spec.iter("Socket")}
+
+    passives = dict.fromkeys(filter(None, (spec.get("nodes") or "").split(",")), "")
+    marks = [(tag, x.get("nodes")) for tag in ("WeaponSet1", "WeaponSet2", "WeaponSet3") for x in spec.findall(tag)]
+    marks += [(key, x.get(key)) for x in spec.iter("AttributeOverride") for key in ("strNodes", "dexNodes", "intNodes")]
+    marks += [(f"option {x.get('effectId')}", x.get("nodeId")) for x in spec.iter("VariantOverride")]
+    for mark, ids in marks:
+        for passive in (ids or "").split(","):
+            if passive in passives:
+                passives[passive] += f" {mark}"
+
+    links: dict[str, list[tuple[str, ...]]] = {}
+    skills: list[str] = []
+    settings: dict[str, float] = {}
+    for group in active(find("Skills"), "SkillSet", "activeSkillSet").findall("Skill"):
+        gems = [g for g in group.findall("Gem") if group.get("enabled") != "false" and g.get("enabled") != "false"]
+        supports = tuple(sorted(str(g.get("nameSpec")) for g in gems if (g.get("variantId") or g.get("nameSpec")) in support_gems))
+        for gem in gems:
+            name = str(gem.get("nameSpec"))
+            if (gem.get("variantId") or gem.get("nameSpec")) in support_gems:
+                continue
+            links.setdefault(name, []).append(supports)
+            if group.get("source") in (None, "nil"):
+                skills.append(name)
+            for word, key in (("stages", "skillStageCount"), ("mines", "skillMineCount")):
+                if (value := gem.get(key) or "nil") != "nil":
+                    settings[f"{name}, {word}"] = max(float(value), settings.get(f"{name}, {word}", 0.0))
+    return _Shape(
+        (build.get("level"), build.get("className"), build.get("ascendClassName"), spec.get("secondaryAscendClassId")),
+        {str(x.get("name")): str(x.get("number") or x.get("string") or x.get("boolean")) for x in active(find("Config"), "ConfigSet", "activeConfigSet").findall("Input")},
+        {slot: text[item] for slot, item in worn.items() if item in text}, passives,
+        {name: sorted(found) for name, found in links.items()}, tuple(sorted(skills)), settings,
+    )  # fmt: skip
+
+
+def _shape_of(ctx: Ctx, build_id: str) -> _Shape:
+    """The shape of a build, remembered: the accepted build and the start are compared with every candidate."""
+    if "support_gems" not in ctx.shared:
+        ctx.shared["support_gems"] = frozenset(r[0] for r in ctx.conn.execute("SELECT variant_id FROM gems WHERE gem_type = 'Support' UNION SELECT name FROM gems WHERE gem_type = 'Support'"))
+    known = ctx.shared.setdefault("shapes", {})
+    if build_id not in known:
+        known[build_id] = _shape(ctx.client, build_id, ctx.shared["support_gems"])
+    return known[build_id]
+
+
+def _touched(ctx: Ctx, build_id: str) -> list[str]:
+    """What this build changes that a search may never change, or that the player wants left alone."""
+    ctx.shared.get("shapes", {}).pop(build_id, None)  # a branch was read when it began
+    new, old, start = (_shape_of(ctx, b) for b in (build_id, ctx.build_id, ctx.shared["start_build"]))
+    out = []
+    if new.character != start.character:
+        out.append("the level, class or ascendancy is another one")
+    if changed := sorted(k for k in {*new.config, *start.config} if new.config.get(k) != start.config.get(k)):
+        out.append(f"it changes the config ({', '.join(changed)}), which is an assumption and not a better build")
+    if changed := sorted(k for k, value in new.settings.items() if k.split(", ")[0] in old.links and value > old.settings.get(k, 0)):
+        out.append(f"it only counts more of a skill that is already there ({'; '.join(changed)})")
+    if changed := sorted(s for s in {*new.worn, *old.worn} if new.worn.get(s) != old.worn.get(s) and not ctx.may_change(s)):
+        out.append(f"it changes what has to stay: {', '.join(f'{s} ({ctx.fixed[s]})' if s in ctx.fixed else s for s in changed)}")
+    if "tree" in ctx.keep and new.passives != old.passives:
+        out.append("the passive tree has to stay")
+    if "skills" in ctx.keep and new.skills != old.skills:
+        out.append("the skills have to stay")
+    if "supports" in ctx.keep and any(new.links[name] != links for name, links in old.links.items() if name in new.links):
+        out.append("the supports have to stay")
+    return out
 
 
 def _limit_breaks(ctx: Ctx, build_id: str) -> list[str]:
