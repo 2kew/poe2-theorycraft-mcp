@@ -194,7 +194,7 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
         effect = ""
         text = path.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r'^skills\["([^"]+)"\](?:(?!^skills\[).)*?^\tweaponTypes = \{(.*?)^\t\}', text, re.M | re.S):
-            weapons[m.group(1)] = frozenset(re.findall(r'\["([^"]+)"\] = true', m.group(2)))
+            weapons[m.group(1)] = item_classes.usable_with(re.findall(r'\["([^"]+)"\] = true', m.group(2)))
         for line in text.splitlines():
             if line.startswith('skills["'):
                 effect = line.split('"', 2)[1]

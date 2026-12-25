@@ -474,6 +474,21 @@ def test_a_skill_needs_a_weapon_it_works_with_in_its_set() -> None:
     assert mismatch({"Weapon 1": "Rarity: UNIQUE\nOdd Bow\nCrude Bow\nImplicits: 0\nCounts as all One Handed Melee Weapon Types"}) == ["warning"]
 
 
+def test_a_shield_skill_takes_every_kind_of_shield_but_not_a_missing_one() -> None:
+    """PoB2 0.28 lists only "Targe" for these skills."""
+    mace = "Rarity: NORMAL\nWooden Club\nImplicits: 0"
+
+    def mismatch(name: str, off_hand: str) -> list[str]:
+        items = {"Weapon 1": mace, **({"Weapon 2": f"Rarity: NORMAL\n{off_hand}\nImplicits: 0"} if off_hand else {})}
+        found = run(stage(code=pob(80, skill((name, 5)), items), level_range="80"))
+        return [f["severity"] for f in found if f["code"] == "weapon_type_mismatch"]
+
+    for name in ("Resonating Shield", "Shield Charge", "Shield Wall"):
+        for off_hand in ("Splintered Tower Shield", "Hardwood Targe", "Blazon Crest Shield"):
+            assert mismatch(name, off_hand) == [], (name, off_hand)
+        assert mismatch(name, "") == ["error"], name
+
+
 @pytest.mark.parametrize("level", [0, 41, 999])
 def test_gem_levels_outside_the_game_data_are_errors(level: int) -> None:
     found = run(stage(code=pob(90, skill(("Comet", level))), level_range="90"))

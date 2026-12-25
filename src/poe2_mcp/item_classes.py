@@ -8,6 +8,7 @@ type was "Warstaff", so "Staff" is now the caster staff only.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 SHIELDS = ("Buckler", "Crest Shield", "Targe", "Tower Shield")
 # For SQL: `item_class IN {SHIELD_SQL}`. Fixed text, so it is safe to put into a query.
@@ -36,6 +37,13 @@ def singular(word: str | None) -> str:
 def is_shield(item_class: str | None) -> bool:
     """Whether this is a shield, by any of its class names or the plain word (which builds saved earlier hold)."""
     return str(item_class or "").strip().lower() in _SHIELD_WORDS
+
+
+def usable_with(classes: Iterable[str]) -> frozenset[str]:
+    """The item classes a skill works with, from PoB2's list for it. PoB2 0.28 writes only "Targe" for a skill that needs a
+    Shield (Shield Charge, Resonating Shield), which a Crest Shield or Tower Shield is too. A Buckler is listed by name."""
+    found = frozenset(classes)
+    return found | {"Crest Shield", "Tower Shield"} if "Targe" in found else found
 
 
 def is_quarterstaff(item_class: str | None) -> bool:
