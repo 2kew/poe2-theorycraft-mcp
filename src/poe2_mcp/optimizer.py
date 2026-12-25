@@ -8,7 +8,7 @@ import sqlite3
 from functools import lru_cache
 from typing import Any
 
-from poe2_mcp import damage_coverage, item_classes
+from poe2_mcp import damage_coverage, item_classes, progression_validation
 from poe2_mcp.config import POB2_SRC_DIR
 
 from poe2_mcp.db import get_reachable_notables_and_keystones, search_uniques
@@ -228,6 +228,10 @@ def _rank_compatible_supports(
         if row:
             active_skill_types.update(json.loads(row["skill_types_json"]))
             active_tags.update(json.loads(row["tags_json"]))
+    # A gem that only places something (a ballista, a totem) deals its damage with a second skill, and supports fit that one too.
+    skills = [active_skill_types]
+    if not active_skill_types & {"Damage", "Hit"}:
+        skills += [t for n in active_gem_names for t in progression_validation.further_skill_types(n) if t & {"Damage", "Hit"}]
 
     existing_families: set[str] = set()
     for sname in existing_support_names:
@@ -277,11 +281,8 @@ def _rank_compatible_supports(
         exc = set(json.loads(r["exclude_skill_types_json"]))
         sup_tags = set(json.loads(r["tags_json"]))
 
-        if active_skill_types:
-            if exc and exc.intersection(active_skill_types):
-                continue
-            if req and not req.intersection(active_skill_types):
-                continue
+        if active_skill_types and not any(not exc & types and (not req or req & types) for types in skills):
+            continue
         # Left out of every ranking and draft fill, not only of the live optimizer, because PoB2 still shows the bonus.
         if why := _intrinsic_conflict(traits, name, r["stats_text"] or "", shock_source):
             if conflict_excluded is not None:

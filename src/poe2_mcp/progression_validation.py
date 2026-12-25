@@ -77,6 +77,7 @@ class _Gem:
     basic: bool = False  # a weapon's default attack
     weapons: frozenset[str] = field(default=frozenset(), hash=False)  # empty = any weapon
     attribute_shares: tuple[int, int, int] = (0, 0, 0)  # reqStr, reqDex, reqInt from Gems.lua
+    further_types: tuple[frozenset[str], ...] = ()  # skill types of each other skill in the gem, like the bolts a ballista fires
 
     def attributes_at(self, gem_level: int) -> dict[str, int]:
         """Strength, Dexterity and Intelligence this gem level needs: PoB2's calcLib.getGemStatRequirement."""
@@ -121,6 +122,12 @@ def best_gem_level_within(name: str, char_level: int, attributes: dict[str, floa
     usable = [g for g, need in gem.levels.items() if need <= char_level and gem.tier <= g <= _MAX_CUT_GEM_LEVEL
               and all(v <= have.get(k, 0) for k, v in gem.attributes_at(g).items())]
     return max(usable, default=None)
+
+
+def further_skill_types(name: str) -> tuple[frozenset[str], ...]:
+    """The skill types of each other skill a gem brings: what a ballista fires, not the act of placing it."""
+    gem = _game_data(Path(DB_PATH), Path(POB2_SRC_DIR)).gems_by_name.get(str(name).strip().lower())
+    return gem.further_types if gem else ()
 
 
 def gem_tier(name: str) -> int:
@@ -188,6 +195,7 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
         return by_effect, by_name
     levels: dict[str, dict[int, int]] = {}
     weapons: dict[str, frozenset[str]] = {}
+    types: dict[str, frozenset[str]] = {}
     for path in sorted((src / "Data" / "Skills").glob("*.lua")):
         if path.stem in ("minion", "spectre", "SkillAssets"):
             continue
@@ -198,6 +206,8 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
         for line in text.splitlines():
             if line.startswith('skills["'):
                 effect = line.split('"', 2)[1]
+            elif effect and line.startswith("\tskillTypes = {"):
+                types[effect] = frozenset(re.findall(r"\[SkillType\.(\w+)\] = true", line))
             elif effect and "levelRequirement" in line:
                 m = re.match(r"\s*\[(\d+)\] = \{.*?\blevelRequirement = (\d+)", line)
                 if m:
@@ -218,6 +228,7 @@ def _load_gems(src: Path) -> tuple[dict[str, _Gem], dict[str, _Gem]]:
             basic='variantId = "PlayerDefault' in block,
             weapons=weapons.get(effect_id.group(1), frozenset()),
             attribute_shares=shares,  # type: ignore[arg-type]
+            further_types=tuple(types[e] for e in re.findall(r'\n\t\tadditionalGrantedEffectId\d+ = "([^"]+)"', block) if e in types),
         )
         # Some skills also have hidden Tier 0 variants, by name or by effect: players mean the one they can cut.
         held = by_effect.get(gem.effect_id)

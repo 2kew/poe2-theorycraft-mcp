@@ -397,6 +397,17 @@ local function _tc_minion_count()
 end
 
 -- Skills such as Worldcutter: hold the button to add stages, release to hit. PoB2 counts quick uses at its attack speed.
+-- Projectiles that rain on an area and each deal area damage, such as a ballista's bolts: PoB2 counts one of them per use, unless the
+-- skill has a multiplier of its own for it.
+local function _tc_rain_projectiles(out)
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local types = skill and skill.skillTypes or {}
+	local count = _tc_num(out.ProjectileCount or (out.MainHand and out.MainHand.ProjectileCount))
+	if not (types[SkillType.Rain] and types[SkillType.Area]) or count <= 1 or _tc_num(out.DpsMultiplier, 1) ~= 1 then return nil end
+	return count
+end
+
 -- How many totems the main skill can have out. PoB2 leaves the totem gem's own base out of ActiveTotemLimit
 -- when the damage comes from the skill the totem uses (it adds it only for Spell Totem), so it is added here.
 local function _tc_totems_allowed(out)
@@ -934,14 +945,33 @@ end
 
 -- In a long boss fight regeneration continues during pauses, while leech is earned only during attacks.
 -- Do not assume permanent flask charges. Campaign ranking still prioritises short bursts until level 45.
+-- The skill that sets off a triggered main skill, and PoB2's own numbers for using it.
+local function _tc_trigger_source()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	local uuid = skill and skill.skillData and skill.skillData.triggerSourceUUID
+	if not uuid then return nil end
+	for _, other in ipairs(env.player.activeSkillList or {}) do
+		if other ~= skill and cacheSkillUUID(other, env) == uuid then
+			local cached = GlobalCache.cachedData[env.mode] and GlobalCache.cachedData[env.mode][uuid]
+			return other, cached and cached.Env and cached.Env.player and cached.Env.player.output or nil
+		end
+	end
+end
+
+-- How much of a long fight the character can pay for. A triggered skill lasts as long as the one that sets it off, which the player pays for.
 local function _tc_mana_share(out, drafting)
 	if _tc_num(build.characterLevel, 1) < 45 then return 1 end
 	-- A minion or totem pays when it is summoned or placed, not for each of its hits: PoB2's speed is theirs, not yours.
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local flags = env and env.player and env.player.mainSkill and env.player.mainSkill.skillFlags or {}
 	if flags.minion or flags.totem or _tc_trigger_estimate(out) then return 1 end
+	local source, used = _tc_trigger_source()
 	local function share(resource, regen)
 		local spend = _tc_num(out[resource .. "Cost"]) * _tc_num(out.Speed) + _tc_cost_per_s(out, resource)
+		if used and not (source.skillFlags or source.activeEffect.statSet and source.activeEffect.statSet.skillFlags or {}).totem then
+			spend = spend + _tc_num(used[resource .. "Cost"]) * _tc_num(used.Speed) + _tc_cost_per_s(used, resource)
+		end
 		if spend <= 0 then return 1 end
 		local leech = _tc_leech_rate(out, resource)
 		-- An unfinished character lacks its final recovery gear. Give burst damage a
@@ -1150,16 +1180,12 @@ local function _tc_trigger_info(out)
 			energy_needed = estimate.needed, assumption = estimate.assumption, message = skill.infoMessage and tostring(skill.infoMessage) or nil }
 	end
 	if not alone and not (by and skill.skillData and skill.skillData.triggered) then return nil end
-	local source
-	local uuid = skill.skillData and skill.skillData.triggerSourceUUID
-	if uuid then
-		for _, other in ipairs(env.player.activeSkillList or {}) do
-			if cacheSkillUUID(other, env) == uuid then source = other.activeEffect.grantedEffect.name break end
-		end
-	end
+	local source, used = _tc_trigger_source()
 	return {
 		by = by,
-		source_skill = source,
+		source_skill = source and source.activeEffect.grantedEffect.name or nil,
+		-- below 1, Mana or Life runs out for the skill the player presses, and both it and the trigger drop to this share
+		kept_up_share = used and _tc_mana_share(out) or nil,
 		assumed_self_cast = alone or nil,
 		message = skill.infoMessage and tostring(skill.infoMessage) or nil,
 		triggers_per_s = not alone and _tc_num(out.SkillTriggerRate or (skill.skillData and skill.skillData.triggerRate)) or nil,
@@ -1568,6 +1594,7 @@ local function _tc_collect_stats_table()
 			usage_limits = #usage_limits > 0 and usage_limits or nil,
 			shows_average_damage = _tc_shows_average(),
 			charged_in_stages = _tc_charged_in_stages(),
+			rain_projectiles = _tc_rain_projectiles(out),
 			-- PoB2 shows one totem's damage. With more allowed, the player places them all.
 			totems_allowed = _tc_totems_allowed(out),
 			trap_cooldown = (_tc_num(out.TcTrapCooldown) > 0) and _tc_num(out.TcTrapCooldown) or nil,

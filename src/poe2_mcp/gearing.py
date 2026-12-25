@@ -12,7 +12,7 @@ import re
 import sqlite3
 from typing import Any
 
-from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, item_classes, progression_validation, upgrades
+from poe2_mcp import damage_coverage, db, feel_audit, gear_validation, guide_preflight, item_classes, progression_validation, skill_sources, upgrades
 from poe2_mcp.pob_client import PoB2Client
 
 # price: (tiers below the best one, useful (prefixes, suffixes))
@@ -410,7 +410,7 @@ def _focus_words(conn: sqlite3.Connection, skill: str | None) -> set[str]:
     if not skill:
         return set()
     # PoB2 names some minion skills after the minion's base type, e.g. "Skeletal Sniper Minion".
-    plain = re.sub(r"\s+Minion$", "", skill.strip())
+    plain = re.sub(r"\s+Minion$", "", skill_sources.gem_name(skill.strip()))
     row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name IN (?, ?) AND gem_type != 'Support' LIMIT 1", (skill, plain)).fetchone()
     if not row:
         return set()
@@ -431,7 +431,7 @@ def build_kinds(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
         for gem in group.get("gems") or []:
             if gem.get("support") or gem.get("enabled") is False or not gem.get("name"):
                 continue
-            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (gem["name"],)).fetchone()
+            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill_sources.gem_name(gem["name"]),)).fetchone()
             if row:
                 tags = {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
                 kinds |= tags & (set(_FOCUS_TAGS) | {"curse"})
@@ -458,7 +458,7 @@ def skill_tags(conn: sqlite3.Connection, stats: dict[str, Any]) -> set[str]:
         for gem in group.get("gems") or []:
             if gem.get("support") or gem.get("enabled") is False or not gem.get("name"):
                 continue
-            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (gem["name"],)).fetchone()
+            row = conn.execute("SELECT tags_json, gem_type FROM gems WHERE name = ? AND gem_type != 'Support' LIMIT 1", (skill_sources.gem_name(gem["name"]),)).fetchone()
             if row:
                 tags |= {str(t).lower() for t in json.loads(row["tags_json"] or "[]")} | {str(row["gem_type"] or "").lower()}
     return tags
@@ -632,7 +632,7 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         )
     first = client.call("get_stats", build_id=build_id)["stats"]
     char = first["character"]
-    focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name"))
+    focus = _focus_words(conn, (first.get("offense") or {}).get("main_skill_name")) | skill_sources.carrier_focus(first)
     # A granted skill can work off any skill the build uses, a banner or curse on the side as much as the main one.
     has = focus | build_kinds(conn, first)
     tags = skill_tags(conn, first) | focus

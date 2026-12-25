@@ -177,6 +177,10 @@ def sustained_dps_estimate(
     life_in = float(defense.get("net_life_regen", defense.get("life_regen")) or 0) + life_leech
     mana_up = _uptime(mana_spend, mana_in - mana_leech, mana_leech)
     life_up = _uptime(life_spend, life_in - life_leech, life_leech)
+    trigger = offense.get("trigger") or {}
+    if (paid := trigger.get("kept_up_share")) is not None and float(paid) < min(mana_up, life_up):
+        mana_up = float(paid)
+        notes.append(f"The player pays for {trigger.get('source_skill') or 'the skill that sets the trigger off'}, so both stop when that runs out of mana.")
     uptime = min(mana_up, life_up)
     out.update(
         sustained_dps=round(dps * uptime, 1), uptime=round(uptime, 3), mana_uptime=round(mana_up, 3), life_uptime=round(life_up, 3),

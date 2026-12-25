@@ -675,6 +675,8 @@ def _count_notes(offence: dict[str, Any], charges: tuple[int, str, float] | None
         notes.append(f"One totem's damage. Each costs {charges[0]} {charges[1]} and lasts {charges[2]:g} s, so keeping N of them up takes {charges[0] / charges[2]:.2g} x N charges a second")
     elif (totems := int(float(offence.get("totems_allowed") or 0))) >= 1:
         notes.append(f"One totem's damage; up to {totems} can stand at once" if totems > 1 else "One totem's damage")
+    if rain := int(float(offence.get("rain_projectiles") or 0)):
+        notes.append(f"Each use drops {rain} projectiles on the area and PoB2 counts one: a target that several of them hit takes up to {rain} times the hit damage shown")
     if (cooldown := float(offence.get("trap_cooldown") or 0)) > 0:
         notes.append(f"One throw every {cooldown:.1f} s, the trap's cooldown")
     return notes
@@ -1319,13 +1321,12 @@ def _save_source_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: st
     client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=False)
     side = next(s for s in sides if s["skill"] == name)
     _reselect(client, build_id, index)
-    swapped = _save_mana(client, conn, build_id, index, skill["source"]["link"], side["supports"], level)
-    offense = client.call("get_stats", build_id=build_id)["stats"]["offense"]
-    if (dps := float(offense.get("combined_dps") or 0)) > 0:
-        skill["source_kept_up"] = round(min(1.0, float(offense.get("kept_up_dps") or dps) / dps), 2)
+    notes: list[str] = []
+    while len(notes) < 3 and (swapped := _save_mana(client, conn, build_id, index, skill["source"]["link"], side["supports"], level)):
+        notes.append(swapped)
     client.call("set_skill_group", build_id=build_id, group_index=index, only_full_dps=True)
     _reselect(client, build_id, _index_of(client, build_id, skill["name"]))
-    return [swapped] if swapped else []
+    return notes
 
 
 def draft_stage(
@@ -1509,7 +1510,7 @@ def draft_stage(
     if safer:
         guide_stage["easy_upgrades"].append(safer["comparison"]["note"])
     if stage.startswith("campaign"):
-        need = progression_validation.usable_from_level(skill["gem"] if skill["gem"] not in _BOUND_MINIONS else _BOUND_MINIONS[skill["gem"]]) or 1
+        need = skill_sources.usable_from(skill["gem"]) or 1
         before = previous_skill if previous else None
         before_weapon: str | None = None
         held = _class_of(conn, weapon) if weapon else None
