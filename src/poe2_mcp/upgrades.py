@@ -1133,6 +1133,9 @@ def target_issues(
     matches_expected = bool(wanted) and (proxied or wanted == _skill_key(measured) or skill_sources.names_the_measured_skill(conn, stats, expected))
 
     if expected and not matches_expected:
+        # What to look for: the skill that deals the damage in "Spell Totem (Comet)", by the name its gem has.
+        expected = next((n for n in reversed(skill_sources.request_names(conn, expected)) if any(_skill_key(n) == _skill_key(a) for g in groups for a in _actives(g))), expected)
+        wanted = _skill_key(expected)
         owners = [g for g in groups if wanted in {_skill_key(n) for n in _actives(g)}]
         if owners:
             g = owners[0]

@@ -70,10 +70,30 @@ def resolve_request(conn: sqlite3.Connection, text: str, payload: str | None = N
     return gem, payload or inside, read
 
 
+def request_names(conn: sqlite3.Connection, text: str) -> list[str]:
+    """The skills a request names, read as draft_stage reads it: the gem, then what goes in it. A name that is no gem (PoB2's own name for
+    a part of one) stays as written, so that a tool can still compare it with what it measured."""
+    try:
+        return [n for n in resolve_request(conn, text)[:2] if n]
+    except ValueError:
+        return [p.strip() for p in str(text).split("+") if p.strip()]
+
+
+def request_text(conn: sqlite3.Connection, text: str) -> tuple[str, str]:
+    """(the request in the form every tool reads, what to tell the player about it). Nothing is refused here."""
+    asked = " ".join(str(text or "").split())
+    try:
+        gem, inside, read = resolve_request(conn, asked)
+    except ValueError as exc:
+        return asked, str(exc)
+    plain = f"{gem} + {inside}" if inside else gem
+    return plain, " ".join([*read, "Check that this is what the player meant."]) if read else ""
+
+
 def _parts_of(conn: sqlite3.Connection, text: str, read: list[str]) -> tuple[str, str | None]:
     if known := _known(conn, text):
         return known, None
-    spoken = re.sub(r"\bcast on crit(?:ical)?(?: strikes?)?\b", "Cast on Critical", text, flags=re.I)  # its name in the first game
+    spoken = re.sub(r"\bcast on crit(?:ical)?s?(?: (?:strike|hit)s?)?\b", "Cast on Critical", text, flags=re.I)  # its name in the first game
     if spoken != text:
         read.append(_read_as(text, spoken) if _known(conn, spoken) else f"'{text}' was read as {spoken}.")
         text = spoken
@@ -83,24 +103,17 @@ def _parts_of(conn: sqlite3.Connection, text: str, read: list[str]) -> tuple[str
         return "Tamed Companion" if found.group(1).lower() == "companion" else "Summon Spectre", found.group(2).strip()
     if gem := _MONSTER_WORDS.get(text.lower().rstrip("s")):
         return gem, None
-    if whole := _close(conn, text, _SAME_NAME)[0]:
-        read.append(_read_as(text, whole))
-        return whole, None
-    parts = [p.strip() for p in re.split(r"\s*(?:\+|/|>|:|,|\bwith\b|\busing\b|\band\b|\bcasting\b|\btriggering\b)\s*", text, flags=re.I) if p.strip()]
-    if len(parts) < 2:  # 'Firebolt Spell Totem', 'CoC Comet'
-        words = text.split()
-        carriers = set(_carrier_names(conn))
-        for sure in (True, False):  # a carrier written in full comes before one that has to be guessed
-            for at in sorted(range(1, len(words)), key=lambda i: -max(i, len(words) - i)):
-                sides = [" ".join(words[:at]), " ".join(words[at:])]
-                names = [_known(conn, p) or (None if sure else _initials(conn, p) or _close(conn, p, _SAME_NAME)[0]) for p in sides]
-                if carriers & set(names):
-                    parts = sides
-                    break
-            if len(parts) > 1:
-                break
+    # The parts come first: 'Cast on Elemental Ailment + Arc' is so close to one gem's name that Arc would be lost as a misspelling.
+    # The whole text is compared only when no part of it is a gem: 'Shok and Awe'.
+    parts, whole = _split(conn, text) or _beside_a_carrier(conn, text, sure=True), None
+    if not any(_known(conn, p) for p in parts) and (whole := _close(conn, text, _SAME_NAME)[0]):
+        parts = []
+    elif not parts:
+        parts = _beside_a_carrier(conn, text, sure=False)  # 'CoC Comet'
     if len(parts) < 2:
-        return _skill_named(conn, text, read), None
+        if whole:
+            read.append(_read_as(text, whole))
+        return whole or _skill_named(conn, text, read), None
     names = list(dict.fromkeys(_skill_named(conn, p, read, whole=text) for p in parts))
     if len(names) > 2:
         raise ValueError(f"'{text}' names {len(names)} skills ({', '.join(names)}). Name the main skill and at most one that goes in it. The draft adds the other buttons itself.")
@@ -109,6 +122,27 @@ def _parts_of(conn: sqlite3.Connection, text: str, read: list[str]) -> tuple[str
     kinds = {n: kind_of(_gem_row(conn, n)) for n in names}
     first = next((n for k in ("carrier", "state") for n in names if kinds[n] == k), names[0])
     return first, next(n for n in names if n != first)
+
+
+_BETWEEN = re.compile(r"\s*(?:[+/>:,&()\[\]]|(?<=\s)[-–—]+>?(?=\s)|\b(?:with|using|and|casting|triggering|inside)\b)\s*", re.I)
+
+
+def _split(conn: sqlite3.Connection, text: str) -> list[str]:
+    """The parts of a text with separators, else []. A gem with one in its own name ('Shock and Awe') stays whole."""
+    held = [name for low, name in _names(conn)[0].items() if low in text.lower() and _BETWEEN.search(name)]
+    names = "|".join(re.escape(n) for n in sorted(held, key=len, reverse=True))
+    parts = [p.strip() for p in (re.split(f"({names})|{_BETWEEN.pattern}", text, flags=re.I) if held else _BETWEEN.split(text)) if p and p.strip()]
+    return parts if len(parts) > 1 else []
+
+
+def _beside_a_carrier(conn: sqlite3.Connection, text: str, sure: bool) -> list[str]:
+    """The two halves of a text without a separator when one is a totem, trigger or other meta gem, else []. `sure`: written in full."""
+    words, carriers = text.split(), set(_carrier_names(conn))
+    for at in sorted(range(1, len(words)), key=lambda i: -max(i, len(words) - i)):
+        sides = [" ".join(words[:at]), " ".join(words[at:])]
+        if carriers & {_known(conn, p) or (None if sure else _initials(conn, p) or _close(conn, p, _SAME_NAME)[0]) for p in sides}:
+            return sides
+    return []
 
 
 def _read_as(asked: str, name: str) -> str:
@@ -168,12 +202,33 @@ def _gem_row(conn: sqlite3.Connection, name: str) -> Any:
 
 
 def _known(conn: sqlite3.Connection, name: str) -> str | None:
-    row = conn.execute("SELECT name FROM gems WHERE LOWER(name) = ? AND gem_type != 'Support' LIMIT 1", (name.lower(),)).fetchone()
-    return row[0] if row else None
+    return _names(conn)[0].get(name.lower())
 
 
 def _carrier_names(conn: sqlite3.Connection) -> list[str]:
-    return [r[0] for r in conn.execute("SELECT DISTINCT name FROM gems WHERE gem_type != 'Support' AND tags_json LIKE '%\"meta\"%'")]
+    return list(_names(conn)[1])
+
+
+_NAMES: dict[tuple[str, float], tuple[dict[str, str], list[str]]] = {}
+
+
+def _names(conn: sqlite3.Connection) -> tuple[dict[str, str], list[str]]:
+    """({lower-case name: skill gem}, [the meta gems]), read once per database file: one request asks for them dozens of times."""
+    from poe2_mcp.discovery_concepts import _db_identity
+
+    ident = _db_identity(conn)
+    if ident and ident in _NAMES:
+        return _NAMES[ident]
+    gems: dict[str, str] = {}
+    carriers: dict[str, None] = {}
+    for name, tags in conn.execute("SELECT name, tags_json FROM gems WHERE gem_type != 'Support'"):
+        gems.setdefault(name.lower(), name)
+        if '"meta"' in str(tags):
+            carriers[name] = None
+    if ident:
+        _NAMES.clear()
+        _NAMES[ident] = (gems, list(carriers))
+    return gems, list(carriers)
 
 
 def gem_name(shown: str) -> str:
@@ -398,7 +453,7 @@ def _plain_name(text: Any) -> str:
 
 def names_the_measured_skill(conn: sqlite3.Connection, stats: dict[str, Any], asked: str) -> bool:
     """Whether a player who says this name means the skill PoB2 measures: the totem, trigger or meta gem it sits in, the skill
-    socketed there, both joined with '+', the monster behind a spectre or companion gem, or a form or buff of the build that deals
+    socketed there, both in any form draft_stage reads ('X + Y', 'Y X', 'X (Y)'), the monster behind a spectre or companion gem, or a form or buff of the build that deals
     no damage itself, so that the skill used with it is measured. A second skill that merely shares the group is not meant."""
     groups = [g for g in stats.get("skills") or [] if g.get("gems") and g.get("enabled", True)]
     main = next((g for g in groups if g.get("is_main")), None)
@@ -417,7 +472,9 @@ def names_the_measured_skill(conn: sqlite3.Connection, stats: dict[str, Any], as
         known.add(_plain_name(first))  # one gem, and PoB2 names its part: Artillery Ballista shoots Ballista Bolts
     if monster:
         known |= {_plain_name(monster.group(2)), monster.group(1).lower()}
-    for part in str(asked).split("+"):
+    if _plain_name(asked) in known:
+        return True
+    for part in request_names(conn, asked):
         name = _plain_name(part)
         if name in known or monster and (_BOUND_NAMES.get(name) == monster.group(1) or name.startswith(monster.group(1).lower() + ":") and _plain_name(name.split(":", 1)[1]) in known):
             continue
@@ -595,7 +652,8 @@ def plan(conn: sqlite3.Connection, row: Any, level: int, payload: str | None = N
             raise ValueError(f"{used['name']} is not used by the player directly, so it cannot be the skill {row['name']} is used with. Name a skill that deals its own damage.")
         out["payload"] = used["name"]
     elif payload and kind == "direct":
-        raise ValueError(f"Nothing is socketed in {row['name']}: leave payload out, or name a totem, trigger or other meta gem as main_skill.")
+        raise ValueError(f"{row['name']} and {payload} are two skills the player presses: neither is a totem, trigger or other meta gem that holds the other. "
+                         f"Give main_skill the one whose damage matters most, for example {row['name']}. The draft adds the other buttons itself and measures them.")
     if "None" in str(row["weapon_types"] or "").split(", ") and not [w for w in str(row["weapon_types"]).split(", ") if w and w != "None"]:
         out["unarmed"] = True
     if re.search(r"Fire Spells you\b", str(row["description"] or "")) and "minion" in str(row["tags_json"]):

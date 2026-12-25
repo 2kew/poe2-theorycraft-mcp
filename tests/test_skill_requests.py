@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from poe2_mcp import db, draft_preferences, drafting, partners, progression_validation, skill_sources, workflows
+from poe2_mcp import db, draft_preferences, drafting, partners, progression_validation, skill_sources, upgrades, workflows
 from poe2_mcp.guide_schema import SkillGroupSpec
 
 
@@ -27,6 +27,45 @@ def test_every_part_of_a_request_is_read_and_each_changed_name_reported(conn, wo
     main, payload, read = skill_sources.resolve_request(conn, words)
     assert (main, payload) == (gem, inside)
     assert all(word in " ".join(read) for word in reported) and bool(read) == bool(reported)
+
+
+_ACTIVE = "SELECT DISTINCT name FROM gems WHERE gem_type != 'Support' AND availability = 'craftable' ORDER BY name"
+with db.connect_db() as _c:
+    CARRIERS = sorted(skill_sources._carrier_names(_c))
+    SKILLS = [r[0] for r in _c.execute(_ACTIVE) if r[0] not in CARRIERS]
+
+
+@pytest.mark.parametrize("form", ["{0} + {1}", "{1} {0}", "{0} {1}", "{0} ({1})", "{0} with {1}", "{0} - {1}", "{1} + {0}"])
+@pytest.mark.parametrize("carrier", CARRIERS)
+def test_no_socketed_skill_is_lost_in_any_way_of_naming_the_pair(conn, carrier, form):
+    lost = {s: read for s in SKILLS if set((read := skill_sources.resolve_request(conn, form.format(carrier, s)))[:2]) != {carrier, s} or read[2]}
+    assert not lost
+
+
+@pytest.mark.parametrize(("words", "gem", "inside"), [
+    ("Shok and Awe", "Shock and Awe", None), ("Cast on Elemental Ailmet", "Cast on Elemental Ailment", None), ("Cast on Critical Hits - Comet", "Cast on Critical", "Comet"),
+    ("CoC (Ember Fusilade)", "Cast on Critical", "Ember Fusillade"), ("Spectre (Vaal Guard)", "Summon Spectre", "Vaal Guard"), ("Cast on Critical + Arcc", "Cast on Critical", "Arc"),
+])  # fmt: skip
+def test_a_misspelling_is_still_read_after_the_text_is_split(conn, words, gem, inside):
+    assert skill_sources.resolve_request(conn, words)[:2] == (gem, inside)
+
+
+def test_two_skills_that_hold_nothing_are_refused_with_the_reason(conn):
+    with pytest.raises(ValueError, match="Essence Drain and Contagion are two skills the player presses.*Give main_skill the one whose damage matters most"):
+        drafting._read_skill(conn, "Essence Drain + Contagion", 88)
+
+
+@pytest.mark.parametrize("words", ["Spell Totem + Comet", "Comet Spell Totem", "Spell Totem (Commet)", "Comet with Spell Totem", "Spell Totem - Comet", "Comet"])
+def test_every_tool_reads_a_request_the_same_way(conn, words):
+    used = {"index": 1, "carried": True, "gem": "Comet", "name": "Comet"}
+    stats = {"offense": {"main_skill_name": "Comet", "combined_dps": 100}, "character": {"level": 88},
+             "skills": [{"index": 1, "is_main": True, "main_active_skill": 1, "gems": [{"name": "Spell Totem"}, {"name": "Comet"}], "active_skills": [used]}]}
+    assert skill_sources.names_the_measured_skill(conn, stats, words) and not skill_sources.names_the_measured_skill(conn, stats, "Spell Totem (Arc)")
+    assert not [i for i in upgrades.target_issues(conn, stats, expected_skill=words) if i["kind"] == "skill_mismatch"]
+    plain = "Comet" if words == "Comet" else "Spell Totem + Comet"
+    started = workflows.start_here("endgame_guide", class_name="Sorceress", main_skill=words)["preferences"]
+    assert started["draft_stage"]["main_skill"] == plain and ("Commet" in started.get("check_skill_name", "")) == ("Commet" in words)
+    assert workflows.start_here("improve_character", character="export", main_skill=words)["preferences"]["find_upgrades"]["expected_skill"] == plain
 
 
 @pytest.mark.parametrize(("words", "why"), [
