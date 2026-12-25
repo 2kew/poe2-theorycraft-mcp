@@ -4,13 +4,74 @@ reported to the player instead of quietly giving worse advice."""
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
-from poe2_mcp.config import DB_PATH, POB2_DIR, TESTED_POB2_COMMIT, WORKSPACE_ROOT
+from poe2_mcp import item_classes
+from poe2_mcp.config import DB_PATH, POB2_DIR, TESTED_POB2_COMMIT, TESTED_POB2_COMMIT_TIME, WORKSPACE_ROOT
 
 _FIX = "Run `python scripts/setup.py` in the project folder."
+_SYNC_FIX = "Call `sync_latest_patch()`, or run `python scripts/setup.py` in the project folder."
+# scripts/sync_pob2.py writes the commit here when someone asks for another branch than the tested revision.
+CHOSEN_KEY = "poe2tc.chosen"
+
+
+def _git(folder: Path, *args: str) -> str:
+    """The command's output, or "" when git is missing or the command fails."""
+    try:
+        res = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def pob2_state(folder: Path | None = None) -> dict[str, str]:
+    """Whether the installed PoB2 is one this project can work with: `state` and the short commit, `head`.
+
+    tested; newer (than the tested commit) and chosen (another branch was asked for): deliberate, so left alone;
+    outdated: the project was updated and PoB2 was not; unknown: no git to ask, but the files look right."""
+    folder = Path(folder or POB2_DIR)
+    # Without a repository of its own (a copied folder), git would answer for the project around it.
+    head = _git(folder, "rev-parse", "HEAD") if (folder / ".git").exists() else ""
+    if head == TESTED_POB2_COMMIT:
+        state = "tested"
+    elif not (folder / "src" / "Data" / "Bases" / "buckler.lua").is_file():
+        state = "outdated"  # before 0.28: other item classes, and quest rewards as config inputs. Nothing here reads that.
+    elif not head:
+        state = "unknown"
+    elif _git(folder, "config", "--get", CHOSEN_KEY) == head:
+        state = "chosen"
+    else:
+        when = _git(folder, "show", "-s", "--format=%ct", "HEAD")
+        state = "newer" if when.isdigit() and int(when) > TESTED_POB2_COMMIT_TIME else "outdated"
+    return {"state": state, "head": head[:7]}
+
+
+def missing_item_classes(conn: sqlite3.Connection) -> list[str]:
+    """Item classes this project searches by that the index does not have: it was built from an older PoB2."""
+    have = {r[0] for r in conn.execute("SELECT DISTINCT item_class FROM bases")}
+    return [name for name in (*item_classes.SHIELDS, item_classes.QUARTERSTAFF) if name not in have]
+
+
+def clear_data_caches() -> None:
+    """Forget everything read from PoB2's files or the index, in every loaded module of this project.
+
+    Found by looking, so that a new cache is not forgotten here: anything with `cache_clear`, dicts named `..._CACHE`, and
+    variables named `..._cache`, where None means not read yet. Per-build notes (not game data) are named otherwise."""
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("poe2_mcp.") or module is None:
+            continue
+        for attr, value in list(vars(module).items()):
+            if callable(clear := getattr(value, "cache_clear", None)):
+                clear()
+            elif attr.endswith("_CACHE") and isinstance(value, dict):
+                value.clear()
+            elif attr.endswith("_cache") and not callable(value):
+                setattr(module, attr, None)
 
 
 def setup_problems() -> list[dict[str, str]]:
@@ -31,17 +92,31 @@ def setup_problems() -> list[dict[str, str]]:
         gear_validation._load_data()
     except Exception as exc:
         add(f"Item data cannot be read ({type(exc).__name__}: {exc}).", "Impossible gear would not be noticed.")
+    pob2 = pob2_state()
+    if pob2["state"] == "outdated":
+        add(f"Path of Building 2 ({pob2['head'] or 'unknown version'}) is older than the one this version of the project needs ({TESTED_POB2_COMMIT[:7]}).",
+            "Quarterstaff and shield builds fail or are not found, and campaign rewards are counted wrongly.", _SYNC_FIX)
     if not DB_PATH.exists():
         add("The game data index is missing.", "Searches for gems, items and passives do not work.")
+    elif pob2["state"] != "outdated" and (missing := _index_gaps()):
+        add(f"The game data index was built from an older Path of Building 2: it has no {', '.join(missing)}.",
+            "Searches and drafts for these items find nothing.", _SYNC_FIX)
     return out
+
+
+def _index_gaps() -> list[str]:
+    try:
+        with closing(sqlite3.connect(f"{DB_PATH.as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            return missing_item_classes(conn)
+    except sqlite3.Error:
+        return []  # being rebuilt, or unreadable: the tools that open it say so
 
 
 def notes() -> list[str]:
     """Things that are fine but worth knowing."""
-    res = subprocess.run(["git", "-C", str(POB2_DIR), "rev-parse", "HEAD"], capture_output=True, text=True)
-    head = res.stdout.strip()
-    if head and head != TESTED_POB2_COMMIT:
-        return [f"PoB2 is at {head[:7]}, but this version of the project was tested with {TESTED_POB2_COMMIT[:7]}."]
+    pob2 = pob2_state()
+    if pob2["head"] and pob2["state"] in ("newer", "chosen"):
+        return [f"PoB2 is at {pob2['head']}, but this version of the project was tested with {TESTED_POB2_COMMIT[:7]}."]
     return []
 
 

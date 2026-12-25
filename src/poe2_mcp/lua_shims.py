@@ -1583,7 +1583,10 @@ local function _tc_collect_stats_table()
 		end
 	end
 
+	if build.tcQuestNote then table.insert(warnings, build.tcQuestNote) end
+
 	return {
+		quest_note = build.tcQuestNote,
 		character = {
 			name = build.buildName or "Unnamed build",
 			level = build.characterLevel or 1,
@@ -1731,11 +1734,11 @@ local TC_QUEST_BY_KEY = {}
 for _, quest in ipairs(TC_QUEST_REWARDS) do TC_QUEST_BY_KEY[quest.key] = quest end
 
 -- The rewards a build has when only the old config inputs say so (see quest_rewards.py): the fixed ones unless switched
--- off, and the options that were picked. `level` leaves out rewards a character of that level has not reached.
-function _tc_default_quests(spec, inputs, level)
+-- off, and the options that were picked. `reach` leaves out rewards from areas above that level.
+function _tc_default_quests(spec, inputs, reach)
 	for _, quest in ipairs(TC_QUEST_REWARDS) do
 		local value = inputs[quest.key]
-		if value == nil and not quest.options then value = not level or level >= quest.level + 3 end
+		if value == nil and not quest.options then value = not reach or quest.level <= reach end
 		TC_SetQuest(spec, quest, value)
 	end
 end
@@ -1749,7 +1752,11 @@ function _tc_set_inputs(config)
 		if v == dkjson.null then v = nil end
 		if quest and quest.node then
 			if v == nil and not quest.options then v = true end
-			if not TC_SetQuest(build.spec, quest, v) and v and v ~= "None" then table.insert(missing, quest.label) end
+			if TC_SetQuest(build.spec, quest, v) then
+				if not quest.options then build.tcQuestNote = nil end  -- the fixed rewards are now what the caller says
+			elseif v and v ~= "None" then
+				table.insert(missing, quest.label)
+			end
 			changed = true
 		else
 			build.configTab.input[k] = v
@@ -1760,24 +1767,127 @@ function _tc_set_inputs(config)
 	return missing
 end
 
--- Builds saved before PoB2 put the quest rewards in the tree hold them as config inputs, or hold nothing when they had
--- every fixed reward. Allocate their nodes. Returns what the player should know, or nil.
-local function _tc_load_quests()
+-- A character is taken to have done the quests of areas at least this many levels below it. When the file's own numbers
+-- count a reward, only areas this many levels above the character rule it out.
+local TC_QUEST_DONE_BELOW, TC_QUEST_REACH_ABOVE = 3, 6
+
+local function _tc_saved_number(xml_text, name)
+	for tag in tostring(xml_text or ""):gmatch("<PlayerStat%s[^>]*>") do
+		if tag:match('%sstat="([^"]*)"') == name then return tonumber(tag:match('%svalue="([^"]*)"')) end
+	end
+end
+
+-- Which of two results the saved number belongs to: "file" or "none", or nil when it does not say.
+local function _tc_quest_match(saved, with, without, slack)
+	if not saved or math.abs(with - without) <= 2 * slack then return nil end
+	local is_with, is_without = math.abs(with - saved) <= slack, math.abs(without - saved) <= slack
+	if is_with == is_without then return nil end
+	return is_with and "file" or "none"
+end
+
+-- Until 0.27 PoB2 held the quest rewards as config inputs. It counted every fixed one at any level and saved only those
+-- switched off; an option was saved when picked. Since 0.28 a reward counts when its node is in the tree, and leftover
+-- inputs do nothing. So a file without such nodes counted either what its inputs say or nothing, and its saved Spirit
+-- (or Life) tells which. Allocate the nodes to match. Returns what the player should know, or nil.
+local function _tc_load_quests(xml_text)
 	local inputs = build.configTab.input
-	local told, note = false, nil
-	for _, quest in ipairs(TC_QUEST_REWARDS) do told = told or inputs[quest.key] ~= nil end
+	local level = _tc_num(build.characterLevel, 1)
+	local told, picked, any_on = false, false, false
+	local has_nodes, open, active, note = false, {}, false, nil
+	for _, quest in ipairs(TC_QUEST_REWARDS) do
+		local value = inputs[quest.key]
+		-- Only a fixed reward says something about the others: an option is saved whether or not they count.
+		if value ~= nil and not quest.options then told = true end
+		if value and value ~= "None" then picked = true end
+		if picked or (value == nil and not quest.options) then any_on = true end  -- a fixed reward the file leaves out was on
+	end
 	for _, spec in ipairs(build.treeTab.specList or {}) do
 		if not (spec.nodes[TC_QUEST_REWARDS[1].node] or {}).isQuestReward then
 			if spec == build.spec then
 				note = "This build uses the older passive tree " .. tostring(spec.treeVersion) .. ", where PoB2 has no campaign quest rewards, so their Spirit, resistances and life are not counted."
 			end
-		elseif not TC_HasQuestNodes(spec) then
-			_tc_default_quests(spec, inputs, not told and _tc_num(build.characterLevel, 1) or nil)
+		elseif TC_HasQuestNodes(spec) then
+			has_nodes = true
+		else
+			table.insert(open, spec)
+			active = active or spec == build.spec
+		end
+	end
+	local function set(from, reach)
+		for _, spec in ipairs(open) do
+			_tc_default_quests(spec, from, reach)
 			spec:BuildAllDependsAndPaths()
-			if not told and spec == build.spec and TC_HasQuestNodes(spec) then
+		end
+	end
+	local function measure()
+		build.configTab:BuildModList()
+		_tc_flush()
+		local out = build.calcsTab and build.calcsTab.mainOutput or {}
+		return { spirit = _tc_num(out.Spirit), life = _tc_num(out.Life) }
+	end
+	local none = function() set({}, 0) end
+	local assumed = function() set(inputs, not told and level - TC_QUEST_DONE_BELOW or nil) end
+
+	if has_nodes then
+		-- Saved by 0.28, which counts nothing for these trees.
+		none()
+		if active and any_on then
+			note = "This build has campaign quest rewards in another of its passive trees, but none in this one, so none are counted here, as in the file. Check that this is the tree the character uses."
+			inputs = {}
+		end
+	elseif #open > 0 and not active then
+		assumed()
+	elseif active and any_on then
+		local saved_spirit, saved_life = _tc_saved_number(xml_text, "Spirit"), _tc_saved_number(xml_text, "Life")
+		local with, without, verdict, unsure
+		if saved_spirit or saved_life then
+			none()
+			without = measure()
+			set(inputs)
+			with = measure()
+			verdict = _tc_quest_match(saved_spirit, with.spirit, without.spirit, 2)
+				or _tc_quest_match(saved_life, with.life, without.life, math.max(2, 0.004 * _tc_num(saved_life)))
+			if not verdict and not told and saved_spirit and with.spirit ~= without.spirit then
+				unsure = true
+				verdict = math.abs(with.spirit - saved_spirit) <= math.abs(without.spirit - saved_spirit) and "file" or "none"
+			end
+		end
+		local numbers = with and string.format("Spirit is %d with them and %d without, and the file was saved with %s", with.spirit, without.spirit,
+			saved_spirit and string.format("%d", saved_spirit) or "no Spirit value")
+		if verdict == "none" then
+			none()
+			inputs = {}  -- its options were not counted either
+			if unsure then
+				note = "It is not clear whether this file counted the fixed campaign quest rewards: " .. numbers .. ". The closer total is kept, so none are counted here. Compare maximum Spirit with the game."
+			else
+				note = "This file was saved without the campaign quest rewards" .. (picked and ", although it names some" or "") .. ": " .. numbers
+					.. ". None are counted here either. If the character has done those quests, its real Spirit, life and resistances are higher: switch the rewards on."
+			end
+		elseif told then
+			set(inputs)
+		elseif verdict == "file" then
+			local early = {}
+			for _, quest in ipairs(TC_QUEST_REWARDS) do
+				if quest.node and not quest.options and quest.level > level + TC_QUEST_REACH_ABOVE then table.insert(early, quest.label) end
+			end
+			set(inputs, level + TC_QUEST_REACH_ABOVE)
+			if unsure then
+				note = "It is not clear whether this file counted the fixed campaign quest rewards: " .. numbers .. ". The closer total is kept, so they are counted here. Compare maximum Spirit with the game."
+			else
+				note = "This file does not list the campaign quest rewards, but its saved numbers count every fixed one, so they are counted here: " .. numbers .. "."
+			end
+			if #early > 0 then
+				note = note .. string.format(" Left out, because a level %d character cannot have them yet: %s. The total here is lower than the file's for that reason.", level, table.concat(early, ", "))
+			end
+		else
+			assumed()
+			if TC_HasQuestNodes(build.spec) then
 				note = "This build does not say which campaign quest rewards the character has. The fixed ones its level can have are counted; check them."
 			end
 		end
+	end
+	if inputs ~= build.configTab.input then
+		for _, quest in ipairs(TC_QUEST_REWARDS) do build.configTab.input[quest.key] = nil end
 	end
 	-- One reward has no node: count a pick saved by an older PoB2 as custom modifiers, as it was counted there.
 	for _, quest in ipairs(TC_QUEST_REWARDS) do
@@ -1820,6 +1930,7 @@ function tc_new_build(payload_json)
 	if args.name and args.name ~= "" then
 		build.buildName = tostring(args.name)
 	end
+	build.tcQuestNote = nil
 	_tc_default_quests(build.spec, {})
 	_tc_set_inputs(type(args.config) == "table" and args.config or {})
 	build.configTab:BuildModList()
@@ -1900,11 +2011,12 @@ function tc_load_xml(xml_text, name)
 		app.promptMsg = nil
 		return _tc_err("PoB2 could not load this build: " .. msg)
 	end
-	local quest_note = _tc_load_quests()
+	-- The note stays on the build: tc_save_xml writes it into a comment, which the worker strips from pasted builds.
+	build.tcQuestNote = nil
+	local quest_note = _tc_load_quests(xml_text)
+	build.tcQuestNote = tostring(xml_text or ""):match("<!%-%- tc%-quest%-note (.-) %-%->") or quest_note
 	_tc_flush()
-	local stats = _tc_collect_stats_table()
-	if quest_note then table.insert(stats.warnings, quest_note) end
-	return _tc_ok(stats)
+	return _tc_ok(_tc_collect_stats_table())
 end
 
 -- The comment tc_load_xml reads: the live character's passives PoB2's tree cannot link, still allocated.
@@ -1928,6 +2040,7 @@ function tc_save_xml()
 		return _tc_err("Failed to serialize build XML")
 	end
 	local keep = _tc_keep_comment()
+	if build.tcQuestNote then keep = keep .. "<!-- tc-quest-note " .. build.tcQuestNote:gsub("%-%-+", "-") .. " -->\n" end
 	if keep ~= "" then
 		-- After the XML declaration, which has to come first.
 		local decl = xml_text:match("^<%?xml.-%?>\r?\n?") or ""

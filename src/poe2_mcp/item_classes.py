@@ -20,6 +20,17 @@ LUA = "TC_SHIELD_CLASSES = { " + ", ".join(f'["{name}"] = true' for name in SHIE
 _SHIELD_WORDS = frozenset({"shield", *(name.lower() for name in SHIELDS)})
 
 
+_NOT_PLURAL = ("boots", "gloves", "focus")
+
+
+def singular(word: str | None) -> str:
+    """An item class word in lower case and in the singular: "Tower Shields" -> "tower shield", "quarterstaves" -> "quarterstaff"."""
+    low = " ".join(str(word or "").split()).lower()
+    if low.endswith("staves"):
+        return low.removesuffix("staves") + "staff"
+    return low if low.endswith(_NOT_PLURAL) else low.removesuffix("s")
+
+
 def is_shield(item_class: str | None) -> bool:
     """Whether this is a shield, by any of its class names or the plain word (which builds saved earlier hold)."""
     return str(item_class or "").strip().lower() in _SHIELD_WORDS
@@ -38,11 +49,11 @@ def fits_request(weapon: str, worn: str | None, words: str = "") -> bool:
 
 def classes_for(word: str) -> tuple[str, ...]:
     """The item classes a player or an older guide means by one class word: "shield" is any of the four shields."""
-    low = str(word or "").strip().lower()
-    if low in ("shield", "shields"):
+    low = singular(word)
+    if low == "shield":
         return SHIELDS
-    if low.rstrip("s") in _SHIELD_WORDS:
-        return (low.rstrip("s").title(),)
-    if low in ("quarterstaff", "quarterstaves", "warstaff", "warstaves"):
+    if low in _SHIELD_WORDS:
+        return (low.title(),)
+    if is_quarterstaff(low):
         return (QUARTERSTAFF,)
     return (str(word).strip(),) if low else ()
