@@ -4322,7 +4322,8 @@ function tc_reach_facts(payload_json)
 	local function keep(line)
 		line = tostring(line or "")
 		if (line:lower():find("gain") and (line:find("Power Charge") or line:find("Frenzy Charge") or line:find("Endurance Charge") or line:find("Flask Charges")))
-			or line:lower():find("charges per second") or line:find("Infusion Remnants instead") or line:find("Totems only use Skills when") or line:find("have two Companions") then table.insert(lines, line) end
+			or line:lower():find("charges per second") or line:find("Infusion Remnants instead") or line:find("Totems only use Skills when") or line:find("No Charge requirement for placing Totems")
+			or line:find("Charges on reaching maximum") or line:find("have two Companions") then table.insert(lines, line) end
 	end
 	-- Only the lines of the chosen variant, with their rolled value: "(1-2) charges per Second" at 0.5 is 1.5.
 	local function keepMod(item, mod)

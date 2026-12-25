@@ -55,6 +55,65 @@ def test_heavy_stun_period_counts_the_raised_threshold():
     assert rd.buildup_period(0, (500, 16.5)) == float("inf")
 
 
+EMBER_STATS = {"blazing_cluster_maximum_number_of_projectiles_allowed": 10, "ember_fusillade_damage_+%_final_per_ember_fired": 5, "base_skill_effect_duration": 1300}
+
+
+def ember(**kw):
+    return fact("Ember Fusillade", ["Spell", "Damage", "Hit", "Projectile"], EMBER_STATS, labels=["Projectile", "Explosion", "Beam"], **kw)
+
+
+def ember_rows(**kw):
+    return [row(40_000, 4, stat_set=i, name="Ember Fusillade", duration=1.3, projectiles=1, **kw) for i in (1, 2)]
+
+
+def test_an_ember_hits_once_and_waits_for_its_set():
+    got = solve([ember(main=True)], ember_rows())
+    # 10 Embers cast in 2.5 s, 1.3 s until they launch: 10 / 3.8 = 2.63 hits/s instead of 4. Each deals 5% more than the one before: x 1.225.
+    each = 10_000 * (1 + 0.05 * 9 / 2)
+    assert got["reachable_boss_dps"] == pytest.approx(each * 10 / 3.8, rel=1e-3) and got["confidence"] == "estimated"
+    assert got["range"] == [pytest.approx(each * 10 / (2.5 + 1.7 * 1.3), rel=1e-3), pytest.approx(each * 4, rel=1e-3)]
+    assert [part[2] for part in rd._wanted({"facts": [ember(main=True)]})] == [2, 3]  # the projectile is never measured
+
+
+def test_a_loop_deals_the_same_whichever_of_its_skills_is_selected():
+    """The second part of a use was only counted for the main skill: one build read 124,512 with its spell selected and 67,518 with a minion."""
+    slow = {"cooldown": 100.0, "cast_time": 0.0}
+    for button, rows in ((ember, ember_rows), (
+            lambda **kw: fact("Fireball", ["Spell", "Damage", "Hit"], labels=["Projectile", "Explosion", "Firebolts"], **kw),
+            lambda **kw: [row(6000, 2, stat_set=i, name="Fireball", **kw) for i in (1, 2)])):
+        alone = solve([button(main=True)], rows())["reachable_boss_dps"]
+        beside = solve([fact("Pounce", ["Attack", "Damage"], main=True, **slow), button(group=2)], [row(0, 0.01), *rows(group=2)])
+        assert beside["split"].get("Fireball", beside["split"].get("Ember Fusillade")) == pytest.approx(alone, rel=0.02)
+    assert alone == pytest.approx(6000 * 1.85)  # its explosion finds the boss 85% of the time
+    assert rd._wanted({"facts": [fact("Pounce", ["Attack", "Damage"], main=True), button(group=2)]}) == [[1, 1, 1], [2, 1, 1], [2, 1, 2]]
+
+
+SPELL_TOTEM = fact("Spell Totem", ["SummonsTotem"], {"active_skill_requires_X_power_or_endurance_charges": 3, "base_totem_duration": 8000, "base_number_of_totems_allowed": 2,
+                                                       "spell_totem_damage_+%_final_per_power_charge_consumed": 20}, skill=1)
+TOTEM_SPELL = fact("Spark", ["Spell", "Damage", "UsedByTotem"], main=True, skill=2)
+ON_HIT = ["20% chance to gain a Power Charge on Hit", "Lose all Power Charges on reaching maximum Power Charges"]
+
+
+def test_power_charges_for_a_totem_come_from_your_own_hits_below_the_maximum():
+    facts, rows = [TOTEM_SPELL, SPELL_TOTEM, FILLER], [row(1000, 1, skill=2, totem_limit=2), FILLER_ROW]
+    got = solve(facts, rows, lines=ON_HIT, charges={"power_max": 6})
+    # 2 hits/s x 20% = 0.4 charges/s / 3 x 8 s = 1.07 totems, each dealing 60% more for its 3 Power Charges, up 85% of the time.
+    assert got["main_skill_dps"] == pytest.approx(1000 * 1.6 * 0.4 / 3 * 8 * 0.85, rel=1e-3)
+    lost = solve(facts, rows, lines=ON_HIT, charges={"power_max": 3})
+    assert lost["main_skill_dps"] == 0 and lost["needs"] == "Power or Endurance Charges"  # at 3 of 3 all of them are lost
+
+
+@pytest.mark.parametrize(("free", "standing"), [(5, 1), (75, 2), (400, 4)])
+def test_ancestral_bond_totems_cost_spirit_and_no_charges(free, standing):
+    data = {"facts": [TOTEM_SPELL, SPELL_TOTEM, FILLER], "rows": [row(1000, 1, skill=2, totem_limit=4), FILLER_ROW], "charges": {}, "enemy": {},
+            "lines": ["No Charge requirement for placing Totems"]}
+    stats = {"offense": {"combined_dps": 1000}, "defense": {"spirit_unreserved": free}, "skills": [{"index": 1, "spirit_reserved": 75}]}
+    got = rd.model(data, stats)
+    assert got["main_skill_dps"] == pytest.approx(1000 * standing * 0.85) and "needs" not in got
+    stats["skills"][0]["spirit_reserved"], stats["defense"]["spirit_unreserved"] = 75, -10
+    assert rd.model(data, stats)["needs"] == "free Spirit"
+
+
 def test_glory_finisher_waits_for_heavy_stuns():
     hammer = fact("Hammer of the Gods", ["Attack", "Damage", "Slam", "HasUsageCondition"], {"active_skill_requires_X_glory": 20, "active_skill_generates_mp_%_glory_per_heavy_stun": 100}, main=True)
     got = solve([hammer, FILLER], [row(100_000, 1), {**FILLER_ROW, "stun_buildup": 30}])
@@ -126,10 +185,13 @@ def test_charge_totems_are_limited_by_charges():
     totem = fact("Ancestral Warrior Totem", ["SummonsTotem", "RequiresCharges"], {"active_skill_requires_X_endurance_charges": 3, "base_totem_duration": 8000, "non_modifiable_totem_limit": 10,
                                                                                "ancestral_warrior_totem_total_use_time_%_as_idle_after_animation": 50}, skill=1)
     slam = fact("Sunder", ["Attack", "Damage", "Slam", "UsedByTotem", "Totemable"], main=True, skill=2)
-    got = solve([slam, totem], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10)], lines=["75% chance to gain an Endurance Charge on Critical Hit"])
+    line, strike = "75% chance to gain an Endurance Charge on Critical Hit", row(0, 1, group=2, name="Mace Strike", crit_chance=100)
+    got = solve([slam, totem, FILLER], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10), strike], lines=[line])
     # 0.75 charges/s / 3 x 8 s = 2 totems, a third of the time idle, up 85% of the time
     assert got["reachable_boss_dps"] == pytest.approx(9000 / 1.5 * 2 * 0.85)
     assert solve([slam, totem], [row(9000, 1, skill=2, totem_limit=10)])["reachable_boss_dps"] == 0
+    alone = solve([slam, totem], [row(9000, 1, skill=2, crit_chance=100, totem_limit=10)], lines=[line])
+    assert alone["reachable_boss_dps"] == 0 < alone["range"][1]  # nothing says that the totem's own hits give the player charges
 
 
 def test_infusion_only_counts_with_a_source():
@@ -223,7 +285,7 @@ def test_no_damage_is_reported_as_unknown():
 
 
 def test_every_guess_has_an_ordered_range_and_every_part_a_game_line():
-    fewer_is_better = {"fight_s", "revive_s", "stage_attack_times"}
+    fewer_is_better = {"fight_s", "revive_s", "stage_attack_times", "embers_wait"}
     for name, (low, value, high, why) in rd.ASSUMED.items():
         assert (low >= value >= high) if name in fewer_is_better else (low <= value <= high), name
         assert why

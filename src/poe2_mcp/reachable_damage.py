@@ -35,6 +35,7 @@ from typing import Any, Callable
 SCENARIOS = ("low", "value", "high")
 USELESS_RANGE = 10.0  # a high end more than this many times the low end says nothing: name what decides it instead
 MAX_ROWS = 6  # PoB2 calculations per call: the main skill's parts plus at most two other skills
+MAX_FILLER_PARTS = 2  # and at most this many second parts of those other skills (the explosion of a Fireball)
 MAX_CHANGED = 2  # and at most this many of the same skills again in another state (out of a timed form, a monster's basic attack)
 
 # Guesses, used only where neither the build nor the game data gives a number. low / value / high.
@@ -45,6 +46,8 @@ ASSUMED: dict[str, tuple[float, float, float, str]] = {
     "perfect_release": (0.6, 0.85, 1.0, "share of releases that hit the Perfect Timing window"),
     "second_part_lands": (0.5, 0.85, 1.0, "share of uses whose second hit also reaches the boss"),
     "extra_projectiles_land": (0.0, 0.3, 0.6, "share of the projectiles of one use that hit a lone boss together"),
+    "embers_wait": (1.7, 1.0, 0.0, "hover times that pass between the last cast of a full set of Embers and the first cast of the next set: the game only says that every cast starts the hover time again, and players report that a full set launches at once"),
+    "totem_hits_charge": (0.0, 0.0, 1.0, "share of a totem's own hits that give you the charges an 'on Hit' effect of yours promises"),
     "later_hits_land": (0.0, 0.0, 1.0, "share of the later hits of one use that still find the boss"),
     "unpriced_part": (0.0, 0.0, 1.0, "share of uses on which a part of the skill happens that the game data gives no rate for"),
     "charges_per_s": (0.0, 0.0, 1 / 3, "charges gained per second from sources this check cannot see"),
@@ -112,7 +115,9 @@ PARTS: dict[tuple[str, str], tuple[str, str]] = {
     ("Explosive Shot", "Explosion"): ("with", "flaming bolts that explode on impact"),
     ("Poisonburst Arrow", "Poison Burst"): ("with", "Fire a virulent arrow that creates a burst of Poison on hit"),
     ("Coiling Bolts", "Chaos"): ("with", "Simultaneously fires a Physical Projectile and a Chaos Projectile at the target"),
-    ("Ember Fusillade", "Explosion"): ("with", "dealing Fire damage in an area on impact"),
+    # The game shows one damage line for an Ember, at its explosion, and leaves the projectile's out: it hits once.
+    ("Ember Fusillade", "Projectile"): ("nothing", "the Ember launches at an enemy, dealing Fire damage in an area on impact"),
+    ("Ember Fusillade", "Explosion"): ("base", "dealing Fire damage in an area on impact"),
     ("Ember Fusillade", "Beam"): ("clear", "create beams that Chain to enemies"),
     ("Oil Grenade", "Oil Ground"): ("needs", "Oil created this way can be Ignited by Detonator Skills or Ignited Ground"),
     ("Explosive Spear", "Explosion"): ("with", "The Spear will explode at the end of its Detonation Time or if Detonated"),
@@ -380,6 +385,25 @@ def filler_candidates(data: dict) -> list[dict]:
     return (sockets[:1] + buttons)[:2]
 
 
+def _kind(label: str, fact: dict) -> str:
+    return PARTS.get((str(fact.get("base_name") or fact.get("name")), label), ("base", ""))[0]
+
+
+def _filler_set(fact: dict) -> int:
+    """The part every use of another skill deals, whichever is selected in PoB2."""
+    kinds = {p["index"]: _kind(str(p.get("label") or ""), fact) for p in fact.get("sets") or []}
+    chosen = int(fact.get("stat_set") or 1)
+    if kinds.get(chosen, "base") not in ("nothing", "with", "own"):
+        return chosen
+    return next((i for i, kind in sorted(kinds.items()) if kind != "nothing"), chosen)
+
+
+def _filler_parts(fact: dict) -> list[int]:
+    """What comes with every use on top of that: a skill deals the same damage whether it is the main one or not."""
+    base = _filler_set(fact)
+    return [p["index"] for p in fact.get("sets") or [] if p["index"] != base and _kind(str(p.get("label") or ""), fact) in ("with", "own")]
+
+
 class _Case:
     """One scenario (low, value or high) of one build. Collects the sum and the sentences that explain it."""
 
@@ -387,6 +411,7 @@ class _Case:
         self.data, self.k, self.main = data, scenario, main_fact(data) or {}
         self.moved = moved or {}  # single guesses taken from another scenario, to see which one decides the range
         self.off = stats.get("offense") or {}
+        self.held = stats  # the build's own stats: Spirit and what each skill reserves
         self.sheet = _num(self.off.get("combined_dps"))
         self.name = self.main.get("base_name") or self.main.get("name") or self.off.get("main_skill_name") or "the main skill"
         self.stats = _set_stats(self.main)
@@ -426,13 +451,20 @@ class _Case:
         by_id = {(f["group"], f["skill"]): f for f in data.get("facts") or []}
         self.form = 1.0  # what is left of the damage of Spells once a timed form is not always on
         self._out_of_form(by_id)
+        self._salvo(by_id)
         self._scatter(by_id)
         self._bomb_as_filler(by_id)
+        self._second_parts(by_id)
         plain = [r for r in self.others if (f := by_id.get((r["group"], r["skill"]))) and _is_button(f) and _own_button(f, data) and r["group"] != self.main.get("group") and _num(r.get("speed")) > 0]
         self.rivals = plain
         self.fill = max(plain, key=lambda r: _num(r.get("combined_dps")), default=None)
         if self.fill and "scatter" in self.fill:
             self.guess("boss_radius_m")
+        if self.fill and "lands" in self.fill:
+            self.guess("second_part_lands")
+        if self.fill and "salvo" in self.fill:
+            self.guess("embers_wait")
+            self.note("limit", f"{self.fill['name']} waits for its Embers", *self.fill["salvo"])
         self.fill_types = set((by_id.get((self.fill["group"], self.fill["skill"])) or {}).get("types") or []) if self.fill else set()
 
     def _out_of_form(self, by_id: dict[tuple, dict]) -> None:
@@ -477,6 +509,48 @@ class _Case:
         self.assumptions.append(f"Your Life is full again each time {fact['name']} is ready.")
         self.rows, self.others = {i: scaled(r) for i, r in self.rows.items()}, [scaled(r) for r in self.others]
         self.staged = {k: scaled(r) for k, r in self.staged.items()}
+
+    def _salvo(self, by_id: dict[tuple, dict]) -> None:
+        """Embers hover until no new one has been cast for a while, then fly one after another. PoB2 lets each hit as fast as they
+        are cast, and leaves out that every Ember of a set deals more than the one before."""
+        def scaled(row: dict, main: bool) -> dict:
+            fact = by_id.get((row["group"], row["skill"])) or {}
+            stats, pace = _set_stats(fact), self.speed(row)
+            most = _num(stats.get("blazing_cluster_maximum_number_of_projectiles_allowed"))
+            if not most or not pace or fact.get("triggered") or row.get("trigger_rate"):
+                return row
+            most += max(0.0, _num(row.get("projectiles")) - 1)  # "Modifiers to number of Projectiles instead apply to number of Embers"
+            hover = _num(row.get("duration")) or self.seconds(fact)
+            wait = ASSUMED["embers_wait"][self._place("embers_wait")] * hover
+            rate = most / (most / pace + wait)
+            more = 1 + _num(stats.get("ember_fusillade_damage_+%_final_per_ember_fired")) / 100 * (most - 1) / 2
+            told = (rate / pace * more, f"{row['name']}: the Embers launch {hover:.2f} s after the last cast, and each deals more than the one fired before it",
+                    f"{most:g} Embers cast in {most / pace:.1f} s + {wait:.1f} s of waiting = {rate:.2f} hits/s of the {pace:.2f} PoB2 counts, x {more:.2f} for the sequence")
+            if main and int(row["stat_set"]) == self.base_index():
+                self.guess("embers_wait")
+                self.note("limit", "Embers launch together", *told)
+            burning = sum(dps for dps, _ in self._burns(row))
+            burning = burning if burning <= _num(row.get("combined_dps")) else 0.0
+            return {**row, "salvo": told, "combined_dps": (_num(row.get("combined_dps")) - burning) * told[0] + burning, "average_damage": _num(row.get("average_damage")) * more, "hit_speed": rate}
+
+        self.rows = {i: scaled(r, True) for i, r in self.rows.items()}
+        self.others = [scaled(r, False) for r in self.others]
+
+    def _second_parts(self, by_id: dict[tuple, dict]) -> None:
+        """Another skill brings the second part of its use along, as the main skill does."""
+        out: list[dict] = []
+        for row in self.others:
+            fact = by_id.get((row["group"], row["skill"])) or {}
+            parts = _filler_parts(fact) if row["group"] != self.main.get("group") else []
+            if row.get("stat_set") in parts:
+                continue  # added to the first part below
+            for part in (r for r in self.others if (r["group"], r["skill"]) == (row["group"], row["skill"]) and r.get("stat_set") in parts):
+                own = _kind(next(str(p.get("label") or "") for p in fact["sets"] if p["index"] == part["stat_set"]), fact) == "own"
+                land = 1.0 if own else ASSUMED["second_part_lands"][self._place("second_part_lands")]
+                add = _num(part.get("combined_dps")) if own else self.extra(part, self.speed(part), row) * land
+                row = {**row, "combined_dps": _num(row.get("combined_dps")) + add, **({} if own else {"lands": land, "average_damage": _num(row.get("average_damage")) + _num(part.get("average_damage")) * land})}
+            out.append(row)
+        self.others = out
 
     def _bomb_as_filler(self, by_id: dict[tuple, dict]) -> None:
         """A bomb that goes off once per enemy after enough damage is no back-to-back filler."""
@@ -733,6 +807,8 @@ class _Case:
         for line in lines:
             if m := re.search(rf"(?:(\d+)% chance to )?gain an? {kind} Charge (?:on|when you) (.+)", line, re.I):
                 chance, event, row = _num(m.group(1) or 100) / 100, m.group(2).lower(), self.base_row() or self.fill
+                if self.types & {"UsedByTotem", "SummonsTotem"}:  # the totem hits there, not the player
+                    row = self.fill if not self.guess("totem_hits_charge") else max((r for r in (self.base_row(), self.fill) if r), key=self.speed, default=None)
                 per_s = 0.0
                 # Only events without a condition count: "when you Hit a Frozen enemy" is not every hit.
                 if re.fullmatch(r"heavy stun(?:ning)?(?: (?:an enemy|enemies|(?:a |an )?(?:rare or )?unique enem(?:y|ies)))?", event):
@@ -889,7 +965,10 @@ class _Case:
 
     def base_index(self) -> int:
         """The part every use deals. The part selected in PoB2 does not matter: it may be one that has to be earned."""
-        return 1 if 1 in self.rows else int(self.main.get("stat_set") or 1)
+        if 1 in self.rows and self.kind(1)[0] != "nothing":
+            return 1
+        shown = [i for i in sorted(self.rows) if self.kind(i)[0] == "base"]
+        return shown[0] if shown else 1 if 1 in self.rows else int(self.main.get("stat_set") or 1)
 
     def base_row(self) -> dict | None:
         return self.rows.get(self.base_index())
@@ -1125,6 +1204,8 @@ def _totem(c: _Case) -> bool:
         return False
     need, stats, name = price(totem), _set_stats(totem), totem.get("base_name") or totem.get("name")
     allowed = _num(stats.get("base_number_of_totems_allowed")) or _num(stats.get("non_modifiable_totem_limit")) or 1
+    lines = [str(line) for line in c.data.get("lines") or []]
+    free = any("No Charge requirement for placing Totems" in line for line in lines)  # Ancestral Bond
     life = c.seconds(totem, "base_totem_duration") or 8.0
     if carried:
         _normal(c)
@@ -1137,7 +1218,15 @@ def _totem(c: _Case) -> bool:
         c.owner = skill
     c.loop = ""
     kinds = ("power", "endurance") if any("power_or_endurance" in k for k in stats) else ("endurance",)
-    income, source = max((c.charge_income(kind, need * allowed / life) for kind in kinds), key=lambda got: got[0])
+    if free:
+        return _bonded(c, totem, one, skill, _num((c.base_row() or {}).get("totem_limit")) or _num(c.off.get("totems_allowed")) or 2 * allowed, life)
+    got = {kind: c.charge_income(kind, need * allowed / life) for kind in kinds}
+    for kind in kinds:
+        most = _num(c.charges.get(f"{kind}_max")) or 3
+        if any(re.search(rf"Lose all {kind} Charges on reaching maximum", line, re.I) for line in lines) and most <= need:
+            got[kind] = 0.0, f"all {kind.title()} Charges are lost at the maximum of {most:g}, so {need:g} are never there to spend"
+    paid = max(kinds, key=lambda kind: got[kind][0])
+    income, source = got[paid]
     up = min(allowed, income / need * life)
     c.note("limit", f"{need:g} charges per totem", up, f"{name}: {need:g} charges each, {allowed:g} at once, each lasts {life:.0f} s",
            f"min({allowed:g}, {income:.2f} charges/s / {need:g} x {life:.0f} s) = {up:.2f} totems on average ({source})")
@@ -1147,13 +1236,35 @@ def _totem(c: _Case) -> bool:
         c.loop = f"{name} cannot be placed: it needs {need:g} {c.needs}." + (f" Use {c.fill_name}." if c.fill else "")
         return True
     pause = _num(stats.get("ancestral_warrior_totem_total_use_time_%_as_idle_after_animation")) / 100
+    per_charge = _num(stats.get("spell_totem_damage_+%_final_per_power_charge_consumed")) if paid == "power" else 0.0
+    one *= 1 + per_charge / 100 * need
     c.dps = one / (1 + pause) * up * c.guess("totem_uptime") + c.fill_dps
     if pause:
         c.note("limit", "pause between warriors", 1 / (1 + pause), f"{name}: the warriors stand still for {pause:.0%} of their attack time after each attack", f"{one:,.0f} / {1 + pause:g}")
-    if per_charge := _num(stats.get("spell_totem_damage_+%_final_per_power_charge_consumed")):
-        c.assumptions.append(f"{per_charge:g}% more damage per Power Charge spent on the totem is not added.")
+    if per_charge:
+        c.note("boost", "Power Charges spent on the totem", 1 + per_charge / 100 * need, f"{name} deals {per_charge:g}% more damage per Power Charge it consumed; not in PoB2's number", f"1 + {need:g} x {per_charge:g}% = x{1 + per_charge / 100 * need:.2f}")
     c.rate = c.speed(c.base_row()) * up if c.base_row() else 0.0
     c.loop = f"Place {name} (with {skill}) whenever you have {need:g} charges." + (f" Use {c.fill_name} yourself." if c.fill else "")
+    return True
+
+
+def _bonded(c: _Case, totem: dict, one: float, skill: str, allowed: float, life: float) -> bool:
+    """Ancestral Bond: totems cost no charges and each reserves Spirit, so the free Spirit says how many can stand."""
+    name = totem.get("base_name") or totem.get("name")
+    count = _num(totem.get("count")) or 1
+    group = next((g for g in c.held.get("skills") or [] if g.get("index") == totem["group"]), {})
+    each = _num(group.get("spirit_reserved")) / count or 75.0
+    spirit = _num(group.get("spirit_reserved")) + _num((c.held.get("defense") or {}).get("spirit_unreserved"))
+    up = float(min(allowed, max(0, math.floor(spirit / each + 1e-6))))
+    c.note("limit", "Spirit for the totems", up, f"Ancestral Bond: no Charges needed, and each {name} reserves Spirit while it stands", f"min({allowed:g} allowed, {spirit:.0f} Spirit / {each:.0f} each) = {up:g} totems")
+    if not up:
+        c.needs, c.dps = "free Spirit", 0.0
+        c.loop = f"{name} cannot be placed: with Ancestral Bond it needs {each:.0f} free Spirit." + (f" Use {c.fill_name}." if c.fill else "")
+        return True
+    pause = _num(_set_stats(totem).get("ancestral_warrior_totem_total_use_time_%_as_idle_after_animation")) / 100
+    c.dps = one / (1 + pause) * up * c.guess("totem_uptime") + c.fill_dps
+    c.rate = c.speed(c.base_row()) * up if c.base_row() else 0.0
+    c.loop = f"Keep {up:g} {name}{'s' if up > 1 else ''} (with {skill}) standing: each lasts {life:.0f} s and costs no charges." + (f" Use {c.fill_name} yourself." if c.fill else "")
     return True
 
 
@@ -2055,7 +2166,7 @@ def _wanted(data: dict) -> list[list[int]]:
     if _timed_form(data):
         spells = [f for f in [main, *filler_candidates(data)] if "Spell" in (f.get("types") or [])]
         again += [[f["group"], f["skill"], 1 if f is main else f["stat_set"], False, {"inDemonForm": False}] for f in spells]
-    parts = [p["index"] for p in sorted(main.get("sets") or [], key=order) if case.kind(p["index"])[0] not in ("terrain", "nothing") or p["index"] == main.get("stat_set")]
+    parts = [p["index"] for p in sorted(main.get("sets") or [], key=order) if case.kind(p["index"])[0] not in ("terrain", "nothing") or p["index"] == main.get("stat_set") != 1]
     room = MAX_ROWS - 2 - (case.name == "Worldcutter")
     kept = parts[:room]
     if main.get("stat_set") in parts and main["stat_set"] not in kept:
@@ -2069,7 +2180,8 @@ def _wanted(data: dict) -> list[list[int]]:
         rows += [[spell["group"], spell["skill"], p["index"]] for p in spell.get("sets") or [] if case.kind(p["index"], spell)[0] in ("with", "own")][:MAX_ROWS - len(rows) - len(others)]
         rows.insert(1, [spell["group"], spell["skill"], 1])
         others = others[1:]
-    return rows + [[f["group"], f["skill"], f["stat_set"]] for f in others] + again[:MAX_CHANGED]
+    along = [[f["group"], f["skill"], part] for f in others for part in _filler_parts(f) if f["group"] != main["group"]]
+    return rows + [[f["group"], f["skill"], _filler_set(f)] for f in others] + along[:MAX_FILLER_PARTS] + again[:MAX_CHANGED]
 
 
 def _feeder(data: dict) -> list[list[int]]:
