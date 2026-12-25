@@ -328,12 +328,14 @@ def test_live_essence_drain_lich_against_each_enemy(live) -> None:
     boss = ep.measure_profile(client, bid, enemy="Boss")
     p = boss["profile"]
     assert REQUIRED <= set(p) and p["skill"] == "Essence Drain"
+    # PoB2 0.28.1: Potent Incantation gives 25% spell damage and no longer slows casting (was 30% and 5% slower).
+    # It also reads "Enemies you Curse have -3% to Chaos Resistance", which older versions skipped (28% from curses, was 25%).
     # Curse-free hit and debuff (Despair switched off on the copy) and the cursed values PoB2 shows for the build.
-    assert p["hit"] == pytest.approx(12815 / 2.1625, rel=2e-3) and p["dot_dps"] == pytest.approx(6989, rel=1e-3)
-    assert p["dot_seconds"] == pytest.approx(6.534, abs=1e-3) and p["action_seconds"] == pytest.approx(0.4624, abs=1e-3)
+    assert p["hit"] == pytest.approx(5874, rel=2e-3) and p["dot_dps"] == pytest.approx(6923, rel=1e-3)
+    assert p["dot_seconds"] == pytest.approx(6.534, abs=1e-3) and p["action_seconds"] == pytest.approx(0.4494, abs=1e-3)
     curse = p["curse"]
-    assert curse["hit"] == pytest.approx(stats["offense"]["combined_dps"] / 2.1625, rel=1e-6)
-    assert curse["dot_dps"] == pytest.approx(8735.8, abs=1) and curse["delay"] == pytest.approx(1.518, abs=1e-3)
+    assert curse["hit"] == pytest.approx(stats["offense"]["combined_dps"] / stats["offense"]["cast_rate"], rel=1e-6)
+    assert curse["dot_dps"] == pytest.approx(8861.5, abs=1) and curse["delay"] == pytest.approx(1.518, abs=1e-3)
     assert curse["seconds"] == pytest.approx(14.685, abs=1e-3) and curse["mana_cost"] == 204
     assert p["mana"] == 844 and p["energy_shield"] == 2002 and p["mana_regen"] == pytest.approx(169.4)
     assert p["life_flask"] == {"charges": 75, "capacity": 75, "cost": 10, "recovery": 920, "seconds": 3, "per_kill": 0, "per_second": 0}
