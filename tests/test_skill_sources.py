@@ -96,6 +96,28 @@ def test_search_gems_says_what_grants_a_skill_and_that_it_can_be_drafted():
     assert row["availability"] == "granted_only" and any("Living Weapon" in g for g in row["granted_by"]) and "draft_stage" in row["note"]
 
 
+def test_a_ballista_is_offered_the_supports_that_fit_its_bolts(conn):
+    from poe2_mcp import optimizer
+
+    names = set(optimizer._filter_compatible_supports(conn, ["Artillery Ballista"], set(), set(), True, None))
+    assert {"Concentrated Area", "Rapid Attacks II"} <= names
+    plain = set(optimizer._filter_compatible_supports(conn, ["Comet"], set(), set(), True, None))
+    assert "Rapid Attacks II" not in plain
+
+
+def test_a_bound_monsters_gem_has_the_level_of_the_gem_that_binds_it():
+    assert skill_sources.cut_level("Summon Spectre", 60) == skill_sources.cut_level("Tamed Companion", 60)
+    assert skill_sources.cut_level("Summon Spectre", 5) is None and skill_sources.usable_from("Summon Spectre") > 5
+
+
+def test_a_long_fight_with_a_trigger_lasts_as_long_as_the_mana_of_its_source():
+    from poe2_mcp import feel_audit
+
+    offense = {"speed": 0.1, "trigger": {"source_skill": "Bone Cage", "kept_up_share": 0.4}}
+    out = feel_audit.sustained_dps_estimate(offense, {"mana_regen": 100}, 1000, "combined_dps", 88)
+    assert out["sustained_dps"] == 400 and "Bone Cage" in " ".join(out["assumptions"])
+
+
 # ---------------------------------------------------------------- measured in PoB2
 
 

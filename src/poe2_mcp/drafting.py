@@ -474,7 +474,7 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
     """A summoner runs several kinds of minion at once. Spend free Spirit on the ones that add the most damage, all counted together."""
     rows = conn.execute(
         # Offerings and Raise Zombie cost no Spirit and still add a lot, so every minion gem is measured.
-        "SELECT name, MIN(spirit_cost) AS spirit_cost FROM gems WHERE gem_type = 'Minion' AND availability = 'craftable' GROUP BY name ORDER BY name"
+        "SELECT name, MIN(spirit_cost) AS spirit_cost, description FROM gems WHERE gem_type = 'Minion' AND availability = 'craftable' GROUP BY name ORDER BY name"
     ).fetchall()
     rows = [r for r in rows if r["name"] not in _BOUND_MINIONS]
     added: list[dict[str, Any]] = []
@@ -493,7 +493,8 @@ def _add_minions(client: PoB2Client, conn: sqlite3.Connection, build_id: str, le
         have = {str(g.get("name")).lower() for grp in stats.get("skills") or [] for g in grp.get("gems") or []}
         # The stored Spirit cost is not what a gem of this level reserves, so every option is measured.
         allow_active = max_buttons is None or len(stats_buttons(stats)) < max_buttons
-        options = [r for r in rows if (allow_active or r["spirit_cost"]) and r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None]
+        bones = any(name.startswith("skeletal") for name in have)  # an Offering is made from one of your Skeletons
+        options = [r for r in rows if (allow_active or r["spirit_cost"]) and (bones or not re.search(r"\b(?:Skewer|Impale) a Skeleton", str(r["description"]))) and r["name"].lower() not in have and progression_validation.best_gem_level(r["name"], level) is not None]
         if not options:
             break
         base = client.call("measure_changes", build_id=build_id, changes=[])["baseline"]

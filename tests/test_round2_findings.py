@@ -174,9 +174,10 @@ def test_gems_sharing_a_name_with_a_legacy_row_are_available() -> None:
     assert set(found.values()) == {"craftable"} and len(found) == 3
 
 
-def test_a_bound_monster_minion_explains_itself_instead_of_drafting_nothing() -> None:
-    with pytest.raises(ValueError, match="Bind Spectre on a monster"):
-        server.draft_stage("Summon Spectre", 60, "Witch")
+def test_a_bound_monster_minion_is_drafted_with_a_monster_and_how_to_get_it(builds: list[str]) -> None:
+    d = server.draft_stage("Summon Spectre", 60, "Witch")
+    builds.append(d["build_id"])
+    assert d["measured"]["damage"] > 0 and "Bind Spectre" in d["monster"]["how_to_get"] and d["monster"]["alternatives"]
 
 
 def test_a_finisher_that_needs_glory_is_flagged_and_ranked_after_real_main_skills() -> None:

@@ -344,7 +344,7 @@ def add_assumptions(stage: dict[str, Any], skill: dict[str, Any], stats: dict[st
 
 
 def _areas(m: dict[str, Any]) -> list[str] | str:
-    return m["areas"][:4] if m["areas"] else "PoB2's data names no area. Look up where this boss or monster appears before you go."
+    return list(dict.fromkeys(m["areas"]))[:4] if m["areas"] else "PoB2's data names no area. Look up where this boss or monster appears before you go."
 
 
 # ---------------------------------------------------------------- triggers

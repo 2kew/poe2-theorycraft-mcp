@@ -143,7 +143,7 @@ def test_missing_gear_is_not_an_empty_slot_on_refresh_or_clone(monkeypatch, note
     monkeypatch.setattr(upgrades, "BUILD_ORIGIN", {})
     monkeypatch.setattr(server.saved_builds, "run_pob_refresh_action", lambda *a, **kw:
                         {"ok": True, "build_id": "src", "league": "SSF Standard", "import_notes": notes})
-    monkeypatch.setattr(server, "_pick_main_skill", lambda bid: [])
+    monkeypatch.setattr(server, "_pick_main_skill", lambda bid, choose=None: [])
     monkeypatch.setattr(server, "_compact_stats", lambda *a, **kw: {})
 
     class Client:
