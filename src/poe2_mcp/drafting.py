@@ -1429,6 +1429,8 @@ def draft_stage(
         _reselect(client, build_id, index)
         # A trigger is only as good as the skill that sets it off, so the weapon has to suit that one.
         wielder = {**(skill.get("source") or skill), **{k: skill[k] for k in ("weapon_base", "fixed_weapon") if skill.get(k)}}
+        if skill.get("source"):
+            skill_sources.hold_for_source(client, conn, build_id, skill, weapon_type, level)
         weapon = _arm(client, conn, build_id, wielder, weapon_type or skill.get("source_weapon"), level, price, stage)
         if skill.get("source"):
             skill_sources.quiet_plain_attack(client, build_id)

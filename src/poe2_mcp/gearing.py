@@ -391,6 +391,7 @@ def equip_realistic_gear(
     return out
 
 
+_REACH = 8  # steps to a notable; looked for further away only while nothing nearer helps and many points are left
 _LEAST_GAIN = 0.05  # percent per point; less is noise
 
 
@@ -647,13 +648,14 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
     taken: list[dict[str, Any]] = []
     refused: set[int] = set()
     stopped = ""
+    reach = _REACH
     for _ in range(80):
         used, used_asc = int(char.get("passive_points_used") or 0), int(char.get("ascendancy_points_used") or 0)
         left, left_asc = most - used, most_asc - used_asc if has_ascendancy else 0
         if left <= 0 and left_asc <= 0:
             break
         reachable = db.get_reachable_notables_and_keystones(
-            conn, char.get("allocated_node_ids") or [], max_distance=8, class_name=char.get("class_name"), ascendancy_name=char.get("ascendancy_name") if left_asc else None
+            conn, char.get("allocated_node_ids") or [], max_distance=reach, class_name=char.get("class_name"), ascendancy_name=char.get("ascendancy_name") if left_asc else None
         )
         # A keystone changes how the build works, and a jewel socket is empty: both are decisions, not points to fill in.
         options = [
@@ -674,6 +676,10 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         asc_in_reach = [r for r in options if r["ascendancy"]]
         asc_all_dead = bool(asc_in_reach) and all(r["id"] in dead_now for r in asc_in_reach)
         options = [r for r in options if r["id"] not in dead_now]
+        further = left >= 2 * _REACH and reach < 3 * _REACH  # a minion of a Huntress has nothing near her start, but points to walk
+        if not options and further:
+            reach += _REACH
+            continue
         if not options:
             stopped = "no_notable_within_reach"
             break
@@ -688,6 +694,10 @@ def spend_passive_points(client: PoB2Client, conn: sqlite3.Connection, build_id:
         # A gain under the cutoff never wins a tie with one above it, or the loop would stop with a good passive left.
         # A passive whose granted skill never fires here loses even when PoB2 counts some gain for it.
         best = max(options, key=lambda r: (bool(r["ascendancy"]), not _useless(conn, r, has), r["gain"] >= _LEAST_GAIN, round(r["gain"], 3), _fit(conn, r, focus, has), r["gain"]))
+        if not best["ascendancy"] and best["gain"] < _LEAST_GAIN and further:
+            reach += _REACH
+            continue
+        reach = _REACH
         if not best["ascendancy"] and best["gain"] < _LEAST_GAIN:
             stopped = "no_measured_gain"
             break

@@ -144,3 +144,30 @@ def test_charges_from_a_corpse_are_not_promised_on_a_lone_boss(conn):
     row = _row(conn, "Spell Totem")
     best = next(c for c in partners.candidates(conn, row, partners.need_of(row), 88, {"Wand"}, lambda _: False) if c["name"] == "Profane Ritual")
     assert "none against a lone boss" in partners._how("Spell Totem", partners.need_of(row), "Profane Ritual", best)[2]
+
+
+def test_a_trigger_that_adds_next_to_nothing_on_a_boss_is_called_a_bonus(conn):
+    skill = {"kind": "carrier", "gem": "Cast on Critical", "name": "Comet", "payload": "Comet", "link": ["Cast on Critical", "Comet"], "source": {"name": "Storm Wave"}}
+    offence = {"combined_dps": 1000, "trigger": {"triggered_dps": 5, "triggers_per_s": 0.1, "energy_per_s": 5, "energy_needed": 240}}
+    assert any("bonus for packs" in n for n in skill_sources.report(conn, skill, {"offense": offence})["about_this_skill"])
+    offence["trigger"]["triggered_dps"] = 500
+    assert "about_this_skill" not in skill_sources.report(conn, skill, {"offense": offence})
+
+
+@pytest.mark.parametrize(("trigger", "class_name", "ascendancy", "weapon"), [("Fire Spell on Hit", "Warrior", "Smith of Kitava", "Two Hand Mace")])
+def test_a_trigger_set_off_by_weapon_attacks_gets_a_weapon(trigger, class_name, ascendancy, weapon):
+    d = server.draft_stage(trigger, 88, class_name, ascendancy=ascendancy, weapon_type=weapon)
+    try:
+        stats = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]
+        assert stats["equipment"]["Weapon 1"]["type"] == weapon and stats["offense"]["trigger"]["triggers_per_s"] > 0
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])
+
+
+def test_a_companion_build_walks_to_distant_passives_instead_of_leaving_points_unspent():
+    d = server.draft_stage("Wild Protector", 88, "Huntress", ascendancy="Spirit Walker")
+    try:
+        used = get_pob_client().call("get_stats", build_id=d["build_id"])["stats"]["character"]["passive_points_used"]
+        assert used > 90 and len(d["guide_stage"]["passive_milestones"]) > 5
+    finally:
+        get_pob_client().call("delete_session", build_id=d["build_id"])

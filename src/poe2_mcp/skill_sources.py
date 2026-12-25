@@ -453,6 +453,16 @@ def quiet_plain_attack(client: Any, build_id: str) -> None:
             client.call("set_skill_group", build_id=build_id, group_index=group["index"], only_enabled=False)
 
 
+def hold_for_source(client: Any, conn: sqlite3.Connection, build_id: str, skill: dict[str, Any], weapon_type: str | None, level: int) -> None:
+    """With empty hands PoB2 finds no attack that sets the trigger off and measures every weapon at zero, so one is held before they are compared."""
+    kinds = (skill.get("source") or {}).get("weapon_types")
+    if not kinds or skill.get("fixed_weapon") or (client.call("get_stats", build_id=build_id)["stats"].get("equipment") or {}).get("Weapon 1"):
+        return
+    wanted = skill.get("source_weapon") or (draft_preferences.resolve_weapon(weapon_type, db.weapon_class) if weapon_type else None)
+    _hold(client, conn, build_id, [wanted if wanted in kinds else kinds[0]], level, skill)
+    quiet_plain_attack(client, build_id)
+
+
 def _weapon_choice(skill_kinds: list[str], wanted: str | None, class_name: str) -> list[str]:
     from poe2_mcp import drafting
 
@@ -1028,6 +1038,10 @@ def report(conn: sqlite3.Connection, skill: dict[str, Any], stats: dict[str, Any
         notes.insert(0, f"{skill['gem']} deals no damage: all the damage shown is your other minions'. Keep it as a helper and draft the build around one of them, or around an attack or spell of your own (rank_main_skills).")
     elif skill.get("minion") and skill.get("grant") and not skill.get("several") and not skill.get("source"):
         notes.append(f"There is only one {skill['gem']}, and it fights beside you. Attack with a skill of your own too: rank_main_skills finds one for the same weapon, and its damage comes on top.")
+    trigger, total = offence.get("trigger") or {}, float(offence.get("combined_dps") or 0)
+    if skill.get("payload") and skill.get("source") and total and float(trigger.get("triggered_dps") or 0) < 0.1 * total:
+        notes.append(f"On a lone boss {skill['payload']} adds only {float(trigger.get('triggered_dps') or 0) / total:.0%} of the damage: {skill['source']['name']} deals the rest. "
+                     f"Tell the player that {skill['gem']} is a bonus for packs here, and that its Spirit could pay for a buff instead.")
     if notes:
         out["about_this_skill"] = notes
     return out
