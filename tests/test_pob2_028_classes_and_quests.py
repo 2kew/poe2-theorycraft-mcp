@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from poe2_mcp import db, draft_preferences, gear_validation, item_classes, profiles, progression_validation, quest_rewards
+from poe2_mcp import db, draft_preferences, gear_validation, item_classes, profiles, progression_validation, quest_rewards, server
 from poe2_mcp.config import DB_PATH
 
 
@@ -71,3 +71,27 @@ def test_a_reward_pob2_dropped_is_explained() -> None:
     key = next(iter(quest_rewards.UNSUPPORTED_KEYS))
     assert "set_custom_mods" in profiles.check_config_inputs({key: "+5 to all Attributes"}, [])[0]
     assert profiles.check_config_inputs({key: "None"}, []) == []
+
+
+@pytest.mark.parametrize("words, one", [
+    ("bucklers", "Buckler"), ("Tower Shields", "Tower Shield"), ("quarterstaves", "Quarterstaff"), ("targes", "Targe"), ("crest shields", "Crest Shield"), ("daggers", "Dagger"),
+])
+def test_plural_words_find_the_items(conn, words: str, one: str) -> None:
+    for found in (db.search_uniques(conn, slot=words, limit=50), server.search_uniques(slot=words, limit=50)):
+        assert found and {u["item_class"] for u in found} == {one}
+    assert one in {u["item_class"] for u in server.search_uniques(words, limit=50)}
+    for asked in ({"slot_or_type": words}, {"query": words}):
+        bases = db.search_bases_and_runes(conn, kind="bases", limit=50, **asked)["bases"]
+        assert one in {b["item_class"] for b in bases}, asked
+
+
+def test_singular_leaves_other_words_alone() -> None:
+    assert [item_classes.singular(w) for w in ("Boots", "gloves", "Focus", "Two  Hand Swords", "staves", "")] == ["boots", "gloves", "focus", "two hand sword", "staff", ""]
+
+
+def test_the_lasting_quest_note_is_no_fault_of_the_build() -> None:
+    """Checks that turn a build down for its warnings would otherwise turn down most imported builds."""
+    note = "None are counted here."
+    assert quest_rewards.build_warnings({"warnings": [note], "quest_note": note}) == []
+    assert quest_rewards.build_warnings({"warnings": ["Unmet Strength: 1 / 2", note], "quest_note": note}) == ["Unmet Strength: 1 / 2"]
+    assert quest_rewards.build_warnings({}) == []

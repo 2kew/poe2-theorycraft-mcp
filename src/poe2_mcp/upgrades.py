@@ -15,7 +15,7 @@ import statistics
 import uuid
 from typing import Any
 
-from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, support_review, trade_search
+from poe2_mcp import damage_coverage, feel_audit, gear_validation, impale, optimizer, profiles, progression_validation, quest_rewards, support_review, trade_search
 from poe2_mcp.pob_client import PoB2Client
 
 GOALS = {"balanced": (1.0, 0.5), "damage": (1.0, 0.15), "survival": (0.3, 1.0)}
@@ -1305,7 +1305,7 @@ def _window_gains(client, build_id, rows, apply, window):
         try:
             apply(work, row)
             stats = client.call("get_stats", build_id=work)["stats"]
-            if stats.get("warnings") or stats["offense"].get("main_skill_name") != window["skill"]:
+            if quest_rewards.build_warnings(stats) or stats["offense"].get("main_skill_name") != window["skill"]:
                 continue
             after = measure_window(client, work, stats, **window["window"])
             option = next((r for r in after.get("rotations", []) if r["rotation"] == base["rotation"] and r["feasible"]), None)
