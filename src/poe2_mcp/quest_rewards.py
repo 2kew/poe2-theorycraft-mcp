@@ -8,6 +8,7 @@ reward; `LUA` gives the engine the node behind each one.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 _POINTS = "+2 Weapon Set Passive Skill Points"
@@ -78,9 +79,18 @@ REWARDS: tuple[dict[str, Any], ...] = (
     _reward(6, "Epilog", "Kingsmarch", "Siege Of Oriath", 62, stat=_POINTS),
 )
 
+# Every node PoB2's tree marks as a quest reward: the ones above and three boons that no config input stood for. They are
+# free, so a list of the passives a character paid for has to leave them out. PoB2 saves them among the others.
+TREE_NODES = frozenset(r["node"] for r in REWARDS if r["node"]) | {7753, 44745, 57906}
+
 # Inputs a saved build can hold that PoB2 has no node for any more.
 UNSUPPORTED_KEYS = frozenset(r["config_key"] for r in REWARDS if r["options"] and not r["node"])
 CUSTOM_MODS_TITLE = "Campaign Quest Rewards"
+
+
+def without_rewards(nodes: Iterable[int]) -> list[int]:
+    """The passives of a saved tree that cost points, in the same order."""
+    return [n for n in nodes if n not in TREE_NODES]
 
 
 def passive_points() -> tuple[tuple[int, int], ...]:
@@ -89,8 +99,9 @@ def passive_points() -> tuple[tuple[int, int], ...]:
 
 
 def build_warnings(stats: dict[str, Any]) -> list[str]:
-    """The warnings about the build itself, without the lasting note on how the import counted campaign rewards."""
-    return [w for w in stats.get("warnings") or [] if w != stats.get("quest_note")]
+    """The warnings about the build itself, without the lasting notes on what its file left open (quest rewards, passive choices)."""
+    notes = {stats.get("quest_note"), *(stats.get("choice_notes") or [])}
+    return [w for w in stats.get("warnings") or [] if w not in notes]
 
 
 def _lua_text(text: str) -> str:

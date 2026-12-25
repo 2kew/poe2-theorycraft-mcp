@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from poe2_mcp import datamine, db  # noqa: E402
 from poe2_mcp.config import DB_PATH, POB2_DIR, POB2_REMOTE, TESTED_POB2_COMMIT  # noqa: E402
-from poe2_mcp.health import CHOSEN_KEY  # noqa: E402
+from poe2_mcp.health import CHOSEN_KEY, chosen_value  # noqa: E402
 
 
 def checkout_pob2(branch: str = "tested") -> str:
@@ -47,7 +47,7 @@ def checkout_pob2(branch: str = "tested") -> str:
     # Ignored files of the player's own (settings, builds) are never overwritten by a tracked file of the same name.
     git("checkout", "-q", "--no-overwrite-ignore", "--detach", TESTED_POB2_COMMIT if branch == "tested" else "FETCH_HEAD")
     if branch != "tested":
-        git("config", CHOSEN_KEY, git("rev-parse", "HEAD"))  # so that this choice is not reported as an outdated install
+        git("config", CHOSEN_KEY, chosen_value(git("rev-parse", "HEAD")))  # so that this choice is not reported as an outdated install
     return git("rev-parse", "--short", "HEAD")
 
 

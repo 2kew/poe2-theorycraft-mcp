@@ -473,7 +473,7 @@ def _snapshot_from_xml(xml: str) -> _Snapshot:
 
     spec = _active_child(root.find("Tree"), "Spec", "activeSpec", by_index=True)
     if spec is not None:
-        snap.nodes = [int(n) for n in re.findall(r"\d+", spec.get("nodes") or "")]
+        snap.nodes = quest_rewards.without_rewards(int(n) for n in re.findall(r"\d+", spec.get("nodes") or ""))
         for n in (1, 2, 3):
             ws = spec.find(f"WeaponSet{n}")
             snap.weapon_nodes.append({int(x) for x in re.findall(r"\d+", ws.get("nodes") or "")} if ws is not None else set())

@@ -16,8 +16,13 @@ from poe2_mcp.config import DB_PATH, POB2_DIR, TESTED_POB2_COMMIT, TESTED_POB2_C
 
 _FIX = "Run `python scripts/setup.py` in the project folder."
 _SYNC_FIX = "Call `sync_latest_patch()`, or run `python scripts/setup.py` in the project folder."
-# scripts/sync_pob2.py writes the commit here when someone asks for another branch than the tested revision.
+# scripts/sync_pob2.py writes chosen_value() here when someone asks for another branch than the tested revision.
 CHOSEN_KEY = "poe2tc.chosen"
+
+
+def chosen_value(head: str) -> str:
+    """The choice holds for this version of the project only: an update that needs another PoB2 asks again."""
+    return f"{head} instead of {TESTED_POB2_COMMIT}"
 
 
 def _git(folder: Path, *args: str) -> str:
@@ -43,7 +48,7 @@ def pob2_state(folder: Path | None = None) -> dict[str, str]:
         state = "outdated"  # before 0.28: other item classes, and quest rewards as config inputs. Nothing here reads that.
     elif not head:
         state = "unknown"
-    elif _git(folder, "config", "--get", CHOSEN_KEY) == head:
+    elif _git(folder, "config", "--get", CHOSEN_KEY) == chosen_value(head):
         state = "chosen"
     else:
         when = _git(folder, "show", "-s", "--format=%ct", "HEAD")

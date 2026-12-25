@@ -1088,3 +1088,12 @@ def test_a_slow_life_drain_costs_less_than_a_fast_one() -> None:
 
     # 3 Life a cast at 3.5 casts a second empties 1,800 Life in about 189 s. At 60 a cast it lasts about 9 s.
     assert sustain(3) - sustain(60) >= 1.4
+
+
+def test_timed_uses_know_a_totem_from_a_skill_you_use_yourself(pob: PoB2Client) -> None:
+    """PoB2 keeps a skill's flags on its stat set. Read from the skill, they are always empty and a totem looks like a button to time."""
+    bid = pob.call("create_build", class_name="Witch", level=60, name="Totem flags")["build_id"]
+    for name, totem in (("Dark Effigy", True), ("Fireball", False)):
+        pob.call("set_skill_group", build_id=bid, group_index=1, label=name, gems=[{"name": name, "level": 12}])
+        rows = pob.call("skill_windows", build_id=bid, main_only=True)["rows"]
+        assert rows and {(r["totem"], r["minion"], r["triggered"]) for r in rows} == {(totem, False, False)}, name
