@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from functools import lru_cache
 from typing import Any
 
@@ -221,6 +222,12 @@ def _rank_compatible_supports(
     shock_source: bool | None = None,
     conflict_excluded: dict[str, str] | None = None,
 ) -> tuple[list[str], int]:
+    """Supports that fit these skills, best guess first, and how many there are.
+
+    One skill never holds two supports of a family. Other skills do not matter to an ordinary support: since patch 0.3.0
+    it may sit in as many of them as the player likes. Of `all_used_support_names` only lineage supports are left out;
+    pass `spent_lineage`, which knows how many copies the character may carry. `enforce_unique_supports` does nothing any
+    more and is only there so that older calls still fit."""
     active_skill_types: set[str] = set()
     active_tags: set[str] = set()
     for gname in active_gem_names:
@@ -258,10 +265,7 @@ def _rank_compatible_supports(
 
     tiers = _support_tier_map(conn) if max_support_tier is not None else {}
     traits = _skill_traits(conn, active_gem_names)
-    # In unique-support mode another tier of a support used elsewhere is the same support (PoB2's gemFamily).
-    used_families = (
-        {f for n in all_used_support_names - existing_support_names for f in _families(conn, n)} if enforce_unique_supports else set()
-    )
+    spent = all_used_support_names & _lineage_supports(conn)
     scored: list[tuple[int, str]] = []
     for r in rows:
         name = r["name"]
@@ -274,10 +278,10 @@ def _rank_compatible_supports(
             if tier_excluded is not None:
                 tier_excluded.append(name)
             continue
-        if enforce_unique_supports and nl in all_used_support_names:
+        if nl in spent:
             continue
         fams = {f.lower() for f in json.loads(r["gem_families_json"])}
-        if fams.intersection(existing_families) or fams.intersection(used_families):
+        if fams.intersection(existing_families):
             continue
 
         req = set(json.loads(r["require_skill_types_json"]))
@@ -370,7 +374,6 @@ def optimize_supports(
     group_index: int | None = None,
     objective: str = "combined_dps",
     top_n: int = 10,
-    enforce_unique_supports: bool = True,
     max_candidates: int | None = None,
     fill_slots: int = 0,
     max_support_tier: int | None = None,
@@ -417,12 +420,7 @@ def optimize_supports(
 
     active_names = [g["name"] for g in target_grp.get("gems", []) if not g.get("support") and g.get("name")]
     existing_supports = {g["name"].lower() for g in target_grp.get("gems", []) if g.get("support") and g.get("name")}
-    all_used = {
-        g["name"].lower()
-        for grp in skills
-        for g in grp.get("gems", [])
-        if g.get("support") and g.get("name")
-    }
+    spent = spent_lineage(conn, stats, group_index)
 
     def _objective_delta(r: dict[str, Any]) -> float:
         obj = objective.lower()
@@ -491,7 +489,6 @@ def optimize_supports(
                     "swap, leaving out what the replaced support does."
                 )
             existing_supports.discard(replaced["name"].lower())
-            all_used.discard(replaced["name"].lower())
             warnings.append(
                 f"All {sockets} support sockets are full, so each candidate was measured in place of "
                 f"'{replaced['name']}', the support whose removal costs the least {objective}"
@@ -555,8 +552,8 @@ def optimize_supports(
         conn,
         active_names,
         existing_supports,
-        all_used,
-        enforce_unique_supports=enforce_unique_supports,
+        spent,
+        enforce_unique_supports=True,
         max_candidates=max_candidates,
         max_support_tier=tier_cap,
         tier_excluded=tier_excluded,
@@ -639,6 +636,8 @@ def optimize_supports(
                 r["loses_unmeasured_effect"] = protected[replaced["name"]]
         if (life := float(r.get("delta_life_cost") or 0)) >= 1:
             r["warning"] = f"Makes each use cost {life:,.0f} Life. Check that the build can pay it."
+        if r.get("needs"):
+            r["needs"] = {a: {k: round(v) for k, v in r["needs"][a].items()} for a in ("Strength", "Dexterity", "Intelligence") if a in r["needs"]}
 
     for name in sorted(n for n in existing_supports & blocked.keys() if blocked[n].kind in ("move", "combo", "glory")):
         warnings.append(
@@ -733,8 +732,8 @@ def optimize_supports(
                         conn,
                         active_names,
                         chosen_names,
-                        (all_used | chosen_names) if enforce_unique_supports else chosen_names,
-                        enforce_unique_supports=enforce_unique_supports,
+                        spent,
+                        enforce_unique_supports=True,
                         max_candidates=None,
                         max_support_tier=tier_cap,
                         shock_source=shock_source,
@@ -807,6 +806,12 @@ def optimize_supports(
             except Exception:
                 pass
 
+    # Every socketed support adds to what the gems ask for, a second copy of one as well. A step names what it left short itself.
+    needs: dict[str, dict[str, float]] = {}
+    for r in recommended_link or []:
+        needs.update(r.get("needs") or {})
+    if needs:
+        warnings.append("With this link the gems need " + " and ".join(f"{n['need']:.0f} {a} (you have {n['have']:.0f})" for a, n in needs.items()) + ".")
     if not any(abs(_objective_delta(r)) > 1e-6 for r in ranked):
         # Without this, a list of zeros looks like a ranking.
         warnings.append(f"No support changed {objective}, so `top_supports` is not a ranking.")
@@ -940,6 +945,17 @@ def _support_conflicts(
 
 def _lineage_supports(conn: sqlite3.Connection) -> set[str]:
     return {r[0].lower() for r in conn.execute("SELECT name FROM gems WHERE is_lineage = 1")}
+
+
+def spent_lineage(conn: sqlite3.Connection, stats: dict[str, Any], group_index: int | None) -> set[str]:
+    """Lower-case lineage supports this skill group cannot get, because the other groups hold every copy the character may
+    carry: one of each, or more with an item that says so (Solus Ipse; `lineage_copies` is PoB2's MaxLineageCount)."""
+    copies = int((stats.get("character") or {}).get("lineage_copies") or 1)
+    worn = Counter(
+        name for grp in stats.get("skills") or [] if grp.get("index") != group_index
+        for name in {str(g.get("name") or "").lower() for g in grp.get("gems") or [] if g.get("support")}
+    )  # fmt: skip
+    return {name for name in _lineage_supports(conn) if worn[name] >= copies}
 
 
 def _support_stats(conn: sqlite3.Connection, name: str) -> str:

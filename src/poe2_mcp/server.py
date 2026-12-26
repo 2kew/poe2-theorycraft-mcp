@@ -1528,7 +1528,6 @@ def optimize_supports(
     group_index: int | None = None,
     objective: str = "combined_dps",
     top_n: int = 10,
-    enforce_unique_supports: bool = True,
     max_candidates: int | None = None,
     fill_slots: int = 0,
     max_support_tier: int | None = None,
@@ -1556,7 +1555,9 @@ def optimize_supports(
     removal_scaled_to_share_of_uses for comparison. If every removal loses an effect PoB2 cannot measure,
     swaps_not_recommended lists the comparisons with loses_unmeasured_effect and top_supports is empty.
     `unmeasured_supports` have a damage effect PoB2 ignores, so a low rank says nothing about them. Judge them by their text.
-    A filled link leaves out lineage supports, which are rare drops, unless `include_lineage` is true.
+    One skill takes only one support of a kind, but the same support may sit in several skills. Each socketed copy raises
+    the attributes the gems need (`needs` when the character falls short). A lineage support, a rare drop, goes into one
+    skill per character unless an item allows more. A filled link leaves them out unless `include_lineage` is true.
     A missing `delta_*` is 0. Check warnings, fill_stop_reason and link_alternatives for shorter links and skill limitations.
     """
     if support_sockets is not None and not 1 <= support_sockets <= 5:
@@ -1569,7 +1570,6 @@ def optimize_supports(
             group_index=group_index,
             objective=objective,
             top_n=top_n,
-            enforce_unique_supports=enforce_unique_supports,
             max_candidates=max_candidates,
             fill_slots=fill_slots,
             max_support_tier=max_support_tier,

@@ -1756,6 +1756,21 @@ local function _tc_collect_stats_table()
 		table.insert(warnings, string.format("%d ascendancy points are spent, but the game gives 8 at most. Remove ascendancy passives, including the small ones that connect them.", asc_points))
 	end
 
+	-- Ordinary supports may sit in any number of skills. A lineage support may not, and PoB2 counts every copy anyway.
+	local lineage_copies = build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB:Sum("BASE", nil, "MaxLineageCount") or 1
+	local lineage_worn = {}
+	for _, grp in ipairs(build.skillsTab.socketGroupList or {}) do
+		for _, gem in ipairs(grp.enabled ~= false and grp.gemList or {}) do
+			local ge = gem.enabled ~= false and gem.gemData and gem.gemData.grantedEffect
+			if ge and ge.support and ge.isLineage then lineage_worn[gem.gemData.name] = (lineage_worn[gem.gemData.name] or 0) + 1 end
+		end
+	end
+	for name, worn in pairs(lineage_worn) do
+		if worn > lineage_copies then
+			table.insert(warnings, string.format("%s is a lineage support and is socketed %d times, but this character can use only %d. PoB2 counts them all.", name, worn, lineage_copies))
+		end
+	end
+
 	-- PoB2 applies these supports' bonuses but not the condition that blocks the skill between uses.
 	local usage_limits = {}
 	local usage_skill = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
@@ -1809,6 +1824,7 @@ local function _tc_collect_stats_table()
 			ascendancy_points_used = asc_points,
 			allocated_node_ids = alloc_ids,
 			level_auto = build.characterLevelAutoMode == true,
+			lineage_copies = lineage_copies ~= 1 and lineage_copies or nil,
 		},
 		offense = {
 			main_skill_name = main_skill_name,
@@ -4727,6 +4743,11 @@ function tc_eval_support_candidates(payload_json)
 				life_cost = _tc_num(out.LifeCost) + _tc_cost_per_s(out, "Life"),
 				spirit = _tc_num(out.SpiritUnreserved, _tc_num(out.Spirit)),
 				supports = {},
+				attributes = {
+					Strength = { have = _tc_num(out.Str), need = _tc_num(out.ReqStr) },
+					Dexterity = { have = _tc_num(out.Dex), need = _tc_num(out.ReqDex) },
+					Intelligence = { have = _tc_num(out.Int), need = _tc_num(out.ReqInt) },
+				},
 			}
 			row.kept = row.combined * _tc_mana_share(whole)
 			local skill = env.player.mainSkill
@@ -4750,6 +4771,16 @@ function tc_eval_support_candidates(payload_json)
 	end
 
 	local base = measure()
+
+	-- The attributes a candidate leaves the character further short of than it already is. Every socketed support counts.
+	local function falls_short(row)
+		local needs = {}
+		for attr, now in pairs(row.attributes) do
+			local before = base.attributes[attr]
+			if now.need - now.have > math.max(0, before.need - before.have) then needs[attr] = now end
+		end
+		return next(needs) and needs or nil
+	end
 
 	-- What the link loses without each of its supports (delta of removing it; negative = it helps).
 	local removals = {}
@@ -4826,6 +4857,7 @@ function tc_eval_support_candidates(payload_json)
 				delta_mana_cost = row.mana + row.mana_ps - base.mana - base.mana_ps,
 				delta_life_cost = row.life_cost - base.life_cost,
 				delta_spirit_reserved = base.spirit - row.spirit,
+				needs = falls_short(row),
 			})
 			grp.gemList[test_index] = replace_index and orig_gems[replace_index] or nil
 			grp.mainActiveSkill = active_skill

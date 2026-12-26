@@ -41,7 +41,7 @@ _UTILITY_RE = re.compile(r"(?:^|_)(freeze|chill|stun|blind|maim|knockback|hinder
 _PROJECTILE_RE = re.compile(r"(?:^|_)(chains?|chain|fork|pierce|ricochet|terrain)(?:_|\s|=|$)", re.M)
 _ATTRIBUTES = {"str": "Strength", "dex": "Dexterity", "int": "Intelligence"}
 # PoB2 warnings a change may never bring in: a pool it cannot pay, a use limit PoB2 ignores, an impossible tree.
-_SEVERE_WARNING_RE = re.compile(r"Negative unreserved|Unreserved Life <= 0|PoB2 ignores this|times too high|cannot be used again|ascendancy points are spent", re.I)
+_SEVERE_WARNING_RE = re.compile(r"Negative unreserved|Unreserved Life <= 0|PoB2 ignores this|times too high|cannot be used again|ascendancy points are spent|is a lineage support", re.I)
 _ATTRIBUTE_LETTER = {"str": "S", "dex": "D", "int": "I"}
 _ATTRIBUTE_PASSIVE = 5  # an Attribute passive gives +5 of the chosen attribute
 _PREFER_FREE = 0.9  # a swap without a prerequisite or an unmeasured loss wins if it keeps this share of the fight damage
@@ -454,8 +454,8 @@ def _shock_protected(client: PoB2Client, conn: sqlite3.Connection, build_id: str
     return bool(probe) and "Shock" in optimizer._support_conflicts(client, conn, build_id, active, [probe], shock_source=shock_source).get(probe, "")
 
 
-def _candidates(conn: sqlite3.Connection, active: list[str], other_used: set[str], tier: int | None, shock_source: bool | None) -> list[str]:
-    names, _ = optimizer._rank_compatible_supports(conn, active, set(), other_used, True, None, tier, shock_source=shock_source)
+def _candidates(conn: sqlite3.Connection, active: list[str], tier: int | None, shock_source: bool | None) -> list[str]:
+    names, _ = optimizer._rank_compatible_supports(conn, active, set(), set(), True, None, tier, shock_source=shock_source)
     # Supports PoB2 counts at an unlimited best case (usage limits, flask charges, spent charges, one use in N) are left out:
     # their mana saving would be counted on every use.
     lineage, blocked, exact = optimizer._lineage_supports(conn), load_conditional_supports(conn), optimizer._exact_link_sizes(conn)
@@ -627,9 +627,8 @@ def review_supports(
                           "Test a cheaper support (Efficiency I or II) in game, or add mana regeneration or leech.")
             return out
 
-        other_used = {str(g.get("name") or "").lower() for grp in groups if grp is not group for g in grp.get("gems") or [] if g.get("support")}
         tier = optimizer.resolve_support_tier_cap(None, profiles.campaign_state(level)[0] if level < 65 else None)
-        options = _candidates(conn, active, other_used, tier, shock_source)
+        options = _candidates(conn, active, tier, shock_source)
         conflicts = optimizer._support_conflicts(client, conn, build_id, active, options, shock_source=shock_source)
         options = [o for o in options if o not in conflicts]
         protect_shock = current["shock_chance_pct"] > 0 and _shock_protected(client, conn, build_id, active, shock_source)

@@ -62,15 +62,26 @@ def test_shock_starter_text_names_only_real_consumers(conn: Any) -> None:
     assert falling and "Siphoning" not in falling
 
 
-def test_unique_support_mode_blocks_other_tiers_of_a_used_family(conn: Any) -> None:
-    def ranked(unique: bool) -> list[str]:
-        return optimizer._rank_compatible_supports(conn, ["Sword Slash"], set(), {"rapid attacks i"}, unique, None)[0]
+def test_an_ordinary_support_used_on_another_skill_stays_on_offer(conn: Any) -> None:
+    ranked, _ = optimizer._rank_compatible_supports(conn, ["Sword Slash"], set(), {"rapid attacks i"}, True, None)
+    assert {"Rapid Attacks I", "Rapid Attacks II"} <= set(ranked)
+    # Inside one skill the other grade is still the same support.
+    own, _ = optimizer._rank_compatible_supports(conn, ["Sword Slash"], {"rapid attacks i"}, set(), True, None)
+    assert not {"Rapid Attacks I", "Rapid Attacks II"} & set(own)
 
-    assert "Rapid Attacks II" not in ranked(True) and "Rapid Attacks I" not in ranked(True)
-    assert "Rapid Attacks II" in ranked(False)
-    # The support being swapped out is not "used elsewhere": its own other tier is a fair replacement.
-    own, _ = optimizer._rank_compatible_supports(conn, ["Sword Slash"], set(), set(), True, None)
-    assert "Rapid Attacks II" in own
+
+def test_a_lineage_support_goes_into_as_many_skills_as_the_character_may_carry(conn: Any) -> None:
+    def stats(copies: int | None, *worn: int) -> dict[str, Any]:
+        gems = [{"name": "Uhtred's Exodus", "support": True}, {"name": "Extraction", "support": True}]
+        return {"character": {"lineage_copies": copies}, "skills": [{"index": i, "gems": gems if i in worn else []} for i in (1, 2, 3)]}
+
+    assert optimizer.spent_lineage(conn, stats(None, 2), 1) == {"uhtred's exodus"}  # never the ordinary one
+    assert optimizer.spent_lineage(conn, stats(None, 1), 1) == set()  # its own copy is not in the way
+    assert optimizer.spent_lineage(conn, stats(2, 2), 1) == set() and optimizer.spent_lineage(conn, stats(2, 2, 3), 1) == {"uhtred's exodus"}
+    # Passing every name used elsewhere, as older callers do, is safe too, with or without the old switch.
+    for old_switch in (True, False):
+        names, _ = optimizer._rank_compatible_supports(conn, ["Essence Drain"], set(), {"uhtred's exodus", "extraction"}, old_switch, None)
+        assert "Extraction" in names and "Uhtred's Exodus" not in names
 
 
 def test_dependency_and_defence_lines_are_reported() -> None:

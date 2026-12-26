@@ -176,6 +176,6 @@ def test_mana_candidates_leave_out_supports_counted_at_an_unlimited_best_case(co
     from poe2_mcp.usage_limits import load_conditional_supports
 
     conditional = set(load_conditional_supports(conn))
-    names = support_review._candidates(conn, ["Lightning Arrow"], set(), None, None)
+    names = support_review._candidates(conn, ["Lightning Arrow"], None, None)
     assert names and not {n.lower() for n in names} & conditional
     assert "charged shots i" in conditional and "Charged Shots I" not in names

@@ -511,7 +511,7 @@ def _save_mana(client: PoB2Client, conn: sqlite3.Connection, build_id: str, inde
         return None
     weakest = max(removals, key=lambda r: float(r.get("delta_combined_dps") or 0))
     kept = [s for s in supports if s.lower() != weakest["name"].lower()]
-    options = optimizer._filter_compatible_supports(conn, [g if isinstance(g, str) else str(g["name"]) for g in link], {s.lower() for s in supports}, {s.lower() for s in kept}, True, None, tier)
+    options = optimizer._filter_compatible_supports(conn, [g if isinstance(g, str) else str(g["name"]) for g in link], {s.lower() for s in supports}, set(), True, None, tier)
     lineage, blocked = optimizer._lineage_supports(conn), optimizer.load_conditional_supports(conn)
     exact = optimizer._exact_link_sizes(conn)
     options = [o for o in options if o not in _HIDDEN_COST and not o.startswith("Lifetap") and o.lower() not in lineage and o.lower() not in blocked and o.lower() not in exact]

@@ -160,9 +160,8 @@ def _fit_links(client: PoB2Client, conn: sqlite3.Connection, work: str, stats: d
     main = next((g for g in stats["skills"] if g.get("is_main")), None)
     if not main or not supports or not main.get("gems") or main["gems"][0]["name"] != skill:
         return None
-    used = {g["name"].lower() for group in stats["skills"] for g in group.get("gems", [])}
     saver = "Efficiency II"
-    if saver not in optimizer._filter_compatible_supports(conn, [skill], {s.lower() for s in supports}, used, True, None):
+    if saver not in optimizer._filter_compatible_supports(conn, [skill], {s.lower() for s in supports}, set(), True, None):
         return None
     # Removing a high-cost support can beat replacing the one with the smallest DPS gain.
     def apply(links: list[str]) -> dict[str, Any]:
