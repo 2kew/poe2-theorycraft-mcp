@@ -182,7 +182,9 @@ def sustained_dps_estimate(
     life_leech = float(defense.get("life_leech_rate", 0) or 0)
     life_in = float(defense.get("net_life_regen", defense.get("life_regen")) or 0) + life_leech
     mana_up = _uptime(mana_spend, mana_in - mana_leech, mana_leech)
-    life_up = _uptime(life_spend, life_in - life_leech, life_leech)
+    # Many characters get no Life back at all: then the pool and the Life flask pay, half of them over a minute.
+    life_held = float(defense.get("life_to_spend_per_s", 0) or 0)
+    life_up = _uptime(life_spend, life_in - life_leech + life_held, life_leech)
     trigger = offense.get("trigger") or {}
     if (paid := trigger.get("kept_up_share")) is not None and float(paid) < min(mana_up, life_up):
         mana_up = float(paid)
@@ -199,6 +201,8 @@ def sustained_dps_estimate(
         dry = _uptime(mana_spend, mana_in - mana_leech)
         notes.append(f"Counts {mana_leech:,.0f} mana/s of leech, which only comes back while hits land"
                      + (f"; without it the skill is up {dry:.0%} of the time." if dry < mana_up - 0.05 else "."))
+    if life_spend > 0 and life_held > 0:
+        notes.append(f"Life is the exception: half of the pool and of a full Life flask pays too, {life_held:,.0f} a second over a 60 second fight.")
     if life_spend > 0 and life_leech > 0:
         notes.append(f"Counts {life_leech:,.0f} life/s of leech, which stops when nothing is hit.")
     if metric in ("combined_dps", "hit_plus_dot_dps") and float(offense.get("total_dot_dps", 0) or 0) > 0:

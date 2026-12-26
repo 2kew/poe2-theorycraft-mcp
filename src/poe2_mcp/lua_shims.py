@@ -989,6 +989,35 @@ local function _tc_trigger_source()
 	end
 end
 
+-- Whether the main skill is used in Demon Form. PoB2 has that setting on for every character, so the form has to be there too, and
+-- the main skill has to be a Spell: any other skill ends the form.
+local function _tc_in_timed_form()
+	local player = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
+	local main = player and player.mainSkill
+	if not main or not player.modDB:Flag(nil, "Condition:DemonForm") then return nil end
+	for _, skill in ipairs(player.activeSkillList or {}) do
+		if skill.activeEffect.grantedEffect.id == "DemonFormPlayer" then
+			return skill == main or (main.skillTypes or {})[SkillType.Spell] or nil
+		end
+	end
+end
+
+-- Life a skill that costs Life can use up in each second of a 60 second fight besides what comes back: half of the pool and of what
+-- the worn Life flasks hold when full. The other half has to keep the character alive. Charges gained in the fight are left out.
+local function _tc_life_to_spend(out)
+	if _tc_num(out.LifeCost) <= 0 and _tc_cost_per_s(out, "Life") <= 0 then return nil end
+	local flasks = 0
+	for _, name in ipairs({ "Flask 1", "Flask 2" }) do
+		local slot = build.itemsTab.slots[name]
+		local it = slot and build.itemsTab.items[slot.selItemId or 0]
+		local held = it and it.base and it.base.flask and it.base.flask.life and it.flaskData
+		if held and _tc_num(held.chargesUsed) > 0 then
+			flasks = flasks + math.floor(_tc_num(held.chargesMax) / held.chargesUsed) * _tc_num(held.lifeBase)
+		end
+	end
+	return (_tc_num(out.LifeUnreserved, _tc_num(out.Life)) + flasks) / 2 / 60
+end
+
 -- How much of a long fight the character can pay for. A triggered skill lasts as long as the one that sets it off, which the player pays for.
 local function _tc_mana_share(out, drafting)
 	if _tc_num(build.characterLevel, 1) < 45 then return 1 end
@@ -1927,7 +1956,8 @@ local function _tc_collect_stats_table()
 			net_life_regen = _tc_num(out.NetLifeRegen or out.LifeRegenRecovery),  -- PoB2 sets Net* only when the build has a degen
 			mana_regen = _tc_num(out.ManaRegenRecovery),
 			-- Demon Form burns Life until it ends by itself: that drain is no reason a skill cannot be paid for.
-			in_timed_form = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.modDB:Flag(nil, "Condition:DemonForm") or nil,
+			in_timed_form = _tc_in_timed_form(),
+			life_to_spend_per_s = _tc_life_to_spend(out),
 			net_mana_regen = _tc_num(out.NetManaRegen or out.ManaRegenRecovery),
 			es_regen = _tc_num(out.EnergyShieldRegenRecovery),
 			net_es_regen = _tc_num(out.NetEnergyShieldRegen or out.EnergyShieldRegenRecovery),
